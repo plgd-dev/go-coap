@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -151,7 +150,7 @@ type udpOSCORERequestContext struct {
 	context  *oscore.Context
 	exchange oscore.Exchange
 	code     codes.Code
-	options  message.Options
+	options  *observationidentity.RequestOptions
 	// payload is that of a FETCH request, or nil.
 	payload *observationidentity.Payload
 	// handled tells whether the application got the request.
@@ -1106,7 +1105,7 @@ func (cc *Conn) processOSCORERequest(req *pool.Message, datagram []byte, id int3
 			context:  securityContext,
 			exchange: exchange,
 			code:     plaintext.Code,
-			options:  oscore.CloneOptions(plaintext.Options),
+			options:  observationidentity.NewRequestOptions(plaintext.Options),
 			payload:  observationidentity.NewPayload(plaintext),
 			handled:  &observationidentity.Handled{},
 			arrival:  arrival,
@@ -1119,7 +1118,7 @@ func (cc *Conn) processOSCORERequest(req *pool.Message, datagram []byte, id int3
 	if securityContext == nil {
 		req.SetContext(context.WithValue(req.Context(), udpPlaintextRequestContextKey{}, udpOSCORERequestContext{
 			code:    plaintext.Code,
-			options: oscore.CloneOptions(plaintext.Options),
+			options: observationidentity.NewRequestOptions(plaintext.Options),
 			payload: observationidentity.NewPayload(plaintext),
 			arrival: arrival,
 			conn:    cc,
@@ -1348,10 +1347,15 @@ func (cc *Conn) protectResponseForRequestData(
 		return nil
 	}
 	first, hasFirst := cc.firstPayloadAnswered(resp, binding)
-	if hasFirst && first.isOf(cc, resp.Token()) {
-		binding = first
+	registration := binding
+	if hasFirst {
+		registration = first
+		if first.isOf(cc, resp.Token()) {
+			binding = first
+		}
 	}
 	removeObserveOfContinuedQBlock(resp, binding.exchange)
+	cc.limitObservations(resp, registration, !observationidentity.IsRepeatedAnswer(resp.Context()))
 	deregistered := acceptsDeregistration(resp, reqObserve, hasObserve)
 	response, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
@@ -1416,6 +1420,22 @@ func (cc *Conn) rememberingHandledRequests(handler HandlerFunc) HandlerFunc {
 		cc.rememberHandledRequest(r)
 		handler(w, r)
 	}
+}
+
+// registrationOf returns the protected request that names the observation which
+// r, a request that the application gets, registers.
+func (cc *Conn) registrationOf(r *pool.Message) (udpOSCORERequestContext, bool) {
+	if r.Context() == nil {
+		return udpOSCORERequestContext{}, false
+	}
+	binding, ok := r.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	if !ok {
+		return binding, false
+	}
+	if first, hasFirst := cc.firstPayloadAnswered(r, binding); hasFirst {
+		return first, true
+	}
+	return binding, true
 }
 
 // rememberHandledRequest records that the application gets r, and the payload of
@@ -1975,7 +1995,7 @@ func (cc *Conn) answersPending(resp *pool.Message, state protectedtokens.State, 
 	if waits {
 		current = pending.binding
 	}
-	if ambiguous && protected && carried.exchange != current.exchange && !carried.options.HasOption(message.Observe) {
+	if ambiguous && protected && carried.exchange != current.exchange && !carried.options.HasObserve() {
 		// The request made the application write resp for either observer.
 		return false, errAmbiguousToken(resp)
 	}
@@ -2061,7 +2081,7 @@ func (cc *Conn) refuseAnswerToAnotherRequest(resp *pool.Message, waits bool, pen
 // resource must be the same, for a FETCH also the payload. The request must be
 // of the OSCORE identity that observes; a plaintext one has no identity.
 func (c udpOSCORERequestContext) mayNotify(resp *pool.Message, current udpOSCORERequestContext) bool {
-	if !current.options.HasOption(message.Observe) {
+	if !current.options.HasObserve() {
 		return false
 	}
 	if c.context != nil && !observationidentity.Same(c.context, current.context) {
@@ -2181,6 +2201,34 @@ func (cc *Conn) protectNotification(resp *pool.Message, key string, binding udpO
 	}
 	cc.notificationAllowedLocked(key)
 	return nothingToRestore, false, nil
+}
+
+// limitObservations removes Observe from resp, the response to the request of
+// binding, when that registers an observation although the connection has as many
+// as it remembers: the client then knows that there is none (RFC
+// 7641 section 4.1), and a notification for it is refused. The peer may end an
+// observation without the connection noticing, e.g. with a deregistration that
+// names the resource differently, so their number needs a limit. The other
+// payloads of the response, and the response sent again, tell the same:
+// registers is false for one that registers nothing (see Handled.MayObserve).
+func (cc *Conn) limitObservations(resp *pool.Message, binding udpOSCORERequestContext, registers bool) {
+	limit := cc.oscoreMaxObservations
+	if limit <= 0 {
+		return
+	}
+	if observe, err := binding.options.Observe(); err != nil || observe != 0 || !resp.HasOption(message.Observe) {
+		return
+	}
+	cc.oscoreMu.Lock()
+	accepted := binding.handled.MayObserve(binding.arrival, registers, func() bool {
+		_, observed := cc.oscoreObservations[binding.token]
+		return observed || len(cc.oscoreObservations) < limit
+	})
+	cc.oscoreMu.Unlock()
+	if !accepted {
+		resp.Remove(message.Observe)
+		cc.errors(fmt.Errorf("registration with token %v refused: too many OSCORE observations, limit %d", resp.Token(), limit))
+	}
 }
 
 // storeObservationLocked stores binding as the observation of key, with a new
@@ -2444,20 +2492,14 @@ type udpPendingOSCOREResponse struct {
 // upload that comes when the one before was answered, or is no longer
 // remembered, is another request, whatever its options.
 func (p *udpPendingOSCOREResponse) continuesUpload(previous udpPendingOSCOREResponse) {
-	if p.binding.context != previous.binding.context || p.code != previous.code || !p.binding.options.HasOption(message.QBlock1) || !previous.binding.options.HasOption(message.QBlock1) ||
-		!slices.EqualFunc(withoutQBlock1(p.binding.options), withoutQBlock1(previous.binding.options), func(a, b message.Option) bool {
-			return a.ID == b.ID && bytes.Equal(a.Value, b.Value)
-		}) {
+	if p.binding.context != previous.binding.context || p.code != previous.code ||
+		!p.binding.options.OfSameUpload(previous.binding.options) {
 		return
 	}
 	p.uploadedSince = previous.uploadedSince
 	if p.uploadedSince == 0 {
 		p.uploadedSince = previous.binding.arrival
 	}
-}
-
-func withoutQBlock1(options message.Options) message.Options {
-	return slices.DeleteFunc(slices.Clone(options), func(option message.Option) bool { return option.ID == message.QBlock1 })
 }
 
 // answeredState is the state of the token of p once p is answered: a
@@ -2724,6 +2766,7 @@ func (cc *Conn) protectSeparateResponse(resp *pool.Message, key string, state pr
 // request of pending, and records that the request is answered (see
 // commitSeparateResponse).
 func (cc *Conn) answerPendingRequest(resp *pool.Message, key string, pending udpPendingOSCOREResponse) (func() bool, error) {
+	cc.limitObservations(resp, pending.binding, true)
 	response, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
 		return nil, fmt.Errorf("read separate response for OSCORE: %w", err)
@@ -2830,6 +2873,9 @@ func (cc *Conn) protectContextQBlockResponse(resp *pool.Message) (bool, func() b
 		return false, nil, nil
 	}
 	removeObserveOfContinuedQBlock(resp, binding.exchange)
+	if !binding.final {
+		cc.limitObservations(resp, binding, false)
+	}
 	response, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
 		return true, nil, fmt.Errorf("read Q-Block response for OSCORE: %w", err)

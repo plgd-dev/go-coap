@@ -435,6 +435,34 @@ func TestHandlerMessageOfPlaintextObservation(t *testing.T) {
 	}
 }
 
+// The limit on observations holds for the answer to a registration, not for a
+// notification of another observation that its handler sets: that one goes on.
+func TestHandlerNotificationOverObservationLimit(t *testing.T) {
+	for _, withBlockwise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("blockwise=%t", withBlockwise), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, withBlockwise)
+			s.cc.oscoreMaxObservations = 1
+			observed := s.observe(0)
+			require.Len(t, s.written(), 1)
+			s.set = func() *pool.Message {
+				return s.newMessage(otherExchangeObserveToken, message.NonConfirmable, 2, []byte("updated"))
+			}
+			s.receive(message.Message{
+				Code: codes.GET, Type: message.NonConfirmable, Token: message.Token(otherExchangeRequestToken),
+				Options: message.Options{{ID: message.Observe}},
+			}, true)
+			require.Len(t, s.written(), 2)
+			notification := s.unprotect(s.written()[1], observed, true)
+			require.Equal(t, []byte("updated"), notification.Payload)
+			assert.True(t, notification.Options.HasOption(message.Observe))
+			s.cc.oscoreMu.Lock()
+			defer s.cc.oscoreMu.Unlock()
+			assert.Contains(t, s.cc.oscoreObservations, otherExchangeObserveToken)
+			require.NoError(t, s.lastError())
+		})
+	}
+}
+
 // The transfer of a Q-Block2 observation registered in plaintext is served to
 // plaintext requests, so nothing that the handler of a protected request sets
 // is stored for it, also while a protected request with its token waits for its

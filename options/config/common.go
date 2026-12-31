@@ -66,7 +66,15 @@ type Common[C responsewriter.Client] struct {
 	OSCOREErrorResponses                          bool
 	OSCOREOuterBlockwise                          bool
 	OSCOREOuterBlockwiseMaxReassembledPayloadSize uint32
+	// OSCOREMaxObservations limits the protected observations that a peer can
+	// register on one connection. NewCommon sets DefaultOSCOREMaxObservations;
+	// zero or negative means unlimited. See options.WithOSCOREMaxObservations.
+	OSCOREMaxObservations int
 }
+
+// DefaultOSCOREMaxObservations is the default maximum number of protected
+// observations that a peer can register on one connection.
+const DefaultOSCOREMaxObservations = 4096
 
 // DefaultBlockwiseMaxReceiveBodySize is the default maximum incoming Block1
 // body size, the same as the Q-Block default.
@@ -81,6 +89,7 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 		Ctx:            context.Background(),
 		MaxMessageSize: 64 * 1024,
 		OSCOREOuterBlockwiseMaxReassembledPayloadSize: oscore.MaxUnfragmentedSize,
+		OSCOREMaxObservations:                         DefaultOSCOREMaxObservations,
 		Errors: func(err error) {
 			fmt.Println(err)
 		},

@@ -83,11 +83,16 @@ func (p *Payload) IsOther(digest [sha256.Size]byte) bool {
 }
 
 // Handled tells whether the application got a request: block-wise answers some
-// itself. That of a nil *Handled is not known, and taken as not.
+// itself. That of a nil *Handled is not known, and taken as not. It also keeps
+// whether the connection accepts the observation that the request asks for.
 type Handled struct {
 	done atomic.Bool
 	// arrival is that of the request that the application got.
 	arrival atomic.Uint64
+	// observer is the arrival of the registration that MayObserve accepted
+	// last, and refused tells that it refused one.
+	observer atomic.Uint64
+	refused  atomic.Bool
 	// of is what this one is the same as, if set by ShareHandled.
 	of atomic.Pointer[Handled]
 }
@@ -128,6 +133,31 @@ func (h *Handled) Until(arrival uint64) uint64 {
 	return min(arrival, h.shared().arrival.Load())
 }
 
+// MayObserve reports whether the connection accepts the observation that the
+// request with arrival, or another one of the same body, asks for, so that all
+// their responses tell the same. accept decides that once, and again when
+// another request of the body registers an observation that was accepted
+// before: that one may be over. MayObserve must not be called concurrently for
+// one body.
+func (h *Handled) MayObserve(arrival uint64, registers bool, accept func() bool) bool {
+	if h == nil {
+		return accept()
+	}
+	h = h.shared()
+	if h.refused.Load() {
+		return false
+	}
+	if observer := h.observer.Load(); observer != 0 && (!registers || observer == arrival) {
+		return true
+	}
+	if !accept() {
+		h.refused.Store(true)
+		return false
+	}
+	h.observer.Store(arrival)
+	return true
+}
+
 // same reports whether p and other are known to be equal. Neither the
 // Request-Tag nor the blocks that came tell that before the whole payloads are
 // known: the client may use a Request-Tag again for another body once the
@@ -161,7 +191,7 @@ func NewPayload(request message.Message) *Payload {
 type Request struct {
 	Context *oscore.Context
 	Code    codes.Code
-	Options message.Options
+	Options *RequestOptions
 	Payload *Payload
 	// Handled tells whether the application got the request, or is nil when the
 	// connection does not tell.
@@ -172,30 +202,11 @@ type Request struct {
 
 // Same reports whether r and other come from one OSCORE identity and ask for
 // the same: a registration then only refreshes the observation of the other
-// one. Options that do not name the resource do not matter (see
-// withoutTransferOptions), nor do those that oscore.MatchesObserveRegistration
-// ignores. FETCH requests are only the same once both payloads are known.
+// one. Options that do not name the resource do not matter (see namesResource).
+// FETCH requests are only the same once both payloads are known.
 func (r Request) Same(other Request) bool {
 	return r.Code == other.Code && Same(r.Context, other.Context) && r.Payload.same(other.Payload) &&
-		oscore.MatchesObserveRegistration(withoutTransferOptions(r.Options), withoutTransferOptions(other.Options))
-}
-
-// withoutTransferOptions returns options without those that only tell how the
-// request or its response is transferred: those of block-wise transfers,
-// Hop-Limit (RFC 8768) and the elective NoCacheKey options, such as Echo.
-func withoutTransferOptions(options message.Options) message.Options {
-	ofTransfer := func(option message.Option) bool {
-		switch option.ID {
-		case message.Block1, message.Block2, message.QBlock1, message.QBlock2, message.HopLimit:
-			return true
-		default:
-			return IsElectiveNoCacheKey(option.ID)
-		}
-	}
-	if !slices.ContainsFunc(options, ofTransfer) {
-		return options
-	}
-	return slices.DeleteFunc(slices.Clone(options), ofTransfer)
+		r.Options.NameSame(other.Options)
 }
 
 // IsElectiveNoCacheKey reports whether id is an elective NoCacheKey option

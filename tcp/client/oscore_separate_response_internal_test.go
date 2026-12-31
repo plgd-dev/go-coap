@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -201,7 +202,7 @@ func TestOSCORESeparateResponseKeepsLaterRequestWithToken(t *testing.T) {
 	}
 	pendingOf := func(observe int) tcpPendingOSCOREResponse {
 		p := tcpPendingOSCOREResponse{
-			binding:      tcpOSCORERequestContext{context: server, exchange: exchangeOf(observe), options: observeResource},
+			binding:      tcpOSCORERequestContext{context: server, exchange: exchangeOf(observe), options: observationidentity.NewRequestOptions(observeResource)},
 			observeValue: uint32(max(observe, 0)),
 		}
 		if observe < 0 {
@@ -477,7 +478,7 @@ func notSentTestExchangeOf(t *testing.T, peer, server *oscore.Context, observe i
 	_, exchange, err := server.UnprotectRequest(protected)
 	require.NoError(t, err)
 	p := tcpPendingOSCOREResponse{
-		binding:      tcpOSCORERequestContext{context: server, exchange: exchange, code: codes.GET, options: observeResource},
+		binding:      tcpOSCORERequestContext{context: server, exchange: exchange, code: codes.GET, options: observationidentity.NewRequestOptions(observeResource)},
 		observeValue: uint32(max(observe, 0)),
 	}
 	if observe < 0 {

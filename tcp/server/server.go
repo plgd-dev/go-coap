@@ -223,6 +223,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor client.I
 	cfg.OSCORE = s.cfg.OSCORE
 	cfg.OSCOREProxy = s.cfg.OSCOREProxy
 	cfg.OSCOREErrorResponses = s.cfg.OSCOREErrorResponses
+	cfg.OSCOREMaxObservations = s.cfg.OSCOREMaxObservations
 	cfg.WriteTimeout = s.cfg.WriteTimeout
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 	cfg.ReceivedMessageQueueSize = s.cfg.ReceivedMessageQueueSize

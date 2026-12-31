@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -70,7 +71,7 @@ func TestObserveCancellationRequiresMatchingRegistrationOptions(t *testing.T) {
 	require.NoError(t, err)
 	cc := &Conn{
 		oscoreObservations: map[string]udpOSCORERequestContext{
-			token: {options: registrationOptions, exchange: observeExchange, arrival: 1},
+			token: {options: observationidentity.NewRequestOptions(registrationOptions), exchange: observeExchange, arrival: 1},
 		},
 	}
 	req := pool.NewMessage(context.Background())
@@ -82,7 +83,7 @@ func TestObserveCancellationRequiresMatchingRegistrationOptions(t *testing.T) {
 	req.SetMessage(message.Message{Code: codes.GET, Token: message.Token(token), Options: cancellationOptions})
 	resp.SetCode(codes.Content)
 	// The cancellation arrives after the registration.
-	binding := udpOSCORERequestContext{options: cancellationOptions, arrival: 2}
+	binding := udpOSCORERequestContext{options: observationidentity.NewRequestOptions(cancellationOptions), arrival: 2}
 	require.NoError(t, cc.updateOSCOREObservationForResponse(req, resp, binding))
 	if _, exists := cc.oscoreObservations[token]; !exists {
 		t.Fatal("cancellation with different request options removed the Observe registration")
@@ -90,7 +91,7 @@ func TestObserveCancellationRequiresMatchingRegistrationOptions(t *testing.T) {
 
 	cancellationOptions[1].Value = []byte("resource")
 	req.SetMessage(message.Message{Code: codes.GET, Token: message.Token(token), Options: cancellationOptions})
-	binding.options = cancellationOptions
+	binding.options = observationidentity.NewRequestOptions(cancellationOptions)
 	require.NoError(t, cc.updateOSCOREObservationForResponse(req, resp, binding))
 	if _, exists := cc.oscoreObservations[token]; exists {
 		t.Fatal("cancellation with matching request options did not remove the Observe registration")

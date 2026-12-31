@@ -81,6 +81,7 @@ type Conn struct {
 	oscoreProcessor       *oscore.Processor
 	oscoreProxy           bool
 	oscoreErrorResponses  bool
+	oscoreMaxObservations int
 	oscoreExchangeTimeout time.Duration
 	oscoreNow             func() time.Time
 	oscoreMu              sync.Mutex
@@ -387,7 +388,7 @@ type tcpOSCORERequestContext struct {
 	context  *oscore.Context
 	exchange oscore.Exchange
 	code     codes.Code
-	options  message.Options
+	options  *observationidentity.RequestOptions
 	// payload is that of a FETCH request, or nil.
 	payload *observationidentity.Payload
 	// handled tells whether the application got the request.
@@ -529,6 +530,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreProcessor:                 cfg.OSCORE,
 		oscoreProxy:                     cfg.OSCOREProxy,
 		oscoreErrorResponses:            cfg.OSCOREErrorResponses,
+		oscoreMaxObservations:           cfg.OSCOREMaxObservations,
 		oscoreExchangeTimeout:           cfg.OSCOREExchangeTimeout,
 		oscoreExchanges:                 oscore.NewExchangeTracker[tcpOSCOREExchange](),
 		oscoreRequiredResponses:         oscore.NewResponseRequirements(),
@@ -1457,7 +1459,7 @@ func (cc *Conn) unprotectIncomingRequest(req *pool.Message) error {
 			context:  securityContext,
 			exchange: exchange,
 			code:     plaintext.Code,
-			options:  oscore.CloneOptions(plaintext.Options),
+			options:  observationidentity.NewRequestOptions(plaintext.Options),
 			payload:  observationidentity.NewPayload(plaintext),
 			handled:  &observationidentity.Handled{},
 			arrival:  cc.oscoreRequestArrivals.Add(1),
@@ -1468,7 +1470,7 @@ func (cc *Conn) unprotectIncomingRequest(req *pool.Message) error {
 	if securityContext == nil {
 		req.SetContext(context.WithValue(req.Context(), tcpPlaintextRequestContextKey{}, tcpOSCORERequestContext{
 			code:    plaintext.Code,
-			options: oscore.CloneOptions(plaintext.Options),
+			options: observationidentity.NewRequestOptions(plaintext.Options),
 			payload: observationidentity.NewPayload(plaintext),
 			arrival: cc.oscoreRequestArrivals.Add(1),
 			conn:    cc,
@@ -1814,7 +1816,7 @@ func (cc *Conn) answersPending(resp *pool.Message, state protectedtokens.State, 
 	if waits {
 		current = pending.binding
 	}
-	if ambiguous && protected && carried.exchange != current.exchange && !carried.options.HasOption(message.Observe) {
+	if ambiguous && protected && carried.exchange != current.exchange && !carried.options.HasObserve() {
 		// The request made the application write resp for either observer.
 		return false, errAmbiguousToken(resp)
 	}
@@ -1900,7 +1902,7 @@ func (cc *Conn) refuseAnswerToAnotherRequest(resp *pool.Message, waits bool, pen
 // resource must be the same, for a FETCH also the payload. The request must be
 // of the OSCORE identity that observes; a plaintext one has no identity.
 func (c tcpOSCORERequestContext) mayNotify(resp *pool.Message, current tcpOSCORERequestContext) bool {
-	if !current.options.HasOption(message.Observe) {
+	if !current.options.HasObserve() {
 		return false
 	}
 	if c.context != nil && !observationidentity.Same(c.context, current.context) {
@@ -2001,6 +2003,34 @@ func (cc *Conn) protectNotification(resp *pool.Message, key string, binding tcpO
 	}
 	cc.notificationAllowedLocked(key)
 	return nothingToRestore, false, nil
+}
+
+// limitObservations removes Observe from resp, the response to the request of
+// binding, when that registers an observation although the connection has as many
+// as it remembers: the client then knows that there is none (RFC
+// 7641 section 4.1), and a notification for it is refused. The peer may end an
+// observation without the connection noticing, e.g. with a deregistration that
+// names the resource differently, so their number needs a limit. A registration
+// that was accepted stays so when its response is not sent and another one takes
+// its place before the response is sent again (see Handled.MayObserve).
+func (cc *Conn) limitObservations(resp *pool.Message, binding tcpOSCORERequestContext) {
+	limit := cc.oscoreMaxObservations
+	if limit <= 0 {
+		return
+	}
+	if observe, err := binding.options.Observe(); err != nil || observe != 0 || !resp.HasOption(message.Observe) {
+		return
+	}
+	cc.oscoreMu.Lock()
+	accepted := binding.handled.MayObserve(binding.arrival, true, func() bool {
+		_, observed := cc.oscoreObservations[binding.token]
+		return observed || len(cc.oscoreObservations) < limit
+	})
+	cc.oscoreMu.Unlock()
+	if !accepted {
+		resp.Remove(message.Observe)
+		cc.session.errors(fmt.Errorf("registration with token %v refused: too many OSCORE observations, limit %d", resp.Token(), limit))
+	}
 }
 
 // storeObservationLocked stores binding as the observation of key, with a new
@@ -3030,6 +3060,7 @@ func (cc *Conn) protectTCPResponseForRequest(
 	observeValue uint32,
 	observeErr error,
 ) error {
+	cc.limitObservations(response, binding)
 	deregistered := observeErr == nil && observeValue == 1 && response.Code() < codes.BadRequest
 	if err := protectTCPResponse(response, binding); err != nil {
 		return err
@@ -3418,6 +3449,7 @@ func (cc *Conn) protectSeparateResponse(resp *pool.Message, key string, state pr
 // request of pending, and records that the request is answered (see
 // commitSeparateResponse).
 func (cc *Conn) answerPendingRequest(resp *pool.Message, key string, pending tcpPendingOSCOREResponse) (func() bool, error) {
+	cc.limitObservations(resp, pending.binding)
 	response, err := poolMessageToOSCOREMessage(resp)
 	if err != nil {
 		return nil, fmt.Errorf("read separate response for OSCORE: %w", err)

@@ -36,11 +36,11 @@ func TestRequestSame(t *testing.T) {
 	a, b := requestTestContext(t, "a"), requestTestContext(t, "b")
 	fetch := func(payload string, options ...message.Option) Request {
 		msg := message.Message{Code: codes.FETCH, Payload: []byte(payload), Options: requestTestOptions("x", options...)}
-		return Request{Context: a, Code: msg.Code, Options: msg.Options, Payload: NewPayload(msg)}
+		return Request{Context: a, Code: msg.Code, Options: NewRequestOptions(msg.Options), Payload: NewPayload(msg)}
 	}
 	get := func(securityContext *oscore.Context, path string, options ...message.Option) Request {
 		msg := message.Message{Code: codes.GET, Options: requestTestOptions(path, options...)}
-		return Request{Context: securityContext, Code: msg.Code, Options: msg.Options, Payload: NewPayload(msg)}
+		return Request{Context: securityContext, Code: msg.Code, Options: NewRequestOptions(msg.Options), Payload: NewPayload(msg)}
 	}
 	option := func(id message.OptionID, value string) message.Option {
 		return message.Option{ID: id, Value: []byte(value)}
@@ -69,7 +69,7 @@ func TestRequestSame(t *testing.T) {
 		{name: "another representation", a: get(a, "x"), b: get(a, "x", option(message.Accept, "\x32"))},
 		{name: "another identity", a: get(a, "x"), b: get(b, "x")},
 		{name: "another method", a: get(a, "x"), b: fetch("")},
-		{name: "another method without a payload to compare", a: get(a, "x"), b: Request{Context: a, Code: codes.POST, Options: requestTestOptions("x")}},
+		{name: "another method without a payload to compare", a: get(a, "x"), b: Request{Context: a, Code: codes.POST, Options: NewRequestOptions(requestTestOptions("x"))}},
 		{name: "same payload", a: fetch("q"), b: fetch("q", otherTag), want: true},
 		{name: "another payload", a: fetch("q"), b: fetch("r")},
 		{name: "itself", a: unknown, b: unknown, want: true},
@@ -135,7 +135,9 @@ func TestHandled(t *testing.T) {
 }
 
 func TestRequests(t *testing.T) {
-	request := func(path string) Request { return Request{Code: codes.GET, Options: requestTestOptions(path)} }
+	request := func(path string) Request {
+		return Request{Code: codes.GET, Options: NewRequestOptions(requestTestOptions(path))}
+	}
 	a, b := request("a"), request("b")
 	var none Requests
 	require.False(t, none.HasOther(a))
@@ -168,7 +170,7 @@ func TestRequests(t *testing.T) {
 // A registration that came after the one that ended is not forgotten with it.
 func TestRequestsWithoutUntil(t *testing.T) {
 	request := func(path string, arrival uint64) Request {
-		return Request{Code: codes.GET, Options: requestTestOptions(path), Arrival: arrival}
+		return Request{Code: codes.GET, Options: NewRequestOptions(requestTestOptions(path)), Arrival: arrival}
 	}
 	set := Requests{}.With(request("a", 2)).With(request("b", 1))
 	other := request("c", 0)
@@ -185,7 +187,9 @@ func TestRequestsWithoutUntil(t *testing.T) {
 // count before.
 func TestRequestsWithUnknownPayload(t *testing.T) {
 	msg := message.Message{Code: codes.FETCH, Payload: []byte("q"), Options: message.Options{{ID: message.Block1, Value: []byte{0x10}}, {ID: message.RequestTag, Value: []byte{1}}}}
-	request := func() Request { return Request{Code: msg.Code, Options: msg.Options, Payload: NewPayload(msg)} }
+	request := func() Request {
+		return Request{Code: msg.Code, Options: NewRequestOptions(msg.Options), Payload: NewPayload(msg)}
+	}
 	set := func(r Request, body string) {
 		message := pool.NewMessage(context.Background())
 		message.SetBody(bytes.NewReader([]byte(body)))
@@ -253,6 +257,22 @@ func TestShareHandled(t *testing.T) {
 	require.Equal(t, uint64(4), (*Handled)(nil).Until(4))
 }
 
+func TestHandledMayObserve(t *testing.T) {
+	yes, no := func() bool { return true }, func() bool { return false }
+	require.True(t, (*Handled)(nil).MayObserve(1, true, yes))
+	require.False(t, (*Handled)(nil).MayObserve(1, true, no))
+
+	first, again := &Handled{}, &Handled{}
+	ShareHandled(WithReceivedRequest(context.Background(), Request{Handled: again}), first)
+	require.True(t, first.MayObserve(1, false, yes))
+	require.True(t, first.MayObserve(1, true, no), "the registration was accepted")
+	require.True(t, again.MayObserve(2, false, no), "a repeated answer tells the same")
+	require.True(t, again.MayObserve(2, true, yes), "it registers again")
+	require.False(t, again.MayObserve(3, true, no), "it registers again")
+	require.False(t, first.MayObserve(1, false, yes), "the registration was refused")
+	require.False(t, first.MayObserve(4, true, yes), "the registration was refused")
+}
+
 func TestReceivedRequest(t *testing.T) {
 	require.Nil(t, ReceivedRequest(nil)) //nolint:staticcheck // a message may have no context
 	require.Nil(t, ReceivedRequest(context.Background()))
@@ -261,8 +281,8 @@ func TestReceivedRequest(t *testing.T) {
 
 func TestRecipientCheckRequest(t *testing.T) {
 	securityContext := requestTestContext(t, "a")
-	first := Request{Context: securityContext, Code: codes.GET, Options: requestTestOptions("x")}
-	second := Request{Context: securityContext, Code: codes.GET, Options: requestTestOptions("y")}
+	first := Request{Context: securityContext, Code: codes.GET, Options: NewRequestOptions(requestTestOptions("x"))}
+	second := Request{Context: securityContext, Code: codes.GET, Options: NewRequestOptions(requestTestOptions("y"))}
 	recipient := Recipient{Context: securityContext, Request: first}
 	require.NoError(t, recipient.CheckRequest(first))
 	require.ErrorIs(t, recipient.CheckRequest(second), ErrAmbiguousToken)

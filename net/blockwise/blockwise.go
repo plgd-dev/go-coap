@@ -750,8 +750,10 @@ type sendingMatch struct {
 // answers, when the connection tells it (see
 // observationidentity.WithAnsweredRequest). The zero value describes none.
 type answeredRequest struct {
-	key            blockwiseKey
-	payloadOptions requestPayloadOptions
+	// options is nil when the request is not known.
+	options  *observationidentity.RequestOptions
+	code     codes.Code
+	endpoint string
 	// payload is that of a FETCH, or nil.
 	payload *observationidentity.Payload
 }
@@ -760,40 +762,37 @@ type answeredRequest struct {
 // remoteAddr, answers.
 func answeredRequestOf(response *pool.Message, remoteAddr net.Addr) answeredRequest {
 	request, ok := observationidentity.AnsweredRequest(response.Context())
-	if !ok || remoteAddr == nil {
+	if !ok || request.Options == nil || remoteAddr == nil {
 		return answeredRequest{}
 	}
-	answered := newAnsweredRequest(request.Code, request.Options, remoteAddr)
-	answered.payload = request.Payload
-	return answered
-}
-
-// newAnsweredRequest describes a request by its method, options and endpoint,
-// without those that its Block2 continuations need not repeat: Observe,
-// Request-Tag, ETag, Hop-Limit and the options that describe its payload, which
-// are kept aside.
-func newAnsweredRequest(code codes.Code, options message.Options, remoteAddr net.Addr) answeredRequest {
-	repeated := slices.DeleteFunc(slices.Clone(options), func(option message.Option) bool {
-		return option.ID == message.ETag || option.ID == message.HopLimit
-	})
 	return answeredRequest{
-		key:            hashRequestKey(code, repeated, remoteAddr.String(), false, false, false),
-		payloadOptions: requestPayloadOptionsOf(code, options),
+		options:  request.Options,
+		code:     request.Code,
+		endpoint: remoteAddr.String(),
+		payload:  request.Payload,
 	}
 }
 
 // admits reports whether received, a request from remoteAddr, may continue the
-// response to a: it names the same resource, or a is not known. A continuation of
-// a FETCH need not carry the payload, but one that does names the resource with it.
+// response to a: it names the same resource, or a is not known. A continuation
+// need not carry the payload of a FETCH, but one that does names the resource
+// with it, nor the options that describe the payload of another method (see
+// stripsRequestPayloadOptions).
 func (a answeredRequest) admits(received receivedMessageSnapshot, remoteAddr net.Addr) bool {
-	if a.key.isZero() || remoteAddr == nil {
+	if a.options == nil || remoteAddr == nil {
 		return true
 	}
 	if payload := continuationPayloadOf(received.payload); payload.valid && a.payload.IsOther(payload.digest) {
 		return false
 	}
-	continuation := newAnsweredRequest(received.code, received.options, remoteAddr)
-	return a.key == continuation.key && a.payloadOptions.admitsContinuation(continuation.payloadOptions)
+	if a.code != received.code || a.endpoint != remoteAddr.String() {
+		return false
+	}
+	continuation := observationidentity.NewRequestOptions(received.options)
+	if stripsRequestPayloadOptions(a.code) {
+		return a.options.NameSameButPayload(continuation)
+	}
+	return a.options.NameSame(continuation)
 }
 
 // answersOther reports whether received, which selected the transfer of s, is a
