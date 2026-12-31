@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/blockoptions"
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
@@ -2715,8 +2716,15 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 		}
 		// The handler may take over rm with Hijack, and release or change it.
 		ctx, request := rm.Context(), handlerRequestOf(rm)
-		next(rw, rm)
+		if blockoptions.RequiresStoredResponse(rm) {
+			// Block-wise saw only the outer options. The transfer it stores is
+			// that of the protected response, so none can match inner ones.
+			rw.Message().SetCode(codes.RequestEntityIncomplete)
+		} else {
+			next(rw, rm)
+		}
 		if hasOSCOREContext(ctx) {
+			blockoptions.RemoveResponseBlock1(rw.Message())
 			cc.protectOuterBlockwiseResponse(ctx, rw, request)
 		}
 		if m != rm {
