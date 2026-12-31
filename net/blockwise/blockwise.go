@@ -7544,6 +7544,18 @@ func (b *BlockWise[C]) FetchesNotification(token message.Token) bool {
 	return element != nil && element.Data().continuationOf != nil
 }
 
+// FetchedNotificationOf returns the token of the observation whose notification
+// a request with token fetches the rest of, also of the response to the
+// registration, and whether it fetches one at all (see FetchesNotification). The
+// peer may also send notifications for a request without a token.
+func (b *BlockWise[C]) FetchedNotificationOf(token message.Token) (observation message.Token, ok bool) {
+	element := b.sendingMessagesCache.Load(tokenExchangeKey(token))
+	if element == nil || element.Data().continuationOf == nil {
+		return nil, false
+	}
+	return element.Data().continuationOf.token, true
+}
+
 // TokenInUse reports whether a transfer with token, which must not be empty, is
 // in progress, also between two of its blocks.
 func (b *BlockWise[C]) TokenInUse(token message.Token) bool {

@@ -620,6 +620,7 @@ type Conn struct {
 
 	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
+	block2Continuations   block2Continuations
 	// fullQueueBypasses counts the piggybacked responses handled outside a
 	// full received message queue (see reserveFullQueueBypass).
 	fullQueueBypasses    atomic.Int32
@@ -3946,7 +3947,7 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		return err
 	}
 	if response.HasOption(message.Block2) && !isRequestClassCode(reqCode) {
-		return cc.writeBlock2Continuation(response, afterWrite)
+		return cc.queueBlock2Continuation(response, afterWrite)
 	}
 	if response.HasOption(message.Block2) {
 		err := cc.writeMessageAsync(response)
@@ -3967,14 +3968,157 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 	return err
 }
 
-// writeBlock2Continuation sends the request for the next Block2 block from a
-// goroutine, so that acquiring an outstanding slot does not block this receive loop.
-func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func()) error {
-	continuation := cc.AcquireMessage(response.Context())
-	if err := response.Clone(continuation); err != nil {
-		cc.ReleaseMessage(continuation)
+// maxBlock2Continuations limits the notifications of a connection whose Block2
+// continuation requests are being written or wait for it, apart from one of each
+// observation.
+const maxBlock2Continuations = 1024
+
+// block2Continuation is a request for the next Block2 block that is not
+// written yet.
+type block2Continuation struct {
+	request    *pool.Message
+	afterWrite func()
+	// notification tells that request fetches the rest of a notification, and
+	// observation is then the token of the observation, which may be empty.
+	notification bool
+	observation  string
+}
+
+// block2ContinuationKey names the transfer that a Block2 continuation request
+// belongs to. With OSCORE, the final response to an Observe registration and
+// the response to its deregistration have the same token, and the requests for
+// their next blocks do not wait for each other: registration is that of the
+// former, and nil for the latter.
+//
+// A request may reuse the token of an earlier one that has ended. Its
+// continuation does not wait for an acknowledgement or a slot that one of the
+// earlier request still waits for: the write of that one ends with its request.
+type block2ContinuationKey struct {
+	token        string
+	registration *udpOSCORERegistration
+}
+
+func block2ContinuationKeyOf(request *pool.Message) block2ContinuationKey {
+	return block2ContinuationKey{token: string(request.Token()), registration: continuedOSCORERegistration(request)}
+}
+
+// block2Continuations holds the Block2 continuation requests of a connection.
+// The peer decides how many of them are made, as each block it sends, also a
+// repeated one, may cause one, and how long they wait, as an outstanding slot
+// (NSTART) stays taken until it acknowledges. So one request of a transfer is
+// written at a time, and of those made meanwhile only the newest is kept: it
+// asks for the block that the transfer needs now.
+//
+// The application decides how many requests and observations it has, and one
+// transfer of each is always admitted: also a registration waits for its first
+// response. The peer decides how many more notifications of an observation are
+// fetched, so those are limited.
+type block2Continuations struct {
+	mutex sync.Mutex
+	// writing has the transfers with a request being written.
+	writing map[block2ContinuationKey]block2ContinuationWrite
+	// admitted has the observations with a transfer in writing that is not
+	// limited.
+	admitted map[string]struct{}
+	// limited is the number of the other transfers of notifications in writing.
+	limited int
+}
+
+// block2ContinuationWrite is a transfer with a request being written.
+type block2ContinuationWrite struct {
+	// next is the request to write after that one, or nil.
+	next *block2Continuation
+	// notification and observation are those of the first request, and
+	// limited tells that the transfer counts for the limit.
+	notification bool
+	observation  string
+	limited      bool
+}
+
+// add reports whether the caller has to write c now, and returns the request
+// that is not written: one that c replaces, or c itself when it is of a
+// notification and too many of them have a request.
+func (q *block2Continuations) add(key block2ContinuationKey, c *block2Continuation) (bool, *block2Continuation) {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	if write, ok := q.writing[key]; ok {
+		replaced := write.next
+		write.next = c
+		q.writing[key] = write
+		return false, replaced
+	}
+	if q.writing == nil {
+		q.writing = make(map[block2ContinuationKey]block2ContinuationWrite)
+		q.admitted = make(map[string]struct{})
+	}
+	write := block2ContinuationWrite{notification: c.notification, observation: c.observation}
+	if c.notification {
+		if _, write.limited = q.admitted[c.observation]; !write.limited {
+			q.admitted[c.observation] = struct{}{}
+		} else {
+			if q.limited >= maxBlock2Continuations {
+				return false, c
+			}
+			q.limited++
+		}
+	}
+	q.writing[key] = write
+	return true, nil
+}
+
+// written tells that the write of a request of a transfer has ended, and
+// returns the one to write next, or nil.
+func (q *block2Continuations) written(key block2ContinuationKey) *block2Continuation {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	write := q.writing[key]
+	if c := write.next; c != nil {
+		write.next = nil
+		q.writing[key] = write
+		return c
+	}
+	delete(q.writing, key)
+	switch {
+	case write.limited:
+		q.limited--
+	case write.notification:
+		delete(q.admitted, write.observation)
+	}
+	return nil
+}
+
+// queueBlock2Continuation sends the request for the next Block2 block, after
+// an earlier one of its transfer when that is still being written (see
+// block2Continuations).
+func (cc *Conn) queueBlock2Continuation(response *pool.Message, afterWrite func()) error {
+	request := cc.AcquireMessage(response.Context())
+	if err := response.Clone(request); err != nil {
+		cc.ReleaseMessage(request)
 		return fmt.Errorf("cannot clone Block2 continuation request: %w", err)
 	}
+	c := &block2Continuation{request: request, afterWrite: afterWrite}
+	if cc.blockWise != nil {
+		observation, notification := cc.blockWise.FetchedNotificationOf(request.Token())
+		c.notification, c.observation = notification, string(observation)
+	}
+	write, dropped := cc.block2Continuations.add(block2ContinuationKeyOf(request), c)
+	if dropped != nil {
+		if dropped == c {
+			cc.debugf("udp: Block2 continuation dropped, too many of them wait: token=%v", request.Token())
+		}
+		cc.ReleaseMessage(dropped.request)
+	}
+	if write {
+		cc.writeBlock2Continuation(c)
+	}
+	return nil
+}
+
+// writeBlock2Continuation writes c from a goroutine, so that acquiring an
+// outstanding slot does not block this receive loop, and then the request
+// that follows it.
+func (cc *Conn) writeBlock2Continuation(c *block2Continuation) {
+	continuation, afterWrite := c.request, c.afterWrite
 	// Acquiring an outstanding slot can wait for an ACK handled by this receive loop.
 	requestContext := continuation.Context()
 	if requestContext == nil {
@@ -4008,12 +4152,19 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 		cleanupOnce.Do(releaseContinuation)
 	}
 	// The goroutine owns only the cloned continuation and afterWrite's
-	// callback state; req and response are not accessed after this point.
+	// callback state; the response it was cloned from is not accessed.
+	key := block2ContinuationKeyOf(continuation)
 	go func() {
 		defer cc.ReleaseMessage(continuation)
-		// The share of the first write is released once the write has
-		// ended, not after afterWrite, whose callbacks may block.
-		releaseFirstWrite := sync.OnceFunc(releaseContinuation)
+		// The share of the first write is released, and the next request
+		// written, once the write has ended, not after afterWrite, whose
+		// callbacks may block.
+		releaseFirstWrite := sync.OnceFunc(func() {
+			releaseContinuation()
+			if next := cc.block2Continuations.written(key); next != nil {
+				cc.writeBlock2Continuation(next)
+			}
+		})
 		defer releaseFirstWrite()
 		err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation)
 		releaseFirstWrite()
@@ -4037,7 +4188,6 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 		// The handler has returned, so track the post-write callbacks on their own.
 		cc.runReceivedMessageHandler(afterWrite)
 	}()
-	return nil
 }
 
 // continuationAbandoned reports whether the synchronous request-class write at

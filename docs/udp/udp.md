@@ -818,6 +818,15 @@ Request-Tag only to a request that it sends in blocks. The Request-Tag is part
 of the cache key, so a proxy that does not know its meaning does not answer one
 FETCH from the cached response to another (RFC 9175 §3.3).
 
+A request for the next block of a Block2 response is Confirmable, so it waits
+while NSTART requests are outstanding (RFC 7252 §4.7). One such request waits
+for each transfer. When repeated blocks cause more of them meanwhile, only the
+newest is sent after it. When several notifications of an observation wait at
+once, at most 1024 of them on a connection, besides one of each observation, can
+have such a request: the rest of a further one is not requested, so the
+application does not get it. The requests and registrations of the application
+itself are not limited here.
+
 An Observe callback runs for one notification at a time, in the order the
 notifications were accepted. It may send requests on the same connection and
 wait for their responses. A notification that arrives meanwhile is delivered
