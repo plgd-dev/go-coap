@@ -4226,9 +4226,9 @@ func (cc *Conn) isOSCORERequestMessage(req *pool.Message) bool {
 		}
 		return codes.IsRequestClassCode(req.Code())
 	}
-	if cc.requiresOSCOREResponse(req.Token()) {
-		return false
-	}
+	// A message without the OSCORE option is a request by its code alone, so
+	// that every one meets the plaintext policy. The peer picks its token, also
+	// one that awaits a protected response, and that state may end at any time.
 	return codes.IsRequestClassCode(req.Code())
 }
 
@@ -4247,10 +4247,6 @@ func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
 		} else if !option.SenderIDSet && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
 			req.SetCode(codes.Content)
 		}
-		return
-	}
-	if cc.requiresOSCOREResponse(req.Token()) && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
-		req.SetCode(codes.Content)
 	}
 }
 

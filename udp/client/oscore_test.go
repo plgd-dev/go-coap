@@ -1215,6 +1215,100 @@ func TestProcessIncomingOSCOREMessageUsesOSCOREOptionDirection(t *testing.T) {
 	})
 }
 
+// The plaintext policy must refuse a plaintext request even while its token
+// awaits a protected response. That state may end during classification, and
+// a request left to the response path would then reach the handler.
+func TestOSCOREPlaintextRequestWithPendingTokenIsSubjectToPolicy(t *testing.T) {
+	for _, outerBlockwise := range []bool{false, true} {
+		for _, block := range []message.OptionID{0, message.Block1, message.Block2} {
+			for _, code := range []codes.Code{codes.GET, codes.PUT, codes.IPATCH, 31} {
+				t.Run(fmt.Sprintf("outerBlockwise=%v/block=%v/%v", outerBlockwise, block, code), func(t *testing.T) {
+					_, pending, session := newOSCOREControlMessageTestConn(t)
+					var reported error
+					cfg := DefaultConfig
+					cfg.OSCORE = pending.oscoreProcessor
+					cfg.OSCOREOuterBlockwise = outerBlockwise
+					cfg.Errors = func(err error) { reported = err }
+					cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+						t.Error("the handler got a plaintext request")
+					}
+					cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+						return blockwise.New(cc, time.Minute, cfg.Errors, nil)
+					}))
+					defer func() { _ = cc.Close() }()
+
+					const token = "pending"
+					cc.oscoreRequiredResponses.Add(token, oscore.Exchange{}, time.Time{})
+					req := cc.AcquireMessage(context.Background())
+					req.SetCode(code)
+					req.SetType(message.Confirmable)
+					req.SetMessageID(1)
+					req.SetToken(message.Token(token))
+					if block != 0 {
+						value, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+						require.NoError(t, err)
+						req.SetOptionUint32(block, value)
+					}
+
+					dropped := cc.processIncomingOSCOREMessage(req, nil)
+					require.Equal(t, !outerBlockwise || block == 0, dropped, "with Outer Blockwise the policy runs once the body is reassembled")
+					if !dropped {
+						require.Equal(t, code, req.Code())
+						cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
+					}
+					if block == message.Block2 && code > codes.IPATCH && outerBlockwise {
+						// Block-wise refuses it before the policy.
+						require.Error(t, reported)
+						return
+					}
+					require.ErrorIs(t, reported, oscore.ErrPlaintextDisabled)
+				})
+			}
+		}
+	}
+}
+
+// With plaintext allowed, such a request is served.
+func TestOSCOREPlaintextRequestWithPendingTokenIsServedWhenAllowed(t *testing.T) {
+	for _, outerBlockwise := range []bool{false, true} {
+		for _, block := range []message.OptionID{0, message.Block1, message.Block2} {
+			t.Run(fmt.Sprintf("outerBlockwise=%v/block=%v", outerBlockwise, block), func(t *testing.T) {
+				tc := newBadOptionTestConn(t, oscore.PlaintextAllowed)
+				session := newRecordingSession()
+				cfg := DefaultConfig
+				cfg.OSCORE = tc.cc.oscoreProcessor
+				cfg.OSCOREOuterBlockwise = outerBlockwise
+				cfg.Errors = func(err error) { t.Error(err) }
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					if err := w.SetResponse(codes.Changed, message.TextPlain, nil); err != nil {
+						t.Error(err)
+					}
+				}
+				cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+					return blockwise.New(cc, time.Minute, cfg.Errors, nil)
+				}))
+				defer func() { _ = cc.Close() }()
+
+				const token = "pending"
+				cc.oscoreRequiredResponses.Add(token, oscore.Exchange{}, time.Time{})
+				req := pool.NewMessage(context.Background())
+				req.SetCode(codes.PUT)
+				req.SetType(message.Confirmable)
+				req.SetMessageID(1)
+				req.SetToken(message.Token(token))
+				if block != 0 {
+					req.SetOptionUint32(block, uint32(blockwise.SZX16))
+				}
+				datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+				require.NoError(t, cc.Process(nil, datagram))
+				require.Eventually(t, func() bool { return session.writtenCount() == 1 }, 5*time.Second, time.Millisecond)
+				require.Equal(t, codes.Changed, session.lastWritten().Code())
+			})
+		}
+	}
+}
+
 func TestOSCOREOuterBlockwiseProxyRejectsOversizedResponse(t *testing.T) {
 	option, err := (oscore.OptionValue{
 		PartialIV:   []byte{1},
