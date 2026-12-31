@@ -508,6 +508,36 @@ func TestSetMessageWritesWithClientConnectionContext(t *testing.T) {
 	require.NoError(t, cc.Context().Err(), "a canceled source context must not close this connection")
 }
 
+func TestSetMessageWritesReceivedResponse(t *testing.T) {
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = false
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		received := pool.NewMessage(context.Background())
+		// an Acknowledgement with code 2.00, message ID 9 and token 07
+		_, err := received.UnmarshalWithDecoder(coder.DefaultCoder, []byte{0x61, 0x40, 0x00, 0x09, 0x07})
+		require.NoError(t, err)
+		received.SetToken(r.Token())
+		w.SetMessage(received)
+	}
+	cc := NewConnWithOpts(session, &cfg)
+
+	req := cc.AcquireMessage(cc.Context())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	req.SetMessageID(42)
+	cc.ProcessReceivedMessage(req)
+
+	require.Equal(t, 1, session.writtenCount())
+	written := session.firstWritten()
+	require.Equal(t, codes.Code(0x40), written.Code())
+	require.Equal(t, message.Acknowledgement, written.Type())
+	require.Equal(t, int32(42), written.MessageID())
+	require.Equal(t, message.Token{1}, written.Token())
+}
+
 func TestBlock2ContinuationKeepsTransferContext(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()

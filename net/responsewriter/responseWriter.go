@@ -160,12 +160,26 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 // context abandons only its exchange. See Message for a response modified in
 // place.
 //
+// m is marked as modified, so a response received from another peer is sent
+// even if it was not changed.
+//
+// The writer takes ownership of m (see pool.Message.Hijack), so a handler may
+// also set the request it received.
+//
 // Setting the current response again changes nothing: it is not released.
 func (r *ResponseWriter[C]) SetMessage(m *pool.Message) {
 	if m == r.response {
 		return
 	}
 	r.cc.ReleaseMessage(r.response)
+	if m != nil {
+		// The transport must not release a received message that is now the
+		// response.
+		m.Hijack()
+		// A decoded message is not modified, and only a modified response is
+		// written.
+		m.SetModified(true)
+	}
 	r.response = m
 	r.replaced = true
 }
@@ -194,7 +208,13 @@ func (r *ResponseWriter[C]) Message() *pool.Message {
 // replaced one and its control message is replaced. Block-wise swaps in the
 // blocks of a split response this way, so a response installed with
 // SetMessage never sends control information it brought from elsewhere.
+//
+// The writer takes ownership of m, as with SetMessage; the returned message
+// belongs to the caller.
 func (r *ResponseWriter[C]) Swap(m *pool.Message) *pool.Message {
+	if m != nil {
+		m.Hijack()
+	}
 	tmp := r.response
 	r.response = m
 	return tmp

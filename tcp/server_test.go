@@ -593,3 +593,39 @@ func TestServerHandlerPingReceivesPongWhileQueueIsFull(t *testing.T) {
 		require.FailNow(t, "ping did not return")
 	}
 }
+
+func TestServerSendsRequestSetAsResponse(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, listener.Close()) }()
+	s := tcp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		r.SetCode(codes.Content)
+		r.Remove(message.URIPath)
+		w.SetMessage(r)
+	}))
+	var wg sync.WaitGroup
+	defer func() {
+		s.Stop()
+		wg.Wait()
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(listener))
+	}()
+
+	cc, err := tcp.Dial(listener.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := cc.Post(ctx, "/a", message.AppOctets, bytes.NewReader([]byte("echo")))
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("echo"), body)
+}
