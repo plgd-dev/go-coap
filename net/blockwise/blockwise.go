@@ -3371,7 +3371,8 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, newBufLen)
+	// A BERT block may be as large as a message, the body may be far smaller.
+	buf := make([]byte, min(newBufLen, payloadSize))
 	newOff, err := r.Body().Seek(0, io.SeekStart)
 	if err != nil {
 		return nil, fmt.Errorf("cannot seek in payload: %w", err)
@@ -5883,11 +5884,9 @@ func (b *BlockWise[C]) createBlockMessage(sendingMessage *pool.Message, szx SZX,
 		b.cc.ReleaseMessage(sendMessage)
 		return nil, false, fmt.Errorf("cannot seek to requested offset(%v != %v)", off, offSeek)
 	}
-	buf := make([]byte, 1024)
-	if int64(len(buf)) < newBufLen {
-		buf = make([]byte, newBufLen)
-	}
-	buf = buf[:newBufLen]
+	// As in prepareSendingRequest. The one byte past the end of the body makes
+	// the read there fail with io.EOF.
+	buf := make([]byte, min(newBufLen, max(payloadSize-off, 1)))
 
 	readed, err := io.ReadFull(body, buf)
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
