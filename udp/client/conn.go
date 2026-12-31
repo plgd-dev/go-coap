@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"net"
 	"strconv"
@@ -615,6 +616,7 @@ func (m *midElement) GetMessage(cc *Conn) (*pool.Message, bool, error) {
 
 type pendingMessage struct {
 	sequence uint64
+	digest   uint64
 	expires  time.Time
 }
 
@@ -3178,12 +3180,12 @@ func (cc *Conn) addVerifiedResponseToCache(requestContext context.Context, mid i
 // addOrderedResponseToCache is addResponseToCache for the response to a message
 // with the arrival order (see receipt).
 func (cc *Conn) addOrderedResponseToCache(reqID int32, order uint64, resp *pool.Message) error {
-	receivedAt := cc.pendingReceivedAt(reqID, time.Now())
+	receivedAt, request := cc.pendingReceipt(reqID, time.Now())
 	if cc.oscoreProcessor == nil || !isVerifiedByOSCORE(reqID) {
 		// Only a message that OSCORE verified is recorded. The response to any
 		// other must not be stored with oscoreMu held: that reads its body,
 		// which may be one of the application that blocks.
-		_, err := cc.storeResponse(reqID, order, receivedAt, resp)
+		_, err := cc.storeResponse(reqID, order, receivedAt, request, resp)
 		return err
 	}
 	// The response is stored and recorded in one step, so that a copy of the
@@ -3204,7 +3206,7 @@ func (cc *Conn) addOrderedResponseToCache(reqID int32, order uint64, resp *pool.
 	}
 	// The cache may still hold the reply to a later message whose record was
 	// evicted, and then keeps it.
-	stored, err := cc.storeResponse(reqID, order, receivedAt, resp)
+	stored, err := cc.storeResponse(reqID, order, receivedAt, request, resp)
 	if err != nil {
 		return err
 	}
@@ -3230,27 +3232,29 @@ func (cc *Conn) replyDigest(reply *pool.Message) (oscoreReplyDigest, error) {
 }
 
 // storeResponse reports false when the default cache keeps an earlier response
-// instead of resp. A cache set by the application cannot tell.
-func (cc *Conn) storeResponse(reqID int32, order uint64, receivedAt time.Time, resp *pool.Message) (bool, error) {
+// instead of resp. A cache set by the application cannot tell. request is the
+// digest of the request, zero if it is not known.
+func (cc *Conn) storeResponse(reqID int32, order uint64, receivedAt time.Time, request uint64, resp *pool.Message) (bool, error) {
 	key := strconv.Itoa(int(reqID))
 	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
-		return tracker.storeReceived(key, resp, receivedAt, order)
+		return tracker.storeReceived(key, resp, receivedAt, order, request)
 	}
 	return true, cc.responseMsgCache.Store(key, resp)
 }
 
-// pendingReceivedAt returns when the message mid still being processed was
-// received, or zero if it is not tracked, as with in-flight tracking disabled
-// (MaxPendingMessages zero): the response then expires ExchangeLifetime after
-// it is stored.
-func (cc *Conn) pendingReceivedAt(mid int32, now time.Time) time.Time {
+// pendingReceipt returns when the message mid still being processed was
+// received, and its digest, or zeros if it is not tracked, as with in-flight
+// tracking disabled (MaxPendingMessages zero): the response then expires
+// ExchangeLifetime after it is stored, and it is repeated to any request with
+// its message ID.
+func (cc *Conn) pendingReceipt(mid int32, now time.Time) (time.Time, uint64) {
 	cc.pendingMessagesMutex.Lock()
 	defer cc.pendingMessagesMutex.Unlock()
 	pending, ok := cc.pendingMessages[mid]
 	if !ok || !now.Before(pending.expires) {
-		return time.Time{}
+		return time.Time{}, 0
 	}
-	return pending.expires.Add(-ExchangeLifetime)
+	return pending.expires.Add(-ExchangeLifetime), pending.digest
 }
 
 // hasCachedResponse reports whether the response cache holds a response to the
@@ -3275,11 +3279,42 @@ func (cc *Conn) tracksResponses() bool {
 // response to the peer's message mid; a custom cache reports
 // responseUnknown.
 func (cc *Conn) responseStateOf(mid int32, now time.Time) responseState {
+	state, _ := cc.answeredRequest(mid, now)
+	return state
+}
+
+// answeredRequest returns responseStateOf mid and the digest of the request
+// that the cached response answers, zero if it is not known.
+func (cc *Conn) answeredRequest(mid int32, now time.Time) (responseState, uint64) {
 	tracker, ok := cc.responseMsgCache.(responseTracker)
 	if !ok {
-		return responseUnknown
+		return responseUnknown, 0
 	}
-	return tracker.responseState(strconv.Itoa(int(mid)), now)
+	return tracker.answeredRequest(strconv.Itoa(int(mid)), now)
+}
+
+// requestDigestSeed makes a digest that a peer cannot predict.
+var requestDigestSeed = maphash.MakeSeed()
+
+// requestDigest returns the digest that tells a copy of a received datagram
+// from another one with the same message ID. The type is left out: a copy may
+// be sent as CON and as NON. The digest of an empty datagram is not known.
+func requestDigest(datagram []byte) uint64 {
+	if len(datagram) == 0 {
+		return 0
+	}
+	const typeBits = 0x30
+	var h maphash.Hash
+	h.SetSeed(requestDigestSeed)
+	_ = h.WriteByte(datagram[0] &^ typeBits)
+	_, _ = h.Write(datagram[1:])
+	return h.Sum64()
+}
+
+// isCopy reports whether two requests with the same message ID are copies by
+// their digests. A digest that is not known, zero, matches any.
+func isCopy(a, b uint64) bool {
+	return a == 0 || b == 0 || a == b
 }
 
 // duplicateMark is the decision, taken when a message is received, that it
@@ -4732,7 +4767,7 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
 		return processErr
 	}
-	return cc.enqueueIncomingRequest(req, nonBlocking, bypass)
+	return cc.enqueueIncomingRequest(req, requestDigest(datagram), nonBlocking, bypass)
 }
 
 // monitorRequest runs the request monitor, if one is set, and reports whether
@@ -4855,7 +4890,7 @@ func (cc *Conn) answersPendingRequest(req *pool.Message) bool {
 	return ok && elem.answeredByPiggybackedResponse(req)
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool, bypass *fullQueueBypass) error {
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, digest uint64, nonBlocking bool, bypass *fullQueueBypass) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
 	}
@@ -4879,13 +4914,15 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool, bypa
 		return nil
 	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
-		duplicate, err := cc.addPendingMessage(cc.receivedMessageID(req), req.Sequence(), time.Now())
+		id := cc.receivedMessageID(req)
+		duplicate, err := cc.addPendingMessage(id, req.Sequence(), digest, time.Now())
 		if err != nil {
 			cc.ReleaseMessage(req)
 			cc.errors(err)
 			return nil
 		}
-		if !cc.admitDuplicate(req, duplicate) {
+		if !cc.admitDuplicate(req, digest, duplicate) {
+			cc.deletePendingMessage(id, req.Sequence())
 			cc.ReleaseMessage(req)
 			return nil
 		}
@@ -4901,13 +4938,19 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool, bypa
 // its response is already cached: then it is answered from the cache, as a
 // peer that got the response may repeat the request before processing of the
 // original returned. With the default cache, a message whose response is
-// cached, or was evicted and its tombstone is live, is a duplicate too. A
-// message that OSCORE verified never is one (see isVerifiedByOSCORE).
-func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
+// cached, or was evicted and its tombstone is live, is a duplicate too. Only a
+// copy of the request is answered with its response or Empty ACK: another
+// request with that message ID is ignored. Once the response was evicted, only
+// the message ID is known, and any request with it counts as a copy. A message
+// that OSCORE verified never is a duplicate (see isVerifiedByOSCORE).
+func (cc *Conn) admitDuplicate(req *pool.Message, digest uint64, pending bool) bool {
 	if isVerifiedByOSCORE(cc.receivedMessageID(req)) {
 		return true
 	}
-	state := cc.responseStateOf(req.MessageID(), time.Now())
+	state, answered := cc.answeredRequest(req.MessageID(), time.Now())
+	if isRequestClassCode(req.Code()) && !isCopy(answered, digest) {
+		return false
+	}
 	if state == responseUnknown && pending && !cc.tracksResponses() && cc.hasCachedResponse(req.MessageID()) {
 		// A custom cache tells only by a lookup.
 		state = responseCached
@@ -5752,7 +5795,7 @@ func (cc *Conn) ReleaseMessageIfNotHijacked(m *pool.Message, generation uint64) 
 
 // addPendingMessage records the message mid, a number that receivedMessageID
 // returned, as being processed, and reports whether it was recorded already.
-func (cc *Conn) addPendingMessage(mid int32, sequence uint64, now time.Time) (bool, error) {
+func (cc *Conn) addPendingMessage(mid int32, sequence, digest uint64, now time.Time) (bool, error) {
 	if cc.maxPendingMessages == 0 {
 		return false, nil
 	}
@@ -5774,7 +5817,7 @@ func (cc *Conn) addPendingMessage(mid int32, sequence uint64, now time.Time) (bo
 	if cc.pendingMessages == nil {
 		cc.pendingMessages = make(map[int32]pendingMessage)
 	}
-	cc.pendingMessages[mid] = pendingMessage{sequence: sequence, expires: now.Add(ExchangeLifetime)}
+	cc.pendingMessages[mid] = pendingMessage{sequence: sequence, digest: digest, expires: now.Add(ExchangeLifetime)}
 	return false, nil
 }
 

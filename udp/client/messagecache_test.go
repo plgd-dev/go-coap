@@ -507,7 +507,7 @@ func TestMessageCacheAnchorsExpirationAtReceipt(t *testing.T) {
 
 	require.NoError(t, cc.addResponseToCache(1, resp))
 	receivedAt := time.Now().Add(-100 * time.Second)
-	_, err := cc.addPendingMessage(2, 1, receivedAt)
+	_, err := cc.addPendingMessage(2, 1, 0, receivedAt)
 	require.NoError(t, err)
 	require.NoError(t, cc.addResponseToCache(2, resp))
 	require.Equal(t, receivedAt.Add(ExchangeLifetime), entryExpiration(cache, "2"))
@@ -518,7 +518,7 @@ func TestMessageCacheAnchorsExpirationAtReceipt(t *testing.T) {
 	require.Equal(t, "2", front, "the response to the earlier request expires first")
 
 	// A request handled for longer than the exchange lifetime is not cached.
-	stored, err := cache.storeReceived("3", resp, time.Now().Add(-ExchangeLifetime-time.Second), 0)
+	stored, err := cache.storeReceived("3", resp, time.Now().Add(-ExchangeLifetime-time.Second), 0, 0)
 	require.NoError(t, err)
 	require.False(t, stored)
 	require.Equal(t, responseUnknown, cache.responseState("3", time.Now()))
@@ -549,7 +549,7 @@ func TestMessageCacheEvictsLateStoreThatExpiresFirst(t *testing.T) {
 	msg.SetType(message.Acknowledgement)
 	msg.SetMessageID(2)
 	msg.SetCode(codes.Content)
-	stored, err := m.storeReceived("2", msg, time.Now().Add(-100*time.Second), 0)
+	stored, err := m.storeReceived("2", msg, time.Now().Add(-100*time.Second), 0, 0)
 	require.NoError(t, err)
 	require.True(t, stored)
 	require.Equal(t, responseCached, m.responseState("1", time.Now()))
@@ -568,7 +568,7 @@ func TestMessageCacheWithoutPendingTrackingAnchorsAtStore(t *testing.T) {
 	cc := NewConnWithOpts(session, &cfg)
 	cache, ok := cc.responseMsgCache.(*messageCache)
 	require.True(t, ok)
-	_, err := cc.addPendingMessage(1, 1, time.Now().Add(-100*time.Second))
+	_, err := cc.addPendingMessage(1, 1, 0, time.Now().Add(-100*time.Second))
 	require.NoError(t, err)
 	resp := pool.NewMessage(context.Background())
 	resp.SetType(message.Acknowledgement)

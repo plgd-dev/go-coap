@@ -221,7 +221,7 @@ func TestOSCORERequestWithMessageIDOfRememberedPlaintextRequest(t *testing.T) {
 			}
 		})
 		// It takes the pending record and the lock of the message ID.
-		duplicate, err := s.cc.addPendingMessage(mid, 1<<40, time.Now())
+		duplicate, err := s.cc.addPendingMessage(mid, 1<<40, 0, time.Now())
 		require.NoError(t, err)
 		require.False(t, duplicate)
 		plaintext := pool.NewMessage(context.Background())
@@ -256,7 +256,7 @@ func TestOSCORERequestWithMessageIDOfEarlierProtectedRequest(t *testing.T) {
 	const mid = 1234
 	for name, remember := range map[string]func(*Conn) error{
 		"in progress": func(cc *Conn) error {
-			_, err := cc.addPendingMessage(verifiedMessageID(mid), 1<<40, time.Now())
+			_, err := cc.addPendingMessage(verifiedMessageID(mid), 1<<40, 0, time.Now())
 			return err
 		},
 		"in cache": func(cc *Conn) error {
@@ -973,7 +973,7 @@ func TestOSCORERepeatedPlaintextResponseIsNotProtected(t *testing.T) {
 	token := message.Token{0x02}
 	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
 		t.Run(typ.String(), func(t *testing.T) {
-			s := newMixedServer(t, func(*Config) {})
+			s := newMixedServer(t, func(cfg *Config) { cfg.MaxPendingMessages = 0 })
 			plaintext := s.request(typ, mid, token, "public")
 			s.receive(plaintext)
 			first := s.reply(1)
@@ -984,7 +984,8 @@ func TestOSCORERepeatedPlaintextResponseIsNotProtected(t *testing.T) {
 			s.requireProtected(registration, exchange, s.reply(2), "/obs")
 			observation := s.observation(token)
 
-			// A duplicate is told by its message ID, whatever its token is.
+			// Without the record of pending messages, a duplicate is told by its
+			// message ID, whatever its token is.
 			s.receive(s.request(typ, mid, message.Token{0x03}, "public"))
 			require.Equal(t, first, s.reply(3))
 			require.Equal(t, observation, s.observation(token))
@@ -1026,6 +1027,7 @@ func TestOSCOREChangedRepeatedResponseIsProtected(t *testing.T) {
 			t.Run(name+" "+typ.String(), func(t *testing.T) {
 				changed := atomic.NewBool(false)
 				s := newMixedServer(t, func(cfg *Config) {
+					cfg.MaxPendingMessages = 0
 					cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
 						cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 							handler(w, r)
@@ -1042,7 +1044,8 @@ func TestOSCOREChangedRepeatedResponseIsProtected(t *testing.T) {
 				s.receive(registration)
 				s.requireProtected(registration, exchange, s.reply(2), "/obs")
 
-				// A duplicate is told by its message ID, whatever its token is.
+				// Without the record of pending messages, a duplicate is told by its
+				// message ID, whatever its token is.
 				duplicate := s.request(typ, mid, message.Token{0x03}, "public")
 				s.receive(duplicate)
 				require.Equal(t, first, s.reply(3), "an unchanged reply is sent as it was")

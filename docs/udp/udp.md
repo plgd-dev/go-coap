@@ -362,7 +362,12 @@ is answered with the same response instead of being processed again
 received, so a duplicate that waits behind a slow handler is still not
 processed again.
 
-Only a duplicate request is answered with its cached response. A message
+Only a copy of the request is answered with its cached response or Empty
+Acknowledgement; it may be sent as confirmable or as non-confirmable. Another
+request that reuses the Message ID of an answered one is ignored, so a short
+request cannot draw the response to a longer one. The cache keeps no content
+of a request whose response it evicted, so any request with that Message ID
+then counts as a copy. A message
 that is not a request (a response or an Empty message) but reuses the Message
 ID of a request is a duplicate as well and is not processed again, with the
 exception for a custom cache described below, but it never gets the cached
@@ -377,7 +382,8 @@ instead: after a slow handler, a message that reuses the ID after the
 exchange lifetime (RFC 7252 §4.4) can then get the cached response of the
 earlier message, as before this cache was bounded. Disabling in-flight
 tracking also lets a duplicate that arrives while the original is still
-being handled be processed again.
+being handled be processed again, and the cached response is then repeated to
+every request with its Message ID.
 
 The cache holds at most 1024 responses per connection by default. Configure
 the limit for UDP and DTLS clients and servers with
