@@ -91,7 +91,13 @@ The public API separates state by responsibility:
 - Transports attach `RequestInfo` to the handler context. Use
   `oscore.RequestInfoFromContext(req.Context())` to distinguish protected
   requests and inspect the inbound Recipient ID and ID Context without
-  exposing key material or the Exchange.
+  exposing key material or the Exchange. A function set with
+  `options.WithProcessReceivedMessageFunc` or a handler may give the message
+  another context: once the message is back in the transport, it restores
+  these values, and the response is protected all the same. Until then
+  `req.Context()` is the context that was set, so read `RequestInfo` before
+  replacing it. The documentation of that option tells what applies
+  to a request that the function builds itself.
 - A transport owns CoAP retransmission, Token/MID tracking, Observe delivery,
   and Blockwise/Q-Block integration. Direct `net/oscore` calls do not provide
   those transport services.

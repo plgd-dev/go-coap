@@ -54,6 +54,7 @@ type Message struct {
 	sequence           uint64
 	matchedByMessageID bool
 	responseProtection responseprotection.State
+	receivedCtx        context.Context
 
 	// local vars
 	bufferUnmarshal []byte
@@ -166,9 +167,9 @@ func (r *Message) SetMessage(msg message.Message) {
 	for i, opt := range msg.Options {
 		msg.Options[i].Value = opt.Value[:len(opt.Value):len(opt.Value)]
 	}
-	sequence, protection := r.sequence, r.responseProtection
+	sequence, protection, receivedCtx := r.sequence, r.responseProtection, r.receivedCtx
 	r.Reset()
-	r.sequence, r.responseProtection = sequence, protection
+	r.sequence, r.responseProtection, r.receivedCtx = sequence, protection, receivedCtx
 	r.msg = msg
 	if len(msg.Payload) > 0 {
 		r.body = bytes.NewReader(msg.Payload)
@@ -255,6 +256,7 @@ func (r *Message) Reset() {
 	r.controlMessage = nil
 	r.matchedByMessageID = false
 	r.responseProtection = responseprotection.Undecided
+	r.receivedCtx = nil
 	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = nil
@@ -687,6 +689,19 @@ func (r *Message) ResponseProtection() responseprotection.State {
 	return r.responseProtection
 }
 
+// SetReceivedContext stores transient transport state: the context of a
+// received message before the application, which may replace it with
+// SetContext, gets the message.
+func (r *Message) SetReceivedContext(ctx context.Context) {
+	r.receivedCtx = ctx
+}
+
+// ReceivedContext returns the context set by SetReceivedContext, or nil.
+// SetContext and SetMessage keep it, Clone copies it and Reset clears it.
+func (r *Message) ReceivedContext() context.Context {
+	return r.receivedCtx
+}
+
 // Hijack takes ownership of a received message from the transport, which then
 // does not release it through ReleaseMessageIfNotHijacked; the new owner may
 // release it with ReleaseMessage when done. A handler must call it before it
@@ -916,6 +931,7 @@ func (r *Message) Clone(msg *Message) error {
 	msg.SetControlMessage(r.ControlMessage())
 	msg.SetSequence(r.Sequence())
 	msg.SetResponseProtection(r.ResponseProtection())
+	msg.SetReceivedContext(r.ReceivedContext())
 
 	if r.Body() == nil {
 		return nil

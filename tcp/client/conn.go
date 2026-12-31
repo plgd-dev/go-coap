@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
+	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -532,6 +533,9 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 			cc.session.messagePool.ReleaseMessage(req)
 			return
 		}
+	}
+	if cc.oscoreProcessor != nil {
+		receivedcontext.Record(req)
 	}
 	cc.processReceivedMessage(req, cc, cc.handle)
 }
@@ -2574,7 +2578,36 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 	}
 }
 
+// requestBindingOf returns what the transport stored in ctx, the context of a
+// request: its binding, whether it is that of a protected request, and whether
+// there is one at all, as every request received with OSCORE enabled has.
+func requestBindingOf(ctx context.Context) (binding tcpOSCORERequestContext, protected, received bool) {
+	if ctx == nil {
+		return tcpOSCORERequestContext{}, false, false
+	}
+	if binding, protected = ctx.Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext); protected {
+		return binding, true, true
+	}
+	binding, received = ctx.Value(tcpPlaintextRequestContextKey{}).(tcpOSCORERequestContext)
+	return binding, false, received
+}
+
+// refusesPlaintext reports whether the connection accepts only protected
+// requests.
+func (cc *Conn) refusesPlaintext() bool {
+	return cc.oscoreProcessor != nil && cc.oscoreProcessor.PlaintextPolicy() == oscore.PlaintextDisabled
+}
+
+// errRequestWithoutReceivedContext is the error of a request on a connection
+// with peer that accepts only protected requests, which the application built
+// without the context of a received one: nothing tells how to protect its
+// response, so it gets none.
+func errRequestWithoutReceivedContext(peer net.Addr) error {
+	return fmt.Errorf("%v: dropped a request without the context of the received one: %w", peer, oscore.ErrOSCORERequired)
+}
+
 func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
+	receivedcontext.Restore(req)
 	generation := req.Generation()
 	// As the session classified it: a message of a reserved class is
 	// handled as a request, see requiresOSCORERequestProcessing.
@@ -2585,15 +2618,12 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 	origResp := cc.AcquireMessage(cc.Context())
 	origResp.SetToken(req.Token())
 	w := responsewriter.New(origResp, cc, req.Options()...)
-	var (
-		requestBinding    tcpOSCORERequestContext
-		hasRequestBinding bool
-	)
-	if reqContext != nil {
-		requestBinding, hasRequestBinding = reqContext.Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext)
-		if !hasRequestBinding {
-			requestBinding, _ = reqContext.Value(tcpPlaintextRequestContextKey{}).(tcpOSCORERequestContext)
-		}
+	requestBinding, hasRequestBinding, received := requestBindingOf(reqContext)
+	if reqIsRequest && !received && cc.refusesPlaintext() {
+		cc.Session().errors(errRequestWithoutReceivedContext(cc.RemoteAddr()))
+		cc.ReleaseMessage(origResp)
+		cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
+		return
 	}
 	// Before the handler runs, so that a separate response that it starts is
 	// protected also when it is sent before the handler returns.
@@ -3363,6 +3393,7 @@ func (cc *Conn) protectBadOptionResponse(req, resp *pool.Message) (bool, error) 
 }
 
 func (cc *Conn) blockwiseHandle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	receivedcontext.Adopt(r)
 	cc.handleResponse(w, r, false)
 	// Give a response the handler set the context of this connection, as
 	// writeHandlerMessage does, before block-wise splits it: the blocks and
@@ -3434,6 +3465,7 @@ func (cc *Conn) handleUnmatchedResponse(w *responsewriter.ResponseWriter[*Conn],
 }
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	receivedcontext.Restore(r)
 	markUnprotectedError(r)
 	if codes.IsResponseClassCode(r.Code()) &&
 		(answersNoRequestInFlight(r.Context()) || r.ResponseProtection().Plaintext()) {
