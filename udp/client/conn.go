@@ -3884,10 +3884,10 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 // runs in another goroutine than the reader loop. Once received message
 // processing has stopped, it releases req without calling handler, unless
 // another handler is still running, as it may be waiting for this call (see
-// StopReceivedMessageProcessing).
+// StopReceivedMessageProcessing). A hijacked req is left to its owner.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	if !cc.runReceivedMessageHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
-		cc.ReleaseMessage(req)
+		cc.messagePool.ReleaseMessageIfNotHijacked(req, req.Generation())
 	}
 }
 

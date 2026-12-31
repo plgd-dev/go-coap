@@ -2713,15 +2713,16 @@ func (cc *Conn) removeOSCORERegistrationRequirementsLocked(key string, observati
 // callbacks, also when it runs in another goroutine than the reader loop. Once
 // received message processing has stopped, it releases req without calling
 // handler, unless another handler is still running, as it may be waiting for
-// this call. A processor set by WithProcessReceivedMessageFunc that hands
-// messages to other goroutines must run their handlers through it.
+// this call. A hijacked req is left to its owner. A processor set by
+// WithProcessReceivedMessageFunc that hands messages to other goroutines must
+// run their handlers through it.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	if cc.receivedMessageReader == nil {
 		cc.processReceivedMessageWithHandler(req, handler)
 		return
 	}
 	if !cc.receivedMessageReader.RunHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
-		cc.session.messagePool.ReleaseMessage(req)
+		cc.session.messagePool.ReleaseMessageIfNotHijacked(req, req.Generation())
 	}
 }
 

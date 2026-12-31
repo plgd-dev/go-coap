@@ -198,3 +198,55 @@ func TestMatchedEmptyAckIsNotDispatched(t *testing.T) {
 		require.FailNow(t, "the request was not dispatched")
 	}
 }
+
+// A request that is still queued when its connection closes is not handled: no
+// response could be sent, so the peer would send the request again.
+func TestQueuedRequestIsNotHandledAfterClose(t *testing.T) {
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	handled := make(chan codes.Code, 2)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.Code()
+		<-r.Context().Done()
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	require.NoError(t, cc.Process(nil, marshalForProcess(t, message.NonConfirmable, codes.GET, 1)))
+	select {
+	case code := <-handled:
+		require.Equal(t, codes.GET, code)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the first request was not handled")
+	}
+	require.NoError(t, cc.Process(nil, marshalForProcess(t, message.Confirmable, codes.POST, 2)))
+
+	session.cancel() // the first step of Close
+	require.Eventually(t, cc.Idle, time.Second, time.Millisecond)
+	require.Empty(t, handled, "the queued request was handled on the closed connection")
+}
+
+// Once processing has stopped, a message is released without calling the
+// handler, unless it was hijacked: then it belongs to its owner.
+func TestProcessAfterStopKeepsHijackedMessage(t *testing.T) {
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cfg := DefaultConfig
+	cfg.MessagePool = pool.New(1, 0)
+	cc := NewConnWithOpts(session, &cfg)
+	cc.StopReceivedMessageProcessing()
+	handler := func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		t.Error("handler ran after processing stopped")
+	}
+
+	hijacked := cc.AcquireMessage(context.Background())
+	hijacked.SetCode(codes.GET)
+	hijacked.Hijack()
+	cc.ProcessReceivedMessageWithHandler(hijacked, handler)
+	require.Equal(t, codes.GET, hijacked.Code())
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetCode(codes.GET)
+	cc.ProcessReceivedMessageWithHandler(req, handler)
+	require.Equal(t, codes.Empty, req.Code(), "the message was not released")
+}
