@@ -372,15 +372,24 @@ func TestRepeatedPlaintextBlockIsAcknowledged(t *testing.T) {
 	const mid = 4242
 	token := message.Token{1, 2, 3}
 	for _, outer := range []bool{false, true} {
-		t.Run(fmt.Sprintf("outer %v", outer), func(t *testing.T) {
-			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, outer, token)
-			for range 2 {
-				require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, []byte{0x02}).Type())
-				cc.awaitsPlaintextResponse = nil
-			}
-			require.Equal(t, int32(1), unmatched.Load())
-			require.Zero(t, refused.Load())
-		})
+		for _, reused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("outer %v, token reused %v", outer, reused), func(t *testing.T) {
+				cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, outer, token)
+				for range 2 {
+					require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, []byte{0x02}).Type())
+					cc.awaitsPlaintextResponse = nil
+					if reused {
+						cc.oscoreRequiredResponses.Add(string(token), oscore.Exchange{}, time.Time{})
+					}
+				}
+				require.Equal(t, int32(1), unmatched.Load())
+				reported := int32(0)
+				if reused && !outer {
+					reported = 1
+				}
+				require.Equal(t, reported, refused.Load())
+			})
+		}
 	}
 }
 
@@ -564,6 +573,8 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 		{name: "first block", option: message.Block2, value: []byte{0x0a}},
 		{name: "last block", option: message.Block2, value: []byte{0x12}},
 		{name: "invalid block", option: message.Block2, value: []byte{1, 2, 3, 4}},
+		{name: "reserved size", option: message.Block2, value: []byte{0x07}},
+		{name: "reserved Q-Block2 size", option: message.QBlock2, value: []byte{0x07}},
 		{name: "block option too long", option: message.Block2, value: []byte{0, 0, 0, 0}},
 		{name: "repeated block option", option: message.Block2, value: []byte{0x02}, repeated: []byte{0x0a}},
 		{name: "whole with Q-Block2", option: message.QBlock2, value: []byte{0x02}, accepted: true},

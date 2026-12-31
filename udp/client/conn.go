@@ -2173,7 +2173,8 @@ func isPartOfResponse(m *pool.Message) bool {
 		if err != nil {
 			return true
 		}
-		if _, num, more, err := decode(value); err != nil || num != 0 || more {
+		// SZX 7 is BERT over TCP, and reserved over UDP (RFC 7959 section 2.2).
+		if szx, num, more, err := decode(value); err != nil || szx == blockwise.SZXBERT || num != 0 || more {
 			return true
 		}
 	}
@@ -4273,7 +4274,9 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 // refuseIncomingOSCOREResponse answers req, a response refused with err, if it
 // needs an answer, and reports err, unless req only repeats a plaintext response
 // that was accepted. If a protected request uses the token of the repeat by now,
-// err is reported too: nothing tells that req is genuine.
+// err is reported too: nothing tells that req is genuine. A repeat recognized
+// before OSCORE refuses it does not get here, such as one with a Block option in
+// Outer Block-wise or an error that may come unprotected.
 func (cc *Conn) refuseIncomingOSCOREResponse(req *pool.Message, err error) {
 	if !req.HasOption(message.OSCORE) && req.Type() == message.Confirmable && cc.isAcknowledgedMessageID(req.MessageID()) {
 		// The Empty ACK of the accepted one was lost: it is sent again (RFC 7252
