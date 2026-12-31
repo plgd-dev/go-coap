@@ -694,7 +694,8 @@ once the write returns without an error, even if no datagram was sent: for a
 multicast address, when no interface is usable for the address (none is up and
 multicast capable, or none has an address of the address's family), or when a
 failure on an interface is reported to a `net.WithMulticastInterfaceError`
-callback, which is not set by default, instead of being returned. With
+callback, which is not set by default, instead of being returned. Without the
+callback, a failure is returned only when no interface has sent. With
 `net.WithAnyMulticastInterface` a write failure is always returned. A write
 that fails once the server has started to stop is reported as a shutdown, even
 if it failed for another reason: the error then wraps both the write error and
