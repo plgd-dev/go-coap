@@ -15,6 +15,7 @@ type (
 	announceKey struct{}
 	protectKey  struct{}
 	answerKey   struct{}
+	otherKey    struct{}
 )
 
 // Announce tells the writer of resp, in its context, that the transport calls
@@ -108,4 +109,20 @@ func IsAnswer(ctx context.Context) bool {
 	}
 	answer, _ := ctx.Value(answerKey{}).(bool)
 	return answer
+}
+
+// WithAnswerToOther is WithAnswer for a response whose request asks for
+// something else than the observation with its token, if any: the observation
+// goes on, also when the response has no Observe.
+func WithAnswerToOther(ctx context.Context) context.Context {
+	return context.WithValue(WithAnswer(ctx), otherKey{}, true)
+}
+
+// AnswersOther reports whether WithAnswerToOther returned ctx.
+func AnswersOther(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	other, _ := ctx.Value(otherKey{}).(bool)
+	return other
 }

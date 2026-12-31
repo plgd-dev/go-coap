@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/testutil/identityfuzz"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -21,6 +22,7 @@ import (
 // fuzzedConn is the connection of an identityfuzz.Fuzzer.
 type fuzzedConn struct {
 	*Conn
+	fuzzer  *identityfuzz.Fuzzer
 	t       *testing.T
 	session *recordingSession
 
@@ -36,7 +38,10 @@ func (c *fuzzedConn) Receive(request message.Message) {
 	datagram, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(c.t, err)
 	require.False(c.t, c.processIncomingOSCOREMessage(msg, datagram))
-	c.ProcessReceivedMessage(msg)
+	c.ProcessReceivedMessageWithHandler(msg, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		c.fuzzer.Arrived()
+		c.handleReq(w, r)
+	})
 }
 
 func (c *fuzzedConn) Write(ctx context.Context, response identityfuzz.Response) error {
@@ -52,16 +57,31 @@ func (c *fuzzedConn) Write(ctx context.Context, response identityfuzz.Response) 
 	return c.WriteMessage(msg)
 }
 
-func (c *fuzzedConn) Owners() (observer, waiting string, registers bool) {
+func (c *fuzzedConn) Waiting() identityfuzz.WaitingRequest {
 	c.oscoreMu.Lock()
 	defer c.oscoreMu.Unlock()
-	if observation, observed := c.oscoreObservations[identityfuzz.Token]; observed {
-		observer = string(observation.context.RequestInfo().RecipientID)
+	state, pending := c.protectedTokensLocked().Get(identityfuzz.Token, time.Now())
+	if state != protectedtokens.Pending {
+		return identityfuzz.WaitingRequest{}
 	}
-	if state, pending := c.protectedTokensLocked().Get(identityfuzz.Token, time.Now()); state == protectedtokens.Pending {
-		waiting, registers = string(pending.binding.context.RequestInfo().RecipientID), pending.registers()
+	value, err := pending.binding.options.GetString(message.URIPath)
+	require.NoError(c.t, err)
+	value = identityfuzz.PathOf(value, func(payload *observationidentity.Payload) bool {
+		named := pending.binding.request()
+		named.Payload = payload
+		return named.Code == codes.FETCH && named.Same(pending.binding.request())
+	})
+	return identityfuzz.WaitingRequest{
+		Client: string(pending.binding.context.RequestInfo().RecipientID), Path: value,
+		Registers: pending.registers(), Unknown: !pending.binding.handled.Done(), Ended: !pending.ended.Empty(),
 	}
-	return observer, waiting, registers
+}
+
+func (c *fuzzedConn) Observed() bool {
+	c.oscoreMu.Lock()
+	defer c.oscoreMu.Unlock()
+	_, observed := c.oscoreObservations[identityfuzz.Token]
+	return observed
 }
 
 func (c *fuzzedConn) CancelObservation() {
@@ -86,7 +106,7 @@ func (c *fuzzedConn) FailNextWrite() {
 // newFuzzedConn returns a connection that sends its messages to fuzzer.
 func newFuzzedConn(t *testing.T, fuzzer *identityfuzz.Fuzzer) *fuzzedConn {
 	t.Helper()
-	conn := &fuzzedConn{t: t, session: newRecordingSession()}
+	conn := &fuzzedConn{t: t, fuzzer: fuzzer, session: newRecordingSession()}
 	conn.session.writeErrorHook = func() { conn.session.setWriteError(nil) }
 	conn.session.writeHook = func(msg *pool.Message) {
 		conn.mu.Lock()
@@ -104,7 +124,7 @@ func newFuzzedConn(t *testing.T, fuzzer *identityfuzz.Fuzzer) *fuzzedConn {
 		// Many responses are refused.
 	}
 	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-		fuzzer.Handle(r.Context(), func(response identityfuzz.Response) {
+		fuzzer.Handle(r, func(response identityfuzz.Response) {
 			var options []message.Option
 			if response.Observe != identityfuzz.NoObserve {
 				options = append(options, message.Option{ID: message.Observe, Value: []byte{byte(response.Observe)}})
@@ -119,12 +139,36 @@ func newFuzzedConn(t *testing.T, fuzzer *identityfuzz.Fuzzer) *fuzzedConn {
 }
 
 // Whatever two OSCORE identities do with one token, no response is protected
-// for another identity than the one it was written for, nor sent in plaintext.
+// for another identity or resource than the one it was written for, nor sent in
+// plaintext.
 func TestOSCOREIdentitiesRandomly(t *testing.T) {
 	qBlock := identityTestModes(t)[3].options[0].Value
 	var result identityfuzz.Result
 	for seed := range identityfuzz.Rounds(t, 40) {
-		fuzzer := identityfuzz.New(t, int64(seed), qBlock)
+		for _, byPayload := range []bool{false, true} {
+			fuzzer := identityfuzz.New(t, int64(seed), qBlock, byPayload)
+			conn := newFuzzedConn(t, fuzzer)
+			round := fuzzer.Run(conn, 60, func() { time.Sleep(20 * time.Microsecond) })
+			require.NoError(t, conn.Close())
+			require.False(t, t.Failed(), "seed %v, by payload %v", seed, byPayload)
+			result.Add(round)
+		}
+	}
+	t.Logf("%+v", result)
+	require.Greater(t, result.Sent, 200)
+	require.Greater(t, result.Within, 200)
+	require.Greater(t, result.Arriving, 200)
+	require.Greater(t, result.Uploads, 100)
+	require.Positive(t, result.Between)
+}
+
+// A client that only refreshes its observation, whatever way its payload comes,
+// also if it gives up transfers, gets every notification, though they are written
+// without the context of a registration.
+func TestOSCOREObservationRefreshedRandomly(t *testing.T) {
+	var result identityfuzz.Result
+	for seed := range identityfuzz.Rounds(t, 40) {
+		fuzzer := identityfuzz.NewRefreshing(t, int64(seed), identityTestModes(t)[3].options[0].Value)
 		conn := newFuzzedConn(t, fuzzer)
 		round := fuzzer.Run(conn, 60, func() { time.Sleep(20 * time.Microsecond) })
 		require.NoError(t, conn.Close())
@@ -133,6 +177,5 @@ func TestOSCOREIdentitiesRandomly(t *testing.T) {
 	}
 	t.Logf("%+v", result)
 	require.Greater(t, result.Sent, 200)
-	require.Greater(t, result.Within, 200)
-	require.Positive(t, result.Between)
+	require.Greater(t, result.Uploads, 40)
 }

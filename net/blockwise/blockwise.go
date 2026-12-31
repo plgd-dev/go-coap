@@ -466,6 +466,9 @@ type sendingMessage struct {
 	// block1 is the progress of the upload of a request sent in Block1
 	// blocks. It changes only under mutex.
 	block1 block1Progress
+	// answered tells which requests the later blocks of a response written with
+	// WriteMessage are for. It is set before the transfer is stored.
+	answered answeredRequest
 	// protectedRequest marks a request that carries the OSCORE option; see
 	// continuesUpload. It is set before the transfer is stored.
 	protectedRequest bool
@@ -601,6 +604,66 @@ type sendingMatch struct {
 	// transfer awaits the admission of its first block; see
 	// sendingMessage.awaitingAdmission.
 	awaitAdmission bool
+	// answered is the request that a response written with WriteMessage
+	// answers, as far as it is known; see sendingMessage.answered.
+	answered answeredRequest
+}
+
+// answeredRequest describes the request that a response written with WriteMessage
+// answers, when the connection tells it (see
+// observationidentity.WithAnsweredRequest). The zero value describes none.
+type answeredRequest struct {
+	key            blockwiseKey
+	payloadOptions requestPayloadOptions
+	// payload is that of a FETCH, or nil.
+	payload *observationidentity.Payload
+}
+
+// answeredRequestOf returns the request that response, which is written to
+// remoteAddr, answers.
+func answeredRequestOf(response *pool.Message, remoteAddr net.Addr) answeredRequest {
+	request, ok := observationidentity.AnsweredRequest(response.Context())
+	if !ok || remoteAddr == nil {
+		return answeredRequest{}
+	}
+	answered := newAnsweredRequest(request.Code, request.Options, remoteAddr)
+	answered.payload = request.Payload
+	return answered
+}
+
+// newAnsweredRequest describes a request by its method, options and endpoint,
+// without those that its Block2 continuations need not repeat: Observe,
+// Request-Tag, ETag, Hop-Limit and the options that describe its payload, which
+// are kept aside.
+func newAnsweredRequest(code codes.Code, options message.Options, remoteAddr net.Addr) answeredRequest {
+	repeated := slices.DeleteFunc(slices.Clone(options), func(option message.Option) bool {
+		return option.ID == message.ETag || option.ID == message.HopLimit
+	})
+	return answeredRequest{
+		key:            hashRequestKey(code, repeated, remoteAddr.String(), false, false, false),
+		payloadOptions: requestPayloadOptionsOf(code, options),
+	}
+}
+
+// admits reports whether received, a request from remoteAddr, may continue the
+// response to a: it names the same resource, or a is not known. A continuation of
+// a FETCH need not carry the payload, but one that does names the resource with it.
+func (a answeredRequest) admits(received receivedMessageSnapshot, remoteAddr net.Addr) bool {
+	if a.key.isZero() || remoteAddr == nil {
+		return true
+	}
+	if payload := continuationPayloadOf(received.payload); payload.valid && a.payload.IsOther(payload.digest) {
+		return false
+	}
+	continuation := newAnsweredRequest(received.code, received.options, remoteAddr)
+	return a.key == continuation.key && a.payloadOptions.admitsContinuation(continuation.payloadOptions)
+}
+
+// answersOther reports whether received, which selected the transfer of s, is a
+// request for another resource than the one that s, a response, answers. s is
+// nil when received selected none.
+func (s *sendingMessage) answersOther(received receivedMessageSnapshot, remoteAddr net.Addr) bool {
+	return s != nil && isRequestCode(received.code) && !s.answered.admits(received, remoteAddr)
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
@@ -1995,22 +2058,14 @@ func hashRequestKey(code codes.Code, options message.Options, endpoint string, i
 			continue
 		}
 		// Matchable requests may differ in elective NoCacheKey options (RFC 9175 §1.1).
-		// An option is NoCacheKey when (ID & 0x1e) == 0x1c (RFC 7252 §5.4.6) and
-		// elective when its Critical bit, 0x01, is clear, so both hold exactly when
-		// (ID & 0x1f) == 0x1c. A critical NoCacheKey option, e.g. 29, stays in the key.
-		if isElectiveNoCacheKey(option.ID) {
+		// A critical NoCacheKey option, e.g. 29, stays in the key.
+		if observationidentity.IsElectiveNoCacheKey(option.ID) {
 			continue
 		}
 		buf = binary.BigEndian.AppendUint16(buf, uint16(option.ID))
 		buf = appendKeyPart(buf, option.Value)
 	}
 	return sha256.Sum256(buf)
-}
-
-// isElectiveNoCacheKey reports whether id is an elective NoCacheKey option
-// number (RFC 7252 §5.4.6).
-func isElectiveNoCacheKey(id message.OptionID) bool {
-	return id&0x1f == 0x1c
 }
 
 // scopeExchangeKeyToIdentity keeps server-side Block2 response state separate
@@ -2375,9 +2430,10 @@ func (b *BlockWise[C]) removeWriteMessageTransfer(token message.Token, remoteAdd
 // is part of its request (RFC 8132 section 2), which a response stored by
 // WriteMessage does not record.
 //
-// Such a response records neither the method nor the options of its request,
-// so only the token and the peer tie a continuation to it: a client continues
-// it with the token of its request, and one that reuses the token for another
+// Only the token and the peer select such a response. It is then served only to
+// a continuation that names the resource of its request, when the connection
+// told that request (see answeredRequest), as with OSCORE, which does not
+// protect the token. Otherwise a client that reuses the token for another
 // request with a Block2 number above 0 reads the response. A continuation that
 // asks for smaller blocks with Block2 number 0 (RFC 7959 section 2.4) is an
 // initial request and runs the handler again.
@@ -2983,6 +3039,9 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	notSent := true
 	defer func() { b.settleEndingFetchObservation(match, notSent) }()
 	match.awaitAdmission = !isRequestCode(request.Code()) && responseadmission.Announced(request.Context())
+	if !isRequestCode(request.Code()) {
+		match.answered = answeredRequestOf(request, remoteAddr)
+	}
 	w := newWriteRequestResponse(b.cc, request)
 	withdraw, err := b.startSendingMessageWithdrawable(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
 	// The transfer is stored, or not: the reservation is released before
@@ -3089,6 +3148,10 @@ func (b *BlockWise[C]) trackWrittenResponse(response *pool.Message, endpoint str
 func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, endpoint string, identity blockProtectionIdentity, exchangeKey *blockwiseKey) (match sendingMatch, release func(), err error) {
 	release = func() {
 		// Nothing is reserved.
+	}
+	if !isObserveResponse(response) && responseadmission.AnswersOther(response.Context()) {
+		// It does not end the observation with its token.
+		return sendingMatch{identity: identity}, release, nil
 	}
 	observation := newFetchObservation(endpoint, response.Token(), identity)
 	if !isObserveResponse(response) {
@@ -4429,6 +4492,10 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if initialSkipsStored {
 		sendingTransfer, sendingMessageExist = nil, false
 	}
+	if sendingTransfer.answersOther(received, remoteAddr) {
+		// It is handled as a request whose transfer is gone.
+		sendingTransfer, sendingMessageExist = nil, false
+	}
 	continuesUpload := b.continuesUpload(received, sendingExchangeKey, identity)
 	if !sendingMessageExist || (wantsToBeReceived(r) && !continuesUpload) {
 		return b.handleIncomingMessage(w, r, received, newIncomingMessageContext(
@@ -5765,6 +5832,7 @@ func (b *BlockWise[C]) startSendingTransferWithdrawable(w *responsewriter.Respon
 	sending.local = match.local
 	sending.tokenless = match.tokenless
 	sending.requestKey = match.key
+	sending.answered = match.answered
 	if match.awaitAdmission {
 		// Until the transport admits the first block in w, which carries
 		// the function that admits the transfer.

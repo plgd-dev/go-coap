@@ -348,14 +348,16 @@ over for it. A response written late with the context of the earlier request is
 refused while a later protected request with the token waits for its answer or
 is observed: it would be taken for the answer to that one. So is one without
 Observe with the context of an earlier plaintext request. With any other
-context, the response goes to the later request. A notification written with the
-context of an earlier registration of the same resource goes to the later
-registration, and one for another resource is refused. A response with the
+context, the response goes to the later request, unless the token belonged to an
+observation (see below). A notification written with the context of an earlier
+registration of the same resource goes to the later registration, and one for
+another resource, or for another FETCH payload, is refused. A response with the
 context of a request of one OSCORE identity, that is, its Recipient ID and ID
-Context, is never protected for another one. A request of another identity with
-the token of an observation does not end it: only a registration replaces it,
-once its handler has accepted it. Until such a request is answered, a response
-is protected for the identity whose request its context has. Without the
+Context, is never protected for another one. A request of another identity, or
+for another resource, with the token of an observation does not end it: only a
+registration replaces it, once its handler has accepted it. Until such a request
+is answered, a response is protected for the identity whose request its context
+has. Without the
 context of a request with the token, a response that may be for either is not
 sent, but may be written again; nor is one with Observe and the context of a
 later request that registers nothing. A request that is never answered keeps the
@@ -364,14 +366,51 @@ too, until the first one sends a request again or the record expires, so write
 each response with `WriteMessage` with `r.Context()` of its request `r`. Whose response it is
 is decided when `WriteMessage` is called: it is not sent when the token comes to
 belong to another identity before the response, or a later payload of its Q-Block body,
-is written. Once the registration is accepted, a response written from then on
-without that context goes to the new observer, and one with the context of the
-earlier registration is refused: where several identities share a connection,
-write each notification with the context of its registration, `r.Context()` in
-the handler of the registration `r`, without its cancellation. The payloads of
-FETCH registrations are not compared: use the context of the later registration
-when they differ. A message with the token of another exchange that a handler sets
-with `SetMessage`, such as a notification, is written as with `WriteMessage`:
+is written.
+
+**Write each notification with the context of its registration**,
+`context.WithoutCancel(r.Context())` in the handler of the registration `r`. This
+is required, also when only one client uses the connection: OSCORE does not
+protect the token, so the token alone does not tell which registration a
+notification is for. Only the context does.
+Once a registration of another identity, for another resource or for another
+FETCH payload is accepted with the token of an observation, it replaces that
+observation, as RFC 7641 section 4.1 requires, but the application is not told
+and may go on to notify the earlier observer. So, from then on:
+
+- a response with the token that has the context of the current registration is
+  sent to its observer;
+- one with the context of the earlier registration is refused with
+  `oscore.ErrOSCORERequired`: drop that observer;
+- one without the context of a registration with the token is not sent, with an
+  error that wraps only `client.RequestNotSentError`.
+
+The last also holds when the earlier registration still waits for its answer, or
+when the application refused to refresh it: it may still have that observer. It
+also holds when the application refuses the earlier registration only after the
+later one was accepted. It lasts as long as the token is observed or remembered
+as described above. An earlier observer no longer counts once the application
+knows that its observation is over: when it accepts its deregistration with a
+2.xx response, which must drop the observer, writes its final notification or
+calls `CancelObservation`. Until the application gets the next request with the
+token, a response without a context is still taken for that observer, and
+refused. A deregistration that block-wise answers with the next block of an
+earlier response does not reach the application, so it does not count.
+The connection remembers at most four such observers of a token. Once there were
+more, it cannot tell whether all of them are gone, so a response needs its
+context for as long as the token is observed or remembered. A registration that
+only refreshes an observation, for the same identity, method, resource and
+payload, changes nothing: its notifications need no context, also while its
+payload still arrives in blocks or when the client starts to send it again.
+
+`CancelObservation` ends the current observation of the token or, if the token
+has none, the last one that a request ended, e.g. a refresh that the application
+refused. It does not end that of an earlier observer: when a notification for
+such an observer is refused, drop the observer without calling
+`CancelObservation`, which would end the observation that replaced it.
+
+A message with the token of another exchange that a handler sets with
+`SetMessage`, such as a notification, is written as with `WriteMessage`:
 protected for that exchange, or refused. It does not answer the request of the
 handler, which may still get a separate response; over UDP, a confirmable one
 gets an Empty ACK. A message without a token is the reply to the request. When
@@ -419,10 +458,13 @@ transport could not write:
 - a response whose first block cannot be prepared, e.g. as its body cannot be
   read;
 - a response in Block-wise blocks, except a notification of a GET observation,
-  whose token came to belong to another OSCORE identity while it was prepared;
+  whose token came to belong to another OSCORE identity or resource while it was
+  prepared;
 - a response written without the context of its request while its token belongs
-  to exchanges of two OSCORE identities (see above): write it with that context,
-  or once the later request is answered;
+  to exchanges of two OSCORE identities, or came to belong to a request for
+  another resource than its observation (see above): write it with that context.
+  Writing it again without it helps only if the later request does not replace
+  the observation;
 - a notification in blocks of a FETCH observation, or any notification of a
   Q-Block observation, final or not, that the client registered again while the
   notification was prepared: the registration dropped its blocks;
@@ -468,7 +510,11 @@ whose handler notifies the observers.
 A response written in Block-wise blocks serves its continuations only once
 the connection has protected its first block: a continuation that comes
 before gets 4.08 Request Entity Incomplete, and a refused response leaves
-nothing that a continuation could read. The response of a handler changes
+nothing that a continuation could read. They are served only to a continuation
+that names the method and resource of the request that the response answers, and
+has the payload of a FETCH if it carries one: another one with the token of the
+response is handled as a request whose transfer is gone. The response of a
+handler changes
 the state of its token only while the token still belongs to its request:
 when a separate response already answered the request and the peer reused
 the token, the record and observation of the later request stay, also once

@@ -34,6 +34,8 @@ type identitiesScope struct {
 	a, b *oscore.Context
 	// handle answers the next request, the default being an observation.
 	handle func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message)
+	// arrived runs once the next request came, before it is handled.
+	arrived func()
 	// received holds the contexts of the requests that were handled.
 	received []context.Context
 	session  *recordingSession
@@ -100,15 +102,21 @@ func rejectIdentityTestRequest(t *testing.T) func(w *responsewriter.ResponseWrit
 // receive lets the server handle a request of peer.
 func (s *identitiesScope) receive(peer *oscore.Context, code codes.Code, token string, observe int, options ...message.Option) oscore.Exchange {
 	s.t.Helper()
+	return s.receiveFor(peer, "/observe", nil, code, token, observe, options...)
+}
+
+// receiveFor is receive of a request for path with payload.
+func (s *identitiesScope) receiveFor(peer *oscore.Context, path string, payload []byte, code codes.Code, token string, observe int, options ...message.Option) oscore.Exchange {
+	s.t.Helper()
 	plain := pool.NewMessage(context.Background())
-	require.NoError(s.t, plain.SetPath("/observe"))
+	require.NoError(s.t, plain.SetPath(path))
 	if observe != noObserve {
 		plain.SetObserve(uint32(observe))
 	}
 	for _, option := range options {
 		plain.SetOptionBytes(option.ID, option.Value)
 	}
-	msg, exchange, err := peer.ProtectRequest(message.Message{Code: code, Token: message.Token(token), Options: plain.Options()})
+	msg, exchange, err := peer.ProtectRequest(message.Message{Code: code, Token: message.Token(token), Options: plain.Options(), Payload: payload})
 	require.NoError(s.t, err)
 	msg.Type, msg.MessageID = message.NonConfirmable, s.cc.GetMessageID()
 	request := s.cc.AcquireMessage(s.cc.Context())
@@ -116,7 +124,16 @@ func (s *identitiesScope) receive(peer *oscore.Context, code codes.Code, token s
 	datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(s.t, err)
 	require.False(s.t, s.cc.processIncomingOSCOREMessage(request, datagram))
-	s.cc.ProcessReceivedMessage(request)
+	arrived := s.arrived
+	s.arrived = nil
+	if arrived == nil {
+		s.cc.ProcessReceivedMessage(request)
+		return exchange
+	}
+	s.cc.ProcessReceivedMessageWithHandler(request, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		arrived()
+		s.cc.handleReq(w, r)
+	})
 	return exchange
 }
 

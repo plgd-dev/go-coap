@@ -397,6 +397,7 @@ func receiveContinuation(t *testing.T, cc *Conn, peer *oscore.Context, token str
 	block, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 1, false)
 	require.NoError(t, err)
 	plain := pool.NewMessage(context.Background())
+	require.NoError(t, plain.SetPath("/observe"))
 	plain.SetOptionUint32(message.Block2, block)
 	protected, exchange, err := peer.ProtectRequest(message.Message{
 		Code: codes.GET, Type: message.NonConfirmable, MessageID: cc.GetMessageID(), Token: message.Token(token), Options: plain.Options(),

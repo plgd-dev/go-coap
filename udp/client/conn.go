@@ -980,7 +980,7 @@ func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.observationHandler = observation.NewHandler(cc, cc.separatingOtherExchanges(cc.replacingReservedClassReplies(cfg.Handler)), limitParallelRequests.Do)
+	cc.observationHandler = observation.NewHandler(cc, cc.separatingOtherExchanges(cc.rememberingHandledRequests(cc.replacingReservedClassReplies(cfg.Handler))), limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.observationHandler.SetPeerEndpoint(cc.peerEndpoint)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -1864,6 +1864,13 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 // whether to write it again: see the table in docs/oscore/oscore.md. One wrapping
 // client.RequestNotSentError was not sent and may be written again from a new
 // message, unless it also wraps oscore.ErrOSCORERequired.
+//
+// Write a response with the context of the request it answers, and a
+// notification with that of the registration of its observer, without its
+// cancellation (context.WithoutCancel). With OSCORE this is required: it does not
+// protect the token, so the token alone does not tell which registration a
+// notification is for. A response without that context is not sent once its token
+// was used by requests of different clients or for different resources.
 func (cc *Conn) WriteMessage(req *pool.Message) error {
 	if codes.IsRequestClassCode(req.Code()) {
 		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {

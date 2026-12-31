@@ -34,6 +34,9 @@ type qObservation struct {
 	// transfers of the same request (markQ2BodylessRequestLocked).
 	bodylessRequest bool
 	order           RegistrationOrder
+	// request is the registration as the connection knows it, or nil when it
+	// was not protected with OSCORE.
+	request *observationidentity.Request
 	// replacing is set once a registration without Q-Block waits for a separate
 	// response: the next notification answers it (see AwaitReplacement). It is
 	// guarded by q2SendMu.
@@ -547,6 +550,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 		identity: qTransferKey(r, remote, nil, true), key: transferKey,
 		szx: szx, registrationKey: key, bodylessRequest: isQ2BodylessRequest(r),
 		order: order, protected: isProtected(r.Context()),
+		request: observationidentity.ReceivedRequest(r.Context()),
 	}
 	if response != nil {
 		response.observationSlot = true
@@ -911,6 +915,17 @@ func (b *Engine[C]) registeredQNotification(response *pool.Message, remote net.A
 // than that of observation, which registrationKey has, if not nil. q2SendMu must
 // be held.
 func (b *Engine[C]) answersAnotherRequestLocked(response *pool.Message, registrationKey string, observation *qObservation) bool {
+	if observation != nil && observation.protected {
+		// The connection does not know a plaintext observation, for which the
+		// response may be. Otherwise it knows what the token belongs to: when it
+		// accepted a later registration while the one of observation was
+		// handled, its notifications are not for observation.
+		answered, known := observationidentity.AnsweredRequest(response.Context())
+		if responseadmission.AnswersOther(response.Context()) ||
+			known && observation.request != nil && !answered.Same(*observation.request) {
+			return true
+		}
+	}
 	if observation != nil && response.HasOption(message.Observe) &&
 		(observation.replacing || responseadmission.IsAnswer(response.Context())) {
 		// It answers a registration without Q-Block: one with Q-Block would

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"time"
@@ -21,8 +22,11 @@ func getPath(opts message.Options) string {
 	return path
 }
 
-func sendResponse(cc mux.Conn, token []byte, subded time.Time, obs int64) error {
-	m := cc.AcquireMessage(cc.Context())
+// sendResponse writes a response with token and ctx, the context of the request
+// that it answers, or of the registration that it is a notification of: the
+// connection cannot always tell that by the token alone.
+func sendResponse(ctx context.Context, cc mux.Conn, token []byte, subded time.Time, obs int64) error {
+	m := cc.AcquireMessage(ctx)
 	defer cc.ReleaseMessage(m)
 	m.SetCode(codes.Content)
 	m.SetToken(token)
@@ -34,11 +38,11 @@ func sendResponse(cc mux.Conn, token []byte, subded time.Time, obs int64) error 
 	return cc.WriteMessage(m)
 }
 
-func periodicTransmitter(cc mux.Conn, token []byte) {
+func periodicTransmitter(ctx context.Context, cc mux.Conn, token []byte) {
 	subded := time.Now()
 
 	for obs := int64(2); ; obs++ {
-		err := sendResponse(cc, token, subded, obs)
+		err := sendResponse(ctx, cc, token, subded, obs)
 		if err != nil {
 			log.Printf("Error on transmitter, stopping: %v", err)
 			return
@@ -54,9 +58,11 @@ func main() {
 			obs, err := r.Options().Observe()
 			switch {
 			case r.Code() == codes.GET && err == nil && obs == 0:
-				go periodicTransmitter(w.Conn(), r.Token())
+				// The notifications are written after the handler returned, so
+				// they take the values of the context but not its cancellation.
+				go periodicTransmitter(context.WithoutCancel(r.Context()), w.Conn(), r.Token())
 			case r.Code() == codes.GET:
-				err := sendResponse(w.Conn(), r.Token(), time.Now(), -1)
+				err := sendResponse(r.Context(), w.Conn(), r.Token(), time.Now(), -1)
 				if err != nil {
 					log.Printf("Error on transmitter: %v", err)
 				}
