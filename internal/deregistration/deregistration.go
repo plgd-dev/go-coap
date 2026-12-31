@@ -23,7 +23,9 @@
 // refused the refresh, a duplicate of it, or a separate response to the
 // refresh, cannot be told from the response to the deregistration, unless
 // OSCORE protects it: it is verified with the exchange of the refresh, and
-// marked too, also over TCP. A response without Observe that follows an accepted
+// marked too, also over TCP. A notification that OSCORE verified with the
+// exchange of the registration is marked over UDP and DTLS, as its type and
+// message ID are not protected. A response without Observe that follows an accepted
 // registration ends the observation, and completes a deregistration. The rest of
 // a response in blocks counts as matched to the refresh when it is piggybacked
 // on the acknowledgement of a request for it. Once the first block of another

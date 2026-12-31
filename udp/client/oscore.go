@@ -61,11 +61,13 @@ type udpOSCORERegistration struct {
 	accepted atomic.Bool
 }
 
-// markRefusal records on resp, verified with the exchange of r or of a
-// continuation of a response to it, whether it refuses r. The message keeps
-// that also when a processor or a Q-Block route replaces its context.
-func (r *udpOSCORERegistration) markRefusal(resp *pool.Message, hasObserve bool) {
-	if !hasObserve && !r.accepted.Load() {
+// markAnswer records on resp, verified with the exchange of r or of a
+// continuation of a response to it, that it does not answer a deregistration:
+// it is a notification, whatever its unprotected type and message ID tell, or
+// it refuses r. The message keeps that also when a processor or a Q-Block
+// route replaces its context.
+func (r *udpOSCORERegistration) markAnswer(resp *pool.Message, hasObserve bool) {
+	if hasObserve || !r.accepted.Load() {
 		resp.SetAnswersRegistration(true)
 	}
 }
@@ -694,7 +696,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	}
 	setMessagePreservingControlMessage(resp, plaintext)
 	if exchange.registration != nil && !usedCancelExchange {
-		exchange.registration.markRefusal(resp, hasObserve)
+		exchange.registration.markAnswer(resp, hasObserve)
 		resp.SetContext(context.WithValue(
 			observationinstance.WithRegistrationAnswer(resp.Context()),
 			oscoreRegistrationContextKey{}, exchange.registration,
@@ -979,6 +981,12 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 		cc.markOSCOREExchangeAnsweredLocked(key, current)
 		return nil
 	}
+	if usedCancelExchange && isPartOfQBlock2Response(options) {
+		// The other payloads of the response, which come in any order, are
+		// verified with the same exchange, until it expires.
+		cc.markOSCOREExchangeAnsweredLocked(key, current)
+		return nil
+	}
 	if usedCancelExchange || final {
 		delete(cc.oscoreExchanges, key)
 		cc.oscoreRequiredResponses.Remove(key, current.exchange)
@@ -996,6 +1004,17 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 // response of which more blocks follow.
 func isFinalOSCOREResponse(current udpOSCOREExchange, hasObserve bool, options message.Options) bool {
 	return !hasObserve && !current.qBlock2 && !qBlockResponseHasMore(options)
+}
+
+// isPartOfQBlock2Response reports whether a response with options is one of
+// several payloads of a Q-Block2 response.
+func isPartOfQBlock2Response(options message.Options) bool {
+	value, err := options.GetUint32(message.QBlock2)
+	if err != nil {
+		return false
+	}
+	_, num, more, err := blockwise.DecodeQBlockOption(value)
+	return err == nil && (num != 0 || more)
 }
 
 // markOSCOREExchangeAnsweredLocked marks current answered, also in the
