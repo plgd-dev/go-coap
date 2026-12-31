@@ -21,8 +21,8 @@ import (
 )
 
 // relayUDPWithSharedToken relays the datagrams of one client to addr with a
-// sharedToken, and returns the address of the relay.
-func relayUDPWithSharedToken(t *testing.T, addr string) string {
+// sharedToken, and returns the address of the relay and the token.
+func relayUDPWithSharedToken(t *testing.T, addr string) (string, *sharedToken) {
 	t.Helper()
 	front, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -35,7 +35,7 @@ func relayUDPWithSharedToken(t *testing.T, addr string) string {
 		}
 		return datagram[4 : 4+int(datagram[0]&0xf)]
 	}
-	var shared sharedToken
+	shared := &sharedToken{}
 	peer := make(chan net.Addr, 1)
 	wg.Add(2)
 	go func() {
@@ -75,7 +75,7 @@ func relayUDPWithSharedToken(t *testing.T, addr string) string {
 		_ = back.Close()
 		wg.Wait()
 	})
-	return front.LocalAddr().String()
+	return front.LocalAddr().String(), shared
 }
 
 // sharedToken lets the first two tokens of a client be one token for the server:
@@ -105,6 +105,13 @@ func (r *sharedToken) response(token []byte) {
 	if r.second != nil && bytes.Equal(token, r.first) {
 		copy(token, r.second)
 	}
+}
+
+// release lets the responses keep the first token again.
+func (r *sharedToken) release() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.second = nil
 }
 
 // unknownTestPath is that of a resource which the server does not have.
@@ -149,7 +156,8 @@ func TestOSCOREObservationsWithSharedToken(t *testing.T) {
 					observers <- relayedObserver{cc: w.Conn(), token: bytes.Clone(req.Token()), ctx: context.WithoutCancel(req.Context())}
 				}
 			})
-			cc, err := udp.Dial(relayUDPWithSharedToken(t, addr), options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)))
+			relay, shared := relayUDPWithSharedToken(t, addr)
+			cc, err := udp.Dial(relay, options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)))
 			require.NoError(t, err)
 			defer func() { require.NoError(t, cc.Close()) }()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -165,12 +173,22 @@ func TestOSCOREObservationsWithSharedToken(t *testing.T) {
 				})
 				return errO
 			}
+			requireNotification := func(want string) {
+				select {
+				case notification := <-got:
+					require.Equal(t, want, notification)
+				case <-ctx.Done():
+					require.Fail(t, "no notification")
+				}
+			}
 			require.NoError(t, observe("/first"))
 			require.Equal(t, "/first is /first", <-got)
 			first := <-observers
 			if second == unknownTestPath {
 				require.Error(t, observe(second))
+				shared.release()
 				require.NoError(t, first.notify(first.cc.Context(), "/first changed"))
+				requireNotification("/first is /first changed")
 				return
 			}
 			require.NoError(t, observe(second))
@@ -182,12 +200,7 @@ func TestOSCOREObservationsWithSharedToken(t *testing.T) {
 			require.ErrorAs(t, first.notify(first.cc.Context(), "/first changed"), &notSent)
 			require.ErrorAs(t, first.notify(first.ctx, "/first changed"), &notSent)
 			require.NoError(t, later.notify(later.ctx, "/second changed"))
-			select {
-			case notification := <-got:
-				require.Equal(t, "/second is /second changed", notification)
-			case <-ctx.Done():
-				require.Fail(t, "no notification")
-			}
+			requireNotification("/second is /second changed")
 		})
 	}
 }
