@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -1250,6 +1251,8 @@ func TestOSCOREPlaintextRequestWithPendingTokenIsSubjectToPolicy(t *testing.T) {
 						req.SetOptionUint32(block, value)
 					}
 
+					// As Process does before the message is processed.
+					receivedcontext.Record(req)
 					dropped := cc.processIncomingOSCOREMessage(req, nil)
 					require.Equal(t, !outerBlockwise || block == 0, dropped, "with Outer Blockwise the policy runs once the body is reassembled")
 					if !dropped {

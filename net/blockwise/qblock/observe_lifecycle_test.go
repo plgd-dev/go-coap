@@ -2191,3 +2191,36 @@ func requireReplacedNotSent(t *testing.T, cc *qTestTransport, b *Engine[*qTestTr
 	require.ErrorAs(t, err, &notSent)
 	require.NotErrorIs(t, err, ErrQBlockObservationCanceled)
 }
+
+// The caller may change a notification and write it again: its new body gets
+// an ETag of its own, so that the client does not mix the two.
+func TestQBlockObserveReusedNotificationGetsNewETag(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	qTestRegisteredObservation(t, b)
+
+	sequence := uint32(1)
+	notification := qTestNotification(&sequence, 0)
+	notification.SetType(message.NonConfirmable)
+	write := func(state byte, observe uint32) []byte {
+		notification.SetObserve(observe)
+		notification.SetBody(bytes.NewReader(bytes.Repeat([]byte{state}, 48)))
+		sent := len(cc.sent)
+		handled, err := b.WriteNotification(notification, nil)
+		require.True(t, handled)
+		require.NoError(t, err)
+		require.Greater(t, len(cc.sent), sent)
+		etag, err := cc.sent[sent].GetOptionBytes(message.ETag)
+		require.NoError(t, err)
+		return etag
+	}
+	first := write(1, 1)
+	require.False(t, notification.HasOption(message.ETag), "the notification of the caller was changed")
+	require.NotEqual(t, first, write(2, 2))
+
+	// An ETag of the caller stays.
+	notification.SetOptionBytes(message.ETag, []byte{7})
+	require.Equal(t, []byte{7}, write(3, 3))
+	require.True(t, notification.HasOption(message.ETag))
+}
