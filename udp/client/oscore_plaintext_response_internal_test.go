@@ -327,6 +327,41 @@ func TestRepeatedPlaintextResponseIsAcknowledged(t *testing.T) {
 	}
 }
 
+// The repeat of an accepted response is acknowledged also when a protected
+// request uses its token by now. That request does not get it.
+func TestRepeatedPlaintextResponseIsAcknowledgedAfterTokenReuse(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	for _, test := range []struct {
+		name  string
+		reuse func(cc *Conn)
+	}{
+		{name: "request with an exchange", reuse: func(cc *Conn) {
+			cc.oscoreExchanges[string(token)] = udpOSCOREExchange{}
+		}},
+		{name: "response must be protected", reuse: func(cc *Conn) {
+			cc.oscoreRequiredResponses.Add(string(token), oscore.Exchange{}, time.Time{})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, token)
+			require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, nil).Type())
+			cc.awaitsPlaintextResponse = nil
+			test.reuse(cc)
+			var delivered atomic.Int32
+			cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) { delivered.Add(1) })
+
+			ack := receiveConfirmablePlaintext(t, cc, token, mid, nil)
+			require.Equal(t, message.Acknowledgement, ack.Type())
+			require.Equal(t, codes.Empty, ack.Code())
+			require.Equal(t, int32(mid), ack.MessageID())
+			require.Equal(t, int32(1), unmatched.Load())
+			require.Zero(t, delivered.Load())
+			require.Equal(t, int32(1), refused.Load())
+		})
+	}
+}
+
 // TestRepeatedPlaintextBlockIsAcknowledged is
 // TestRepeatedPlaintextResponseIsAcknowledged for a response with Block2, which
 // Outer Block-wise gets before OSCORE does.
@@ -425,8 +460,8 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			resp.SetType(message.NonConfirmable)
 			acknowledgeMessageID(t, cc, mid)
 		}},
-		{name: "Message ID of an acknowledged message, protected response required", setup: func(cc *Conn, _ *pool.Message) {
-			cc.oscoreRequiredResponses.Add(string(token), oscore.Exchange{}, time.Time{})
+		{name: "with the OSCORE option and the Message ID of an acknowledged message", setup: func(cc *Conn, resp *pool.Message) {
+			resp.SetOptionBytes(message.OSCORE, nil)
 			acknowledgeMessageID(t, cc, mid)
 		}},
 		{name: "Message ID of an answered message, custom cache", setup: func(cc *Conn, _ *pool.Message) {

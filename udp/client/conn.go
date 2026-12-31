@@ -4261,18 +4261,19 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 
 // refuseIncomingOSCOREResponse answers req, a response refused with err, if it
 // needs an answer, and reports err, unless req only repeats a plaintext response
-// that was accepted.
+// that was accepted. If a protected request uses the token of the repeat by now,
+// err is reported too: nothing tells that req is genuine.
 func (cc *Conn) refuseIncomingOSCOREResponse(req *pool.Message, err error) {
-	if errors.Is(err, errUnexpectedPlaintextResponse) && req.Type() == message.Confirmable &&
-		cc.isAcknowledgedMessageID(req.MessageID()) {
+	if !req.HasOption(message.OSCORE) && req.Type() == message.Confirmable && cc.isAcknowledgedMessageID(req.MessageID()) {
 		// The Empty ACK of the accepted one was lost: it is sent again (RFC 7252
 		// section 4.2). A response with content is not repeated.
 		if ackErr := cc.retransmitCachedOSCOREAcknowledgment(req, true); ackErr != nil {
 			cc.errors(fmt.Errorf("cannot acknowledge duplicate plaintext response: %w", ackErr))
 		}
-		return
-	}
-	if resetErr := cc.rejectRefusedPlaintextResponse(req); resetErr != nil {
+		if errors.Is(err, errUnexpectedPlaintextResponse) {
+			return
+		}
+	} else if resetErr := cc.rejectRefusedPlaintextResponse(req); resetErr != nil {
 		cc.errors(fmt.Errorf("cannot reject plaintext response: %w", resetErr))
 	}
 	cc.errors(fmt.Errorf("cannot unprotect OSCORE response: %w", err))
