@@ -934,7 +934,7 @@ func TestFailedTCPOSCOREWriteDoesNotRollbackReplacement(t *testing.T) {
 		},
 	}
 
-	cc.rollbackTCPOSCOREWrite(key, failedExchange, tcpOSCOREExchange{}, false, false)
+	cc.rollbackTCPOSCOREWrite(key, failedExchange, tcpOSCOREExchange{}, tcpOSCOREExchange{}, false)
 
 	current, exists := cc.oscoreExchanges[key]
 	require.True(t, exists)
@@ -980,7 +980,7 @@ func TestFailedTCPOSCOREObserveCancellationRestoresOnlyOwnedExchange(t *testing.
 		},
 	}
 
-	cc.rollbackTCPOSCOREWrite(key, cancelExchange, previous, true, true)
+	cc.rollbackTCPOSCOREWrite(key, cancelExchange, tcpOSCOREExchange{}, previous, true)
 
 	current, exists := cc.oscoreExchanges[key]
 	require.True(t, exists)
@@ -1906,7 +1906,7 @@ func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		current := f.cc.oscoreExchanges[key]
 		require.True(t, current.released)
 
-		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true)
+		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, tcpOSCOREExchange{}, f.previous, true)
 		restored, ok := f.cc.oscoreExchanges[key]
 		require.True(t, ok)
 		require.True(t, restored.released, "a failed cancellation must not revive the released observation")
@@ -2002,7 +2002,7 @@ func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		newer := previous
 		newer.cancelExchange = f.serverObserveExchange
 		f.cc.oscoreExchanges[key] = newer
-		f.cc.rollbackTCPOSCOREWrite(key, newer.cancelExchange, previous, true, true)
+		f.cc.rollbackTCPOSCOREWrite(key, newer.cancelExchange, tcpOSCOREExchange{}, previous, true)
 		require.False(t, f.cc.oscoreExchanges[key].cancelExpires.IsZero(),
 			"a restored cancellation whose Do ended must expire")
 		sweep(f, tcpOSCOREObserveCancelBackstop)
@@ -2016,7 +2016,7 @@ func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		finalResponse(t, f)
 		require.Contains(t, f.cc.oscoreExchanges, key)
 
-		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true)
+		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, tcpOSCOREExchange{}, f.previous, true)
 		require.NotContains(t, f.cc.oscoreExchanges, key,
 			"a failed cancellation must not restore the answered exchange")
 		require.NotContains(t, f.cc.oscoreRequiredResponses, key)
