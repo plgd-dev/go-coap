@@ -216,6 +216,10 @@ type BlockWise[C Client] struct {
 	// requireBlock2ETag makes every block but the last of a 2.05 response
 	// carry an ETag; see SetRequireBlock2ETag.
 	requireBlock2ETag bool
+	// handledFirstBlocks and handledLaterBlocks hold the last ACKs that were
+	// handled with a Block2 block 0 and with a later one.
+	handledFirstBlocks handledACKs
+	handledLaterBlocks handledACKs
 }
 
 // exchangeIdentity identifies an exchange with a peer: its endpoint, the token
@@ -1006,6 +1010,8 @@ func New[C Client](
 		getSentRequestFromOutside:        getSentRequestFromOutside,
 		expiration:                       expiration,
 		qblock:                           qblock.New(cc, errors),
+		handledFirstBlocks:               handledACKs{limit: maxHandledFirstBlocks},
+		handledLaterBlocks:               handledACKs{limit: maxHandledLaterBlocks},
 	}
 }
 
@@ -5058,8 +5064,9 @@ func (b *BlockWise[C]) dropWrittenRequestLocked(exchangeKey blockwiseKey, elemen
 // finishSentTransfer finishes a transfer whose last block was just sent.
 // Request transfers stay until their final response: Do removes its own, and
 // continuesUpload one written with WriteMessage, e.g. an Observe registration,
-// so a repeated acknowledgement of the block before, e.g. after the last
-// block was lost, gets it again. Its context or expiration ends it otherwise.
+// so a repeated acknowledgement of the block before in a separate response,
+// e.g. after the last block was lost, gets it again. Its context or
+// expiration ends it otherwise.
 // A response is finished by finishBlock2Transfer.
 func (b *BlockWise[C]) finishSentTransfer(
 	sendingMessageCode codes.Code,
@@ -5786,7 +5793,7 @@ func (b *BlockWise[C]) createContinuation(sending *sendingMessage, r *pool.Messa
 	var more bool
 	var err error
 	if sending.block1.set {
-		sendMessage, more, err = b.continueBlock1(sending, block, maxSZX, maxMessageSize)
+		sendMessage, more, err = b.continueBlock1(sending, r, block, maxSZX, maxMessageSize)
 		if err != nil {
 			return nil, false, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), err)
 		}
@@ -5819,6 +5826,10 @@ type block1Progress struct {
 	start, end int64
 	// lastSent marks that the last block is the last one of the body.
 	lastSent bool
+	// answeredACK is the message ID of the ACK that the last block answered,
+	// when answeredACKSet.
+	answeredACK    int32
+	answeredACKSet bool
 	// prev is the block before the last one, when prevSet: the last block
 	// answered its acknowledgement.
 	prev    block1Block
@@ -5875,6 +5886,15 @@ const (
 	block1AckAhead
 )
 
+// isDuplicateACK reports whether r, which acknowledges the block before the
+// last one, is a duplicate ACK: it matches no outstanding message, or, as
+// messages may be handled concurrently and the duplicate may come first, it
+// has the message ID of the ACK that the last block answered.
+func (p *block1Progress) isDuplicateACK(r *pool.Message) bool {
+	return isUnmatchedACK(r) ||
+		r.Type() == message.Acknowledgement && p.answeredACKSet && p.answeredACK == r.MessageID()
+}
+
 // last returns the last block.
 func (p *block1Progress) last() block1Block {
 	return block1Block{szx: p.szx, start: p.start, end: p.end}
@@ -5921,16 +5941,27 @@ func (p *block1Progress) classify(ack uint32) (block1AckKind, SZX) {
 // continueBlock1 creates the block of sending, a request uploaded in blocks,
 // that ack asks for: the block after the last one, of the size ack asks for
 // when it is smaller, or, for a repeated acknowledgement, the last block
-// again. The progress is recorded only once the block is created, so an
-// acknowledgement whose block could not be read from the body may be
-// repeated. The caller holds sending.mutex.
-func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) (*pool.Message, bool, error) {
+// again, unless r, the message with ack, is a duplicate ACK message. The
+// progress is recorded only once the block is created, so an acknowledgement
+// whose block could not be read from the body may be repeated. The caller
+// holds sending.mutex.
+func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, r *pool.Message, ack uint32, maxSZX SZX, maxMessageSize uint32) (*pool.Message, bool, error) {
 	p := &sending.block1
 	kind, askedSZX := p.classify(ack)
 	off := p.end
 	switch kind {
 	case block1AckLast:
 	case block1AckRepeated:
+		if p.isDuplicateACK(r) {
+			// A duplicate ACK, or the ACK of a retransmission. The ACK it
+			// repeats got the last block, a Confirmable message, which the
+			// transport retransmits if it is lost (RFC 7252 section 4.2).
+			// The last block sent again, as a new message, would get an ACK
+			// of its own, which would repeat the block after it too, and so
+			// each block of the rest. The ACK of the last block itself
+			// ended its retransmission, so that block is sent again.
+			return nil, false, errBlock1AckIgnored
+		}
 		// The last block again.
 		off = p.start
 	case block1AckStale:
@@ -5961,6 +5992,7 @@ func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZ
 	}
 	if kind == block1AckLast {
 		p.prev, p.prevSet = p.last(), true
+		p.answeredACK, p.answeredACKSet = r.MessageID(), r.Type() == message.Acknowledgement
 	}
 	p.szx, p.start, p.end, p.lastSent = szx, off, off+sent, !more
 	return sendMessage, more, nil
@@ -5968,8 +6000,8 @@ func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZ
 
 // errBlock1AckIgnored reports an acknowledgement of a Block1 block that
 // selects no block: one of a block before the last one, whose next block was
-// already sent, or of the last block of the body. It is not an error of the
-// peer, e.g. a duplicated ACK, so it is not reported.
+// already sent, one in a duplicate ACK message, or one of the last block of
+// the body. It is not an error of the peer, so it is not reported.
 var errBlock1AckIgnored = errors.New("the Block1 acknowledgement selects no block")
 
 // errBlock1NotSent reports an acknowledgement of a Block1 block that was not
@@ -7114,6 +7146,8 @@ type receivedBlock struct {
 	// deregistration. A late notification is told before (see
 	// sentRequestOfBlock).
 	startsDeregistration bool
+	// ack is the ACK that a Block2 block came in, if it did.
+	ack receivedACK
 }
 
 // transferKeys identify a received transfer: exchange is the cache key, matching
@@ -7609,6 +7643,27 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		return false, err
 	}
 	block.startsDeregistration = startsResponseToDeregistration(block, sentRequest)
+	block.ack = b.receivedACKOf(r, sentRequest, block)
+	if b.repeatsHandledACK(r, block) {
+		// Before it changes anything: the transfer it belongs to may have
+		// ended, or started again.
+		return matchedRequest, nil
+	}
+	matched, err := b.processNewBlock(w, r, next, block, sentRequest, continuation, validUntil)
+	if errors.Is(err, errReceivingMessagesCacheFull) {
+		block.ack.forget()
+	}
+	return matched, err
+}
+
+// processNewBlock processes block of r, which repeats no ACK handled before.
+// sentRequest is the request it responds to, or nil for a block of a request,
+// and continuation the one sent with sentRequest, if any.
+func (b *BlockWise[C]) processNewBlock(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	block receivedBlock, sentRequest *pool.Message, continuation *observeContinuation, validUntil time.Time,
+) (bool, error) {
+	matchedRequest := sentRequest != nil
 	notification, drop := b.classifyObserveBlock(r, &block, sentRequest, continuation)
 	if drop {
 		return matchedRequest, nil
@@ -7782,7 +7837,9 @@ func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *rec
 		// notification brings the representation again. A Do waiting for
 		// this response returns err, as the rest of it is not fetched: the
 		// Do that sent sentRequest, not one that took its token since it
-		// returned, and only while it waits (see responseFailure.fail).
+		// returned, and only while it waits (see responseFailure.fail). A
+		// copy of the ACK that brought it is handled as this one.
+		block.ack.forget()
 		if fail := responseFailureCallback(sentRequest.Context()); fail != nil {
 			fail(err)
 		}
@@ -8236,11 +8293,45 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 		next(w, r)
 		return true, nil
 	}
-	if block.blockType == message.Block2 && block.num != 0 && !block.more {
-		// Restart without retaining metadata from the discarded final block.
-		return true, b.sendReceivedBlockContinue(w, r, nil, block, sentRequest, 0)
+	if block.blockType == message.Block2 && block.num != 0 {
+		return b.handleBlock2WithoutTransfer(w, r, block, sentRequest)
 	}
 	return false, nil
+}
+
+// handleBlock2WithoutTransfer handles r, a Block2 block after the first one
+// for which there is no transfer, and reports whether that is all there is to
+// do. A duplicate ACK of a transfer that has just ended, which
+// handledLaterBlocks no longer holds, must not start it again, which would
+// repeat the request, but a late response with the block that sentRequest asked
+// for is no duplicate.
+func (b *BlockWise[C]) handleBlock2WithoutTransfer(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, block receivedBlock, sentRequest *pool.Message,
+) (bool, error) {
+	if isUnmatchedACK(r) {
+		requested, err := requestedBlock2(sentRequest, block)
+		if err != nil {
+			return true, err
+		}
+		// A copy may be handled before the ACK that it repeats, which still
+		// starts the transfer again, here if it came meanwhile.
+		if !requested && !block.ack.forgetUnmatched() {
+			return true, nil
+		}
+	}
+	if block.more {
+		return false, nil
+	}
+	// Restart without retaining metadata from the discarded final block.
+	return true, b.sendReceivedBlockContinue(w, r, nil, block, sentRequest, 0)
+}
+
+// isUnmatchedACK reports whether r is an ACK that matches no outstanding
+// message by its message ID, as a duplicate does not (RFC 7252 section 4.2).
+// It may also be a late response to a request that got an Empty ACK before,
+// so it is a duplicate only if it brings nothing new.
+func isUnmatchedACK(r *pool.Message) bool {
+	return r.Type() == message.Acknowledgement && !r.MatchedByMessageID()
 }
 
 // endContinuationWithBlock ends the continuation that r answers in one block,
@@ -8368,6 +8459,14 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		}
 	}()
+	if isForgottenDuplicate(r, mg, block) {
+		// Before the representation is checked: it may be one of an older
+		// representation, which must not discard the blocks of this one.
+		if b.debug != nil {
+			b.debugf("blockwise: drop repeated block num=%d token=%x", block.num, block.token)
+		}
+		return nil
+	}
 	if err = b.checkReceivedBlockRepresentation(r, mg, block, sentRequest); err != nil {
 		return err
 	}
@@ -8800,6 +8899,24 @@ func (b *BlockWise[C]) checkReassembledPayloadSize(r *pool.Message, off int64, s
 			ErrRequestEntityTooLarge, size, limit)
 	}
 	return nil
+}
+
+// isForgottenDuplicate reports whether r is a Block2 block after block 0 in a
+// duplicate ACK that handledLaterBlocks no longer holds: it matches no
+// outstanding message, and it is not the next block of the transfer in mg, which
+// may be that of a newer representation, or the transfer waits for block 0. The
+// ACK it repeats has requested the next block, in a Confirmable message, which
+// the transport retransmits. A transfer without any block tells nothing: r may
+// be what started it.
+func isForgottenDuplicate(r *pool.Message, mg *messageGuard, block receivedBlock) bool {
+	if block.num == 0 || !isUnmatchedACK(r) {
+		return false
+	}
+	payloadSize, err := mg.BodySize()
+	if err != nil {
+		return false
+	}
+	return mg.awaitingBlock0 || (payloadSize > 0 && block.num*block.szx.Size() != payloadSize)
 }
 
 // admitNextBlock reports, as an error, why block r, the next one of the transfer
