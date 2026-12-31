@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/client"
@@ -94,8 +95,13 @@ func acceptIdentityTestRegistration(t *testing.T) func(w *responsewriter.Respons
 }
 
 func rejectIdentityTestRequest(t *testing.T) func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-	return func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
-		assert.NoError(t, w.SetResponse(codes.Forbidden, message.TextPlain, nil))
+	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		err := w.SetResponse(codes.Forbidden, message.TextPlain, nil)
+		if r.HasOption(message.NoResponse) {
+			assert.ErrorIs(t, err, noresponse.ErrMessageNotInterested)
+			return
+		}
+		assert.NoError(t, err)
 	}
 }
 
@@ -882,6 +888,8 @@ func TestQBlockObservationReplacedWithoutQBlock(t *testing.T) {
 		// observe and otherToken tell of a refusal with the Observe option,
 		// and of an answer to another exchange.
 		observe, otherToken bool
+		// suppressed tells of a refusal that No-Response suppresses.
+		suppressed bool
 	}{
 		{first: a, second: b},
 		{first: a, second: a},
@@ -894,6 +902,7 @@ func TestQBlockObservationReplacedWithoutQBlock(t *testing.T) {
 		{first: unprotected, second: unprotected, refused: true},
 		{first: unprotected, second: unprotected, refused: true, observe: true},
 		{first: unprotected, second: unprotected, refused: true, otherToken: true},
+		{first: unprotected, second: unprotected, refused: true, suppressed: true},
 	} {
 		t.Run(fmt.Sprintf("%+v", test), func(t *testing.T) {
 			s := newIdentitiesScope(t)
@@ -905,7 +914,11 @@ func TestQBlockObservationReplacedWithoutQBlock(t *testing.T) {
 			require.NoError(t, s.write(s.received[0], 5, 7))
 			notification := s.written()[1]
 			s.handle = identityTestHandler(t, test.separate, test.refused, test.observe, test.otherToken)
-			exchange := s.register(peers[test.second])
+			var noResponse []message.Option
+			if test.suppressed {
+				noResponse = append(noResponse, message.Option{ID: message.NoResponse, Value: []byte{26}})
+			}
+			exchange := s.register(peers[test.second], noResponse...)
 			if test.refused {
 				s.refuseSeparately(test.separate)
 				s.requireQBlockObservation()

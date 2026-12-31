@@ -3,6 +3,7 @@ package responsewriter
 import (
 	"context"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
@@ -79,6 +80,11 @@ type ResponseWriter[C Client] struct {
 	response        *pool.Message
 	cc              C
 	replaced        bool
+	// discarded, discardedCode and discardedObserve hold the state that
+	// Discarded reports.
+	discarded        bool
+	discardedCode    codes.Code
+	discardedObserve bool
 }
 
 func New[C Client](response *pool.Message, cc C, requestOptions ...message.Option) *ResponseWriter[C] {
@@ -131,14 +137,12 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 	if r.noResponseValue != nil {
 		err := noresponse.IsNoResponseCode(code, *r.noResponseValue)
 		if err != nil {
-			r.response.SetCode(codes.Empty)
-			r.response.ResetOptionsTo(nil)
-			r.response.SetBody(nil)
-			r.response.SetModified(false)
+			r.discard(code, slices.ContainsFunc(opts, func(o message.Option) bool { return o.ID == message.Observe }))
 			return err
 		}
 	}
 
+	r.discarded = false
 	r.response.SetCode(code)
 	r.response.ResetOptionsTo(opts)
 	if d != nil {
@@ -146,6 +150,39 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 	}
 	r.response.SetBody(d)
 	return nil
+}
+
+// Discard throws away the response set so far, so that none is sent, just as
+// the No-Response option does when it suppresses one. When no response was
+// set, it marks the request itself as dropped: no separate response (RFC 7252
+// §5.2.2) will follow it either. Once a response was thrown away, that one
+// remains what Discarded reports.
+func (r *ResponseWriter[C]) Discard() {
+	code, observe, discarded := r.Discarded()
+	if !discarded {
+		code, observe = r.response.Code(), r.response.HasOption(message.Observe)
+	}
+	r.discard(code, observe)
+}
+
+func (r *ResponseWriter[C]) discard(code codes.Code, observe bool) {
+	r.discarded = true
+	r.discardedCode = code
+	r.discardedObserve = observe
+	r.response.SetCode(codes.Empty)
+	r.response.ResetOptionsTo(nil)
+	r.response.SetBody(nil)
+	r.response.SetModified(false)
+}
+
+// Discarded reports whether the response is empty because Discard or the
+// No-Response option threw it away, rather than because the handler answers
+// later. It also returns the code that response had, which is codes.Empty for
+// a dropped request, and whether it carried the Observe option or was given
+// one afterwards through Message.
+func (r *ResponseWriter[C]) Discarded() (code codes.Code, observe, ok bool) {
+	observe = r.discardedObserve || r.response.HasOption(message.Observe)
+	return r.discardedCode, observe, r.discarded && r.response.Code() == codes.Empty
 }
 
 // SetMessage replaces the response message. The original message was released to the message pool, so don't use it any more. Ensure that Token, MessageID(udp), and Type(udp) messages are paired correctly.
@@ -168,6 +205,7 @@ func (r *ResponseWriter[C]) SetMessage(m *pool.Message) {
 	r.cc.ReleaseMessage(r.response)
 	r.response = m
 	r.replaced = true
+	r.discarded = false
 }
 
 // MessageReplaced reports whether SetMessage has installed a message other

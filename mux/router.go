@@ -19,6 +19,14 @@ type ResponseWriter = interface {
 	Message() *pool.Message
 }
 
+// Discarder is implemented by the ResponseWriter that the connections of this
+// module pass to a Handler. Discard throws away the response set so far. When
+// none was set, it tells that no separate one follows either; see
+// responsewriter.ResponseWriter.Discard.
+type Discarder interface {
+	Discard()
+}
+
 type Handler interface {
 	ServeCOAP(w ResponseWriter, r *Message)
 }

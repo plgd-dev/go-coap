@@ -58,6 +58,17 @@ func TestSetResponseSuppressedByNoResponse(t *testing.T) {
 		err := w.SetResponse(codes.NotFound, message.TextPlain, nil)
 		require.ErrorIs(t, err, noresponse.ErrMessageNotInterested)
 		require.False(t, w.Message().IsModified())
+		code, observe, discarded := w.Discarded()
+		require.True(t, discarded)
+		require.Equal(t, codes.NotFound, code)
+		require.False(t, observe)
+		w.Message().SetObserve(1)
+		_, observe, _ = w.Discarded()
+		require.True(t, observe)
+
+		require.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, nil))
+		_, _, discarded = w.Discarded()
+		require.False(t, discarded)
 	})
 
 	t.Run("discards earlier response", func(t *testing.T) {
@@ -86,6 +97,43 @@ func TestSetResponseSuppressedByNoResponse(t *testing.T) {
 		require.True(t, w.Message().IsModified())
 		require.Equal(t, codes.InternalServerError, w.Message().Code())
 	})
+}
+
+func TestDiscardKeepsSuppressedResponse(t *testing.T) {
+	w := responsewriter.New(pool.NewMessage(context.Background()), testClient{}, message.Option{ID: message.NoResponse, Value: []byte{8}})
+	require.ErrorIs(t, w.SetResponse(codes.NotFound, message.TextPlain, nil, message.Option{ID: message.Observe}), noresponse.ErrMessageNotInterested)
+	w.Discard()
+	code, observe, discarded := w.Discarded()
+	require.True(t, discarded)
+	require.True(t, observe)
+	require.Equal(t, codes.NotFound, code)
+}
+
+func TestDiscard(t *testing.T) {
+	w := responsewriter.New(pool.NewMessage(context.Background()), testClient{})
+	_, _, discarded := w.Discarded()
+	require.False(t, discarded)
+
+	w.Discard()
+	code, _, discarded := w.Discarded()
+	require.True(t, discarded)
+	require.Equal(t, codes.Empty, code)
+
+	require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("state")),
+		message.Option{ID: message.Observe, Value: []byte{1}}))
+	w.Discard()
+	code, observe, discarded := w.Discarded()
+	require.True(t, discarded)
+	require.Equal(t, codes.Content, code)
+	require.True(t, observe)
+	require.False(t, w.Message().IsModified())
+	require.Equal(t, codes.Empty, w.Message().Code())
+	require.Empty(t, w.Message().Options())
+	require.Nil(t, w.Message().Body())
+
+	w.Message().SetCode(codes.RequestEntityTooLarge)
+	_, _, discarded = w.Discarded()
+	require.False(t, discarded)
 }
 
 func TestSetResponseWithoutBodyDiscardsEarlierBody(t *testing.T) {

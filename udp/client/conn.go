@@ -2683,7 +2683,7 @@ func (cc *Conn) outerBlockwiseProxyRequestHandler(next HandlerFunc) HandlerFunc 
 		}
 		if err := cc.checkOuterBlockwisePayloadSize(rw.Message()); err != nil {
 			cc.errors(err)
-			clearResponse(rw.Message())
+			rw.Discard()
 		}
 	}
 }
@@ -2693,6 +2693,9 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 		if !hasOSCORERequestContext(rm) {
 			answered, ok := cc.unprotectReassembledOuterOSCORERequest(m, rm)
 			if !ok {
+				// The handler never sees this request, so block-wise must not
+				// wait for a separate response to it.
+				rw.Discard()
 				return
 			}
 			defer func() { answered(rw) }()
@@ -2942,23 +2945,23 @@ func (cc *Conn) protectOuterBlockwiseResponse(reqContext context.Context, rw *re
 	oversized, err := cc.oscoreResponseExceedsOuterBlockwiseLimit(reqContext, rw.Message())
 	if err != nil {
 		cc.errors(fmt.Errorf("cannot size OSCORE response: %w", err))
-		clearResponse(rw.Message())
+		rw.Discard()
 		return
 	}
 	if oversized {
 		cc.errors(fmt.Errorf("%w: protected OSCORE response exceeds configured Outer Blockwise limit",
 			blockwise.ErrRequestEntityTooLarge))
-		clearResponse(rw.Message())
+		rw.Discard()
 		rw.Message().SetCode(codes.RequestEntityTooLarge)
 	}
 	if err := cc.protectResponseForRequestData(reqContext, req.token, req.observe, req.hasObserve, rw.Message()); err != nil {
 		cc.errors(fmt.Errorf("cannot protect response to reassembled OSCORE request: %w", err))
-		clearResponse(rw.Message())
+		rw.Discard()
 		return
 	}
 	if err := cc.checkOuterBlockwisePayloadSize(rw.Message()); err != nil {
 		cc.errors(err)
-		clearResponse(rw.Message())
+		rw.Discard()
 	}
 }
 
@@ -2980,13 +2983,6 @@ func (cc *Conn) processReassembledOuterOSCORERequest(
 		return false, nil
 	}
 	return true, nil
-}
-
-func clearResponse(response *pool.Message) {
-	response.SetCode(codes.Empty)
-	response.ResetOptionsTo(nil)
-	response.SetBody(nil)
-	response.SetModified(false)
 }
 
 func (cc *Conn) qBlockAllowed() bool {
