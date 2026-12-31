@@ -367,7 +367,9 @@ handled as a lost datagram too. It can still be too large for a path with a
 smaller MTU when the application forbids fragmentation on the socket: a
 confirmable request then fails after `MAX_RETRANSMIT`. A larger one is taken to
 be too large: a request, or the block-wise request that it continues, fails at
-once, and a failed response write does not close the session.
+once, and a failed response write does not close the session. A message larger
+than one DTLS record (16 KiB), which pion/dtls v4 refuses to write, is handled
+the same way.
 
 A block-wise request fails as any other one, also after its first block: when
 the peer does not acknowledge the request with, or for, the next block after its

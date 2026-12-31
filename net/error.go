@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/pion/dtls/v4/pkg/protocol/recordlayer"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 )
@@ -98,12 +99,20 @@ func retriedDatagramWriteError(err error, size int) error {
 // IsLostDatagramError) means that the response itself is too large.
 // Its peer retransmits the request and gets the cached response, which fails
 // again, until the peer's retransmission limit ends the exchange (RFC 7252
-// §4.2); closing the connection would also end its other exchanges.
+// §4.2); closing the connection would also end its other exchanges. The same
+// holds for a response larger than one DTLS record.
 func IsDroppedResponseError(err error) bool {
 	if err == nil || isNotSentError(err) {
 		return false
 	}
-	return IsLostDatagramError(err) || IsMessageSizeError(err)
+	return IsLostDatagramError(err) || isMessageTooLargeError(err)
+}
+
+// isMessageTooLargeError reports whether a datagram write failed because the
+// message is too large: for a datagram (IsMessageSizeError), or for one DTLS
+// record, which pion/dtls/v4 refuses before it sends anything.
+func isMessageTooLargeError(err error) bool {
+	return IsMessageSizeError(err) || errors.Is(err, recordlayer.ErrInvalidPacketLength)
 }
 
 // isNotSentError reports whether a write was not sent because its context

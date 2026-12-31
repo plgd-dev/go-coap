@@ -499,8 +499,9 @@ func shouldCloseDTLSClientWrite(err error, _ int, started bool) bool {
 	// an ICMP/ICMPv6 error, which is not authenticated (RFC 8085 §5.2), or a
 	// missing route, which closing the association would not bring back.
 	// Either says nothing about the DTLS state, and the retransmission limits
-	// of CoAP (RFC 7252 §4.2) decide whether the peer is gone.
-	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) ||
+	// of CoAP (RFC 7252 §4.2) decide whether the peer is gone. A message that
+	// is too large was not sent and fails alone.
+	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || isMessageTooLargeError(err) ||
 		IsTransientSendError(err) || IsPeerUnreachableError(err) {
 		return false
 	}
