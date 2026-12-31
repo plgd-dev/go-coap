@@ -19,9 +19,7 @@ func (b *Engine[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message,
 	if !isRequestCode(r.Code()) {
 		return false
 	}
-	if observe, err := r.Observe(); err == nil && observe == 1 {
-		b.cancelQObservationOf(r, remoteAddr, true)
-	}
+	b.EndDeregisteredObservation(r, remoteAddr)
 	if b.q1ResponseContinuation(w, r, maxSZX, remoteAddr) {
 		return true
 	}

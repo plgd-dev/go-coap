@@ -167,11 +167,13 @@ func (c q1ReportContext) context() context.Context {
 
 // withOSCOREIdentity scopes a transfer key to the OSCORE identity that
 // authenticated r, so a request protected under another identity, or not
-// protected at all, cannot continue or resume that transfer.
+// protected at all, cannot continue or resume that transfer. An identity that
+// the raw OSCORE option of r only claims, as OSCORE has not verified r yet,
+// differs from the verified one.
 func withOSCOREIdentity(r *pool.Message, key string) string {
 	info, ok := oscore.RequestInfoFromContext(r.Context())
 	if ok && info.Protected {
-		return appendOSCOREIdentity(key, true, info.RecipientID, info.IDContext, info.IDContextSet)
+		return appendOSCOREIdentity(key, true, true, info.RecipientID, info.IDContext, info.IDContextSet)
 	}
 	if !r.HasOption(message.OSCORE) {
 		return key
@@ -186,13 +188,18 @@ func withOSCOREIdentity(r *pool.Message, key string) string {
 	if err != nil {
 		return appendRawOSCOREIdentity(key, options[start:end])
 	}
-	return appendOSCOREIdentity(key, option.SenderIDSet, option.SenderID, option.IDContext, option.IDContextSet)
+	return appendOSCOREIdentity(key, false, option.SenderIDSet, option.SenderID, option.IDContext, option.IDContextSet)
 }
 
-func appendOSCOREIdentity(key string, senderIDSet bool, senderID, idContext []byte, idContextSet bool) string {
+func appendOSCOREIdentity(key string, verified, senderIDSet bool, senderID, idContext []byte, idContextSet bool) string {
 	h := &bytes.Buffer{}
 	blocks.WriteExchangeKeyPart(h, []byte(key))
-	_, _ = h.Write([]byte{1})
+	// 2 is the kind of appendRawOSCOREIdentity.
+	kind := byte(1)
+	if verified {
+		kind = 3
+	}
+	_, _ = h.Write([]byte{kind})
 	if senderIDSet {
 		_, _ = h.Write([]byte{1})
 	} else {

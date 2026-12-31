@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
@@ -675,6 +676,43 @@ func TestSeparateResponseOfHandlerIsStoredAgainstItsReservation(t *testing.T) {
 
 	// Once the handler returned, the reservation no longer covers it.
 	require.ErrorIs(t, writeSeparate(token), ErrSendingMessagesCacheFull)
+}
+
+// With Outer Block-wise, the transport verifies a request only in its handler,
+// so the separate response has an identity that the request did not have yet
+// when its entry was reserved.
+func TestSeparateResponseToOuterBlockwiseRequestIsStoredAgainstItsReservation(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 6), Port: 5683}
+	token := message.Token{0x08}
+	info := oscore.RequestInfo{Protected: true, RecipientID: []byte("client")}
+	option, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: info.RecipientID, SenderIDSet: true}).MarshalBinary()
+	require.NoError(t, err)
+
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(token)
+	req.SetOptionBytes(message.OSCORE, option)
+	req.SetBody(bytes.NewReader([]byte("q")))
+	w := responsewriter.New(bw.cc.AcquireMessage(t.Context()), bw.cc)
+	defer func() { bw.cc.ReleaseMessage(w.Message()) }()
+	handled := false
+	bw.Handle(w, req, SZX16, 1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		handled = true
+		resp := bw.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+		defer bw.cc.ReleaseMessage(resp)
+		resp.SetCode(codes.Changed)
+		resp.SetToken(token)
+		resp.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+		// The request holds the only entry, which its response takes.
+		require.NoError(t, bw.WriteMessage(resp, SZX16, 1024, remote, func(m *pool.Message) error {
+			bw.cc.ReleaseMessage(m)
+			return nil
+		}))
+	})
+	require.True(t, handled)
+	require.Zero(t, bw.sendingReservations.Load())
 }
 
 func TestFetchNotificationReservesWhenTheTransferItReplacesIsRemoved(t *testing.T) {

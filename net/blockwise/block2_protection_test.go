@@ -1337,6 +1337,230 @@ func TestBlock2RawOSCOREOptionWithoutRequestInfoIsolatesIdentities(t *testing.T)
 	require.Equal(t, 2, calls, "raw OSCORE identities without RequestInfo must remain isolated")
 }
 
+// When outer block-wise is enabled, a request carrying a Block option arrives
+// here ahead of OSCORE verification, so its OSCORE option is only a claim. Such
+// a request must stay away from the plaintext held for the peer that OSCORE
+// authenticated under the same kid.
+func TestRawOSCOREOptionDoesNotReachVerifiedTransfers(t *testing.T) {
+	client := oscore.RequestInfo{Protected: true, RecipientID: []byte("client")}
+	rawOption, err := (oscore.OptionValue{
+		PartialIV: []byte{1}, SenderID: client.RecipientID, SenderIDSet: true,
+	}).MarshalBinary()
+	require.NoError(t, err)
+	observation, other := message.Token{0x01}, message.Token{0x02}
+	type request struct {
+		verified bool
+		code     codes.Code
+		token    message.Token
+		option   message.OptionID
+		num      int64
+		more     bool
+		// letter is the byte every Block1 payload is filled with.
+		letter byte
+		setup  func(*pool.Message)
+	}
+	// send hands r to Handle and reports the response code together with the
+	// body the handler received. The handler sets no response, so the code
+	// stays Empty, just as it does when OSCORE refuses the request.
+	send := func(s *fetchObserveScope, r request) (codes.Code, []byte) {
+		req := s.cc.AcquireMessage(s.t.Context())
+		defer s.cc.ReleaseMessage(req)
+		if r.verified {
+			req.SetContext(oscore.ContextWithRequestInfo(req.Context(), client))
+		} else {
+			req.SetOptionBytes(message.OSCORE, rawOption)
+		}
+		req.SetCode(r.code)
+		req.SetType(message.Confirmable)
+		req.SetToken(r.token)
+		block, errE := EncodeBlockOption(SZX1024, r.num, r.more)
+		require.NoError(s.t, errE)
+		req.SetOptionUint32(r.option, block)
+		if r.option == message.Block1 {
+			req.SetBody(bytes.NewReader(bytes.Repeat([]byte{r.letter}, testBlock1Size)))
+		}
+		if r.setup != nil {
+			r.setup(req)
+		}
+		w := responsewriter.New(s.cc.AcquireMessage(s.t.Context()), s.cc)
+		defer func() { s.cc.ReleaseMessage(w.Message()) }()
+		var handled []byte
+		s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+			if r.Body() != nil {
+				var errR error
+				handled, errR = r.ReadBody()
+				require.NoError(s.t, errR)
+			}
+		})
+		return w.Message().Code(), handled
+	}
+	fetchOptions := func(req *pool.Message) {
+		require.NoError(t, req.SetPath("/fetch"))
+		req.SetContentFormat(message.AppJSON)
+	}
+
+	t.Run("notification", func(t *testing.T) {
+		s := newFetchObserveScope(t)
+		s.fetch(observation, nil, client)
+		s.notify(observation, client, 'S')
+		continuation := request{code: codes.FETCH, token: other, option: message.Block2, num: 1, setup: fetchOptions}
+		code, _ := send(s, continuation)
+		require.Equal(t, codes.RequestEntityIncomplete, code)
+		continuation.verified = true
+		code, _ = send(s, continuation)
+		require.Equal(t, codes.Content, code)
+	})
+
+	t.Run("forged registration", func(t *testing.T) {
+		s := newFetchObserveScope(t)
+		s.fetch(observation, nil, client)
+		send(s, request{code: codes.FETCH, token: observation, option: message.Block2, setup: func(req *pool.Message) {
+			req.SetObserve(0)
+		}})
+		s.notify(observation, client, 'S')
+		code, _ := send(s, request{code: codes.FETCH, token: other, option: message.Block2, num: 1})
+		require.Equal(t, codes.RequestEntityIncomplete, code)
+		code, _ = send(s, request{verified: true, code: codes.FETCH, token: other, option: message.Block2, num: 1, setup: fetchOptions})
+		require.Equal(t, codes.Content, code)
+	})
+
+	t.Run("written response", func(t *testing.T) {
+		s := newFetchObserveScope(t)
+		response := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), client))
+		defer s.cc.ReleaseMessage(response)
+		response.SetCode(codes.Content)
+		response.SetToken(observation)
+		response.SetBody(bytes.NewReader(fetchObserveRepresentation('S')))
+		require.NoError(t, s.bw.WriteMessage(response, SZX1024, 64*1024, s.remote, func(msg *pool.Message) error {
+			s.cc.ReleaseMessage(msg)
+			return nil
+		}))
+		continuation := request{code: codes.GET, token: observation, option: message.Block2, num: 1}
+		code, _ := send(s, continuation)
+		require.Equal(t, codes.Empty, code)
+		continuation.verified = true
+		code, _ = send(s, continuation)
+		require.Equal(t, codes.Content, code)
+	})
+
+	uploads := []struct {
+		name               string
+		token, forgedToken message.Token
+		tag                []byte
+	}{
+		{name: "upload continued with its token", token: observation, forgedToken: observation},
+		{name: "upload continued with its Request-Tag", token: observation, forgedToken: other, tag: []byte("1")},
+		{name: "upload without a token"},
+	}
+	for _, tt := range uploads {
+		block := func(t *testing.T, verified bool, token message.Token, num int64) request {
+			letter := byte('A')
+			if verified {
+				letter = 'c'
+			}
+			return request{
+				verified: verified, code: codes.PUT, token: token, option: message.Block1,
+				num: num, more: num < 2, letter: letter, setup: func(req *pool.Message) {
+					if tt.tag != nil {
+						require.NoError(t, req.SetRequestTag(tt.tag))
+					}
+				},
+			}
+		}
+		finish := func(t *testing.T, s *fetchObserveScope) {
+			code, _ := send(s, block(t, true, tt.token, 1))
+			require.Equal(t, codes.Continue, code)
+			_, body := send(s, block(t, true, tt.token, 2))
+			require.Equal(t, bytes.Repeat([]byte{'c'}, 3*testBlock1Size), body)
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			s := newFetchObserveScope(t)
+			code, _ := send(s, block(t, true, tt.token, 0))
+			require.Equal(t, codes.Continue, code)
+			code, _ = send(s, block(t, false, tt.forgedToken, 1))
+			require.Equal(t, codes.RequestEntityIncomplete, code)
+			finish(t, s)
+		})
+		if len(tt.token) == 0 {
+			// Without a token, uploads of all identities share one key.
+			continue
+		}
+		// A forged upload that comes first does not block the verified one.
+		t.Run(tt.name+" after a forged one", func(t *testing.T) {
+			s := newFetchObserveScope(t)
+			send(s, block(t, false, tt.forgedToken, 0))
+			code, _ := send(s, block(t, true, tt.token, 0))
+			require.Equal(t, codes.Continue, code)
+			finish(t, s)
+		})
+	}
+}
+
+// A request in Outer Block-wise blocks ends what an earlier request of its
+// client left under its token, but only once OSCORE has verified it.
+func TestOuterBlockwiseRequestEndsEarlierExchangeOnceVerified(t *testing.T) {
+	info := oscore.RequestInfo{Protected: true, RecipientID: []byte("client")}
+	rawOption, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: info.RecipientID, SenderIDSet: true}).MarshalBinary()
+	require.NoError(t, err)
+	token := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+
+	// handle passes the outer request to block-wise. Its handler is that of
+	// the transport, which refuses the request or reports it as verified.
+	handle := func(s *fetchObserveScope, code codes.Code, verified bool) {
+		outer := s.cc.AcquireMessage(s.t.Context())
+		defer s.cc.ReleaseMessage(outer)
+		outer.SetCode(code)
+		outer.SetType(message.Confirmable)
+		outer.SetToken(token)
+		outer.SetOptionBytes(message.OSCORE, rawOption)
+		outer.SetOptionUint32(message.Block2, 0)
+		w := responsewriter.New(s.cc.AcquireMessage(s.t.Context()), s.cc)
+		defer func() { s.cc.ReleaseMessage(w.Message()) }()
+		s.bw.Handle(w, outer, SZX1024, 64*1024, s.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+			if !verified {
+				return
+			}
+			inner := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(s.t.Context(), info))
+			defer s.cc.ReleaseMessage(inner)
+			inner.SetCode(r.Code())
+			inner.SetToken(token)
+			s.bw.RequestAccepted(inner, s.remote)
+		})
+	}
+
+	t.Run("written response", func(t *testing.T) {
+		s := newFetchObserveScope(t)
+		write := func() error {
+			response := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+			defer s.cc.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetBody(bytes.NewReader(fetchObserveRepresentation('S')))
+			return s.bw.WriteMessage(response, SZX1024, 64*1024, s.remote, func(msg *pool.Message) error {
+				s.cc.ReleaseMessage(msg)
+				return nil
+			})
+		}
+		require.NoError(t, write())
+		handle(s, codes.POST, false)
+		require.Error(t, write(), "an unverified request must not drop the response")
+		handle(s, codes.POST, true)
+		require.NoError(t, write())
+	})
+
+	t.Run("FETCH observation", func(t *testing.T) {
+		s := newFetchObserveScope(t)
+		s.fetch(token, nil, info)
+		s.notify(token, info, 'S')
+		handle(s, codes.GET, false)
+		require.Equal(t, codes.Content, s.fetch(message.Token{0x02}, &block1, info).code)
+		handle(s, codes.GET, true)
+		require.Equal(t, codes.RequestEntityIncomplete, s.fetch(message.Token{0x03}, &block1, info).code)
+	})
+}
+
 func TestBlock2ConcurrentTransfersRemainScopedToOSCOREIdentity(t *testing.T) {
 	const clientBRecipientID = "client-b"
 	cc := newTestClient()
