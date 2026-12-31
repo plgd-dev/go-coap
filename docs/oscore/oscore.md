@@ -298,9 +298,9 @@ A refused Confirmable response gets a Reset over UDP and DTLS, which ends an
 observation the peer still notifies in plaintext, unless its token is in use by
 the connection or its Message ID is that of a message the connection still
 remembers; with `options.WithOSCOREOuterBlockwise()`, a refused Confirmable
-response with a Block option always gets a Reset. The discovery of a UDP server
-is sent without protection, so its plaintext responses are accepted: the server
-tells its connections their tokens with `AwaitsPlaintextResponse` of the UDP
+response with a Block1 or Block2 option always gets a Reset. The discovery of a
+UDP server is sent without protection, so its plaintext responses are accepted:
+the server tells its connections their tokens with `AwaitsPlaintextResponse` of the UDP
 client configuration. A Confirmable one that is repeated after the discovery
 ended, as its Empty ACK was lost, gets that ACK again; it may be reported only if
 a protected request uses its token by then. Such a response must fit in one

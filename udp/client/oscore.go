@@ -724,6 +724,9 @@ func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCORE
 	return oscore.ErrOSCORERequired
 }
 
+// errPlaintextResponseInBlocks refuses a part of an expected plaintext response.
+var errPlaintextResponseInBlocks = fmt.Errorf("%w: plaintext response in several blocks", oscore.ErrOSCORERequired)
+
 // errUnexpectedPlaintextResponse refuses a plaintext response whose token is
 // that of no request, or no longer.
 var errUnexpectedPlaintextResponse = fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
@@ -734,12 +737,19 @@ var errUnexpectedPlaintextResponse = fmt.Errorf("%w: plaintext response to no re
 // protected request may still wait with the token: it has no exchange from the
 // time a response to it was verified until that is delivered, or until the
 // request for the next block is protected.
+//
+// A part of a response to a request that was sent without protection is
+// refused, as the UnmatchedResponseHandler would take it for the whole response:
+// the connection protects every request, so it cannot ask for the rest.
 func (cc *Conn) acceptPlaintextResponse(resp *pool.Message) error {
 	var accepted responseprotection.State
 	switch {
 	case cc.requiresOSCOREResponse(resp.Token()):
 		return oscore.ErrOSCORERequired
 	case cc.awaitsPlaintextResponse != nil && cc.awaitsPlaintextResponse(resp.Token()):
+		if isPartOfResponse(resp) {
+			return errPlaintextResponseInBlocks
+		}
 		accepted = responseprotection.ExpectedPlaintext
 	case cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled:
 		accepted = responseprotection.UnsolicitedPlaintext

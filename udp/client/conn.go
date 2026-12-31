@@ -19,7 +19,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
-	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -2114,10 +2113,10 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 		return true
 	}
 	refused := cc.markUnverifiedOSCOREResponse(m)
-	if plaintext := plaintextResponseOf(m); plaintext.Plaintext() {
+	if plaintextResponseOf(m).Plaintext() {
 		// Its token may be that of a protected request, whose block-wise
 		// transfer must not take it.
-		return cc.handlePlaintextResponse(w, m, plaintext)
+		return cc.handlePlaintextResponse(w, m)
 	}
 	if !refused && (cc.routeQBlockResponse(m) || cc.startQBlockNotification(m)) {
 		return true
@@ -2136,17 +2135,10 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 	return cc.handleResponse(w, m)
 }
 
-// handlePlaintextResponse passes m, a plaintext response accepted as state, to
+// handlePlaintextResponse passes m, a plaintext response that was accepted, to
 // the UnmatchedResponseHandler, as it was received. No request, observation or
-// transfer of the connection takes it: they are all protected. A part of the
-// response to a request that was sent without protection is refused instead, as
-// the handler would take it for the whole response: the connection protects
-// every request, so it cannot ask for the rest.
-func (cc *Conn) handlePlaintextResponse(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, state responseprotection.State) bool {
-	if state == responseprotection.ExpectedPlaintext && isPartOfResponse(m) {
-		cc.errors(fmt.Errorf("%w: plaintext response in several blocks", oscore.ErrOSCORERequired))
-		return false
-	}
+// transfer of the connection takes it: they are all protected.
+func (cc *Conn) handlePlaintextResponse(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) bool {
 	return cc.handleUnmatchedResponse(w, m, false, false)
 }
 
@@ -2224,8 +2216,8 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 }
 
 func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	if plaintext := plaintextResponseOf(rm); plaintext.Plaintext() {
-		return cc.handlePlaintextResponse(rw, rm, plaintext)
+	if plaintextResponseOf(rm).Plaintext() {
+		return cc.handlePlaintextResponse(rw, rm)
 	}
 	return cc.handleResponseClassWithRequestHandlers(rw, rm, true, false)
 }
@@ -2240,8 +2232,8 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	if !codes.IsResponseClassCode(rm.Code()) {
 		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
 	}
-	if plaintext := plaintextResponseOf(rm); plaintext.Plaintext() {
-		return cc.handlePlaintextResponse(rw, rm, plaintext)
+	if plaintextResponseOf(rm).Plaintext() {
+		return cc.handlePlaintextResponse(rw, rm)
 	}
 	// A Block2 response without a matching tracked request must not be claimed by
 	// a request handler alone. Keep peer-validated Observe and explicit unmatched

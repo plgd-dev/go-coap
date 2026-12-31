@@ -111,15 +111,15 @@ func TestAcceptedPlaintextResponseIsGivenToNoRequest(t *testing.T) {
 				}
 				resp := newPlaintextResponse(cc, codes.Content, token, options...)
 				released := cc.processIncomingOSCOREMessage(resp, nil)
+				// A response that is expected must fit in one message, which one
+				// with both block options does not tell.
+				accepted := test.accepted && (len(test.expected) == 0 || !block2 || !qBlock2)
 				// With Block2, Outer Block-wise gets it before OSCORE does.
-				require.Equal(t, !test.accepted && (!outer || !block2), released)
+				require.Equal(t, !accepted && (!outer || !block2), released)
 				if !released {
 					cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
 				}
-				// A response that is expected must fit in one message, which one
-				// with both block options does not tell.
-				invalid := len(test.expected) > 0 && block2 && qBlock2
-				if !test.accepted || invalid {
+				if !accepted {
 					require.Zero(t, unmatched.Load())
 					require.Equal(t, int32(1), refused.Load())
 					return
@@ -603,8 +603,13 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 				if test.repeated != nil {
 					resp.AddOptionBytes(test.option, test.repeated)
 				}
-				require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
-				cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+				// With Block2, Outer Block-wise gets it before OSCORE does.
+				late := outer && resp.HasOption(message.Block2)
+				released := cc.processIncomingOSCOREMessage(resp, nil)
+				require.Equal(t, !test.accepted && !late, released)
+				if !released {
+					cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+				}
 				require.Equal(t, before, session.writtenCount())
 				if test.accepted {
 					require.Equal(t, int32(1), unmatched.Load())
@@ -631,8 +636,11 @@ func TestRefusedConfirmablePlaintextBlockIsReset(t *testing.T) {
 			resp.SetType(message.Confirmable)
 			resp.SetOptionBytes(message.Block2, []byte{0x0a})
 			messageID := resp.MessageID()
-			require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
-			cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+			released := cc.processIncomingOSCOREMessage(resp, nil)
+			require.Equal(t, !outer, released)
+			if !released {
+				cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+			}
 			require.Zero(t, unmatched.Load())
 			require.Equal(t, int32(1), refused.Load())
 			require.Equal(t, before+1, session.writtenCount())
@@ -642,6 +650,29 @@ func TestRefusedConfirmablePlaintextBlockIsReset(t *testing.T) {
 			require.Equal(t, message.Reset, reply.Type())
 			require.Equal(t, codes.Empty, reply.Code())
 			require.Equal(t, messageID, reply.MessageID())
+		})
+	}
+}
+
+// TestRefusedPlaintextBlockWithTokenInUseIsNotReset checks that a refused block
+// of an expected response gets no Reset, nor an ACK, when a protected transfer
+// has its token: the peer could take the Reset for that of the transfer.
+func TestRefusedPlaintextBlockWithTokenInUseIsNotReset(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	for _, option := range []message.OptionID{message.Block2, message.QBlock2} {
+		t.Run(option.String(), func(t *testing.T) {
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, token)
+			startTransferBetweenBlocks(t, cc, token)
+			session, ok := cc.session.(*recordingSession)
+			require.True(t, ok)
+			before := session.writtenCount()
+			resp := newPlaintextResponse(cc, codes.Content, token)
+			resp.SetType(message.Confirmable)
+			resp.SetOptionBytes(option, []byte{0x0a})
+			require.True(t, cc.processIncomingOSCOREMessage(resp, nil))
+			require.Equal(t, before, session.writtenCount())
+			require.Zero(t, unmatched.Load())
+			require.Equal(t, int32(1), refused.Load())
 		})
 	}
 }
@@ -664,6 +695,19 @@ func TestRepeatedRefusedPlaintextBlockIsResetAgain(t *testing.T) {
 			require.Zero(t, unmatched.Load())
 		})
 	}
+}
+
+// TestRefusedPlaintextBlockWithAcknowledgedMessageIDIsReported checks that a
+// refused block is reported also when its Message ID got an Empty ACK before,
+// which it then gets again.
+func TestRefusedPlaintextBlockWithAcknowledgedMessageIDIsReported(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, token)
+	acknowledgeMessageID(t, cc, mid)
+	require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, []byte{0x0a}).Type())
+	require.Zero(t, unmatched.Load())
+	require.Equal(t, int32(1), refused.Load())
 }
 
 // TestExpectedPlaintextBlockAcceptedLateIsRefused checks that a block of an
