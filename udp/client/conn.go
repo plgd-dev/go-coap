@@ -17,6 +17,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
+	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
@@ -1030,6 +1031,9 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 		handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 			cc.handleRequest(w, r, mark)
 		}
+	}
+	if cc.oscoreProcessor != nil {
+		receivedcontext.Record(req)
 	}
 	cc.processReceivedMessage(req, cc, handler)
 }
@@ -2134,6 +2138,7 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 	}
 	var responseHandled bool
 	if handled, blockwiseResponseHandled := cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+		receivedcontext.Adopt(m)
 		responseHandled = cc.handleResponse(w, m)
 		discardEmptyResponseBody(w)
 	}); handled {
@@ -2652,6 +2657,7 @@ func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (ans
 		return nil, false
 	}
 	m.SetContext(rm.Context())
+	receivedcontext.Update(rm)
 	request := handlerRequestOf(rm)
 	exchange, protected, dispatch := cc.rememberOSCORERequest(rm.Context(), request, false)
 	if !dispatch {
@@ -3248,6 +3254,7 @@ func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn],
 }
 
 func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) {
+	receivedcontext.Restore(req)
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
 	// The flag stays set: deregistration.IsLateNotification reads it while
@@ -3386,6 +3393,7 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 }
 
 func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
+	receivedcontext.Restore(req)
 	generation := req.Generation()
 	reqCode := req.Code()
 	reqType, reqMessageID := req.Type(), req.MessageID()
@@ -3400,6 +3408,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 		ctx = context.WithValue(ctx, replyProtectedContextKey{}, new(atomic.Bool))
 	}
 	req.SetContext(ctx)
+	receivedcontext.Update(req)
 	request := handlerRequest{
 		code:       reqCode,
 		typ:        reqType,
@@ -3427,6 +3436,10 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 		protectedRequest bool
 	)
 	if isRequest {
+		if cc.lostReceivedContext(ctx, req) {
+			cc.errors(fmt.Errorf("%v: dropped a request without the context of the received one: %w", cc.RemoteAddr(), oscore.ErrOSCORERequired))
+			return
+		}
 		var dispatch bool
 		requestExchange, protectedRequest, dispatch = cc.rememberOSCORERequest(ctx, request, req.HasOption(message.OSCORE))
 		if !dispatch {

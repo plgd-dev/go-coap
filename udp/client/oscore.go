@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
+	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -634,13 +635,13 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 		observation.SetAuthenticatedSequenceNumber(resp, oscore.PartialIVNumber(responseOption.PartialIV))
 	}
 	setMessagePreservingControlMessage(resp, plaintext)
-	setResponseProtection(resp, responseprotection.Verified)
 	if exchange.registration != nil && !usedCancelExchange {
 		resp.SetContext(context.WithValue(
 			observationinstance.WithRegistrationAnswer(resp.Context()),
 			oscoreRegistrationContextKey{}, exchange.registration,
 		))
 	}
+	setResponseProtection(resp, responseprotection.Verified)
 	return nil
 }
 
@@ -672,6 +673,8 @@ func isOSCOREResponseDecided(resp *pool.Message) bool {
 func setResponseProtection(resp *pool.Message, state responseprotection.State) {
 	resp.SetResponseProtection(state)
 	markResponseProtection(resp)
+	// A response in outer blocks was recorded before.
+	receivedcontext.Update(resp)
 }
 
 // markResponseProtection marks the context of resp with how resp was accepted,
@@ -1041,6 +1044,20 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), requestInfo))
 	setMessagePreservingControlMessage(req, plaintext)
 	return false, nil
+}
+
+// lostReceivedContext reports whether req, a request with ctx, came to a
+// connection that accepts only protected requests without the context of a
+// received one, as the application built it: nothing tells how to protect its
+// response, so it gets none.
+func (cc *Conn) lostReceivedContext(ctx context.Context, req *pool.Message) bool {
+	if cc.oscoreProcessor == nil || cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled ||
+		req.HasOption(message.OSCORE) || hasOSCOREContext(ctx) {
+		return false
+	}
+	// A received request that is neither protected nor plaintext yet is one in
+	// outer blocks, which is verified after the block-wise transfer.
+	return req.ReceivedContext() == nil
 }
 
 func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) (bool, error) {

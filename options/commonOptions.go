@@ -504,6 +504,14 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 // function runs on a goroutine that takes messages from the queue of
 // received messages (see WithReceivedMessageQueueSize): a function that blocks
 // fills the queue, and then the socket is not read, signals included.
+//
+// The function may give the message another context: the connection restores
+// what it stored in the context of the received message, such as that OSCORE
+// verified it, for the message itself and for a copy made with Clone. A request
+// that the function builds in another way must have a context derived from that
+// of the received one. Otherwise nothing tells that the received request was
+// protected: a connection that accepts only protected requests drops the built
+// one and reports it, any other handles it as a plaintext request.
 func WithProcessReceivedMessageFunc[C responsewriter.Client](processReceivedMessageFunc config.ProcessReceivedMessageFunc[C]) ProcessReceivedMessageOpt[C] {
 	return ProcessReceivedMessageOpt[C]{ProcessReceivedMessageFunc: processReceivedMessageFunc}
 }
