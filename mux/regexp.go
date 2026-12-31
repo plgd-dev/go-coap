@@ -53,11 +53,13 @@ func newRouteRegexp(path string) (*routeRegexp, error) {
 	pattern := bytes.NewBufferString("")
 	pattern.WriteByte('^')
 	reverse := bytes.NewBufferString("")
+	literals := make([]string, 0, len(idxs)/2+1)
 	var end int
 	var err error
 	for i := 0; i < len(idxs); i += 2 {
 		// Set all values we are interested in.
 		raw := path[end:idxs[i]]
+		literals = append(literals, raw)
 		end = idxs[i+1]
 		parts := strings.SplitN(path[idxs[i]+1:end-1], ":", 2)
 		name := parts[0]
@@ -85,6 +87,7 @@ func newRouteRegexp(path string) (*routeRegexp, error) {
 	}
 	// Add the remaining.
 	raw := path[end:]
+	literals = append(literals, raw)
 	pattern.WriteString(regexp.QuoteMeta(raw))
 
 	pattern.WriteByte('$')
@@ -105,6 +108,7 @@ func newRouteRegexp(path string) (*routeRegexp, error) {
 	return &routeRegexp{
 		template: template,
 		regexp:   reg,
+		literals: literals,
 		reverse:  reverse.String(),
 		varsN:    varsN,
 		varsR:    varsR,
@@ -119,12 +123,29 @@ type routeRegexp struct {
 
 	// Expanded regexp.
 	regexp *regexp.Regexp
+	// Text before, between and after the variables.
+	literals []string
 	// Reverse template.
 	reverse string
 	// Variable names.
 	varsN []string
 	// Variable regexps (validators).
 	varsR []*regexp.Regexp
+}
+
+// hasLiterals reports whether path has the text of the route around its
+// variables, without which the regexp cannot match. It costs less than the
+// regexp, which reads all of a long path.
+func (route *routeRegexp) hasLiterals(path string) bool {
+	if !strings.HasPrefix(path, route.literals[0]) || !strings.HasSuffix(path, route.literals[len(route.literals)-1]) {
+		return false
+	}
+	for _, literal := range route.literals {
+		if !strings.Contains(path, literal) {
+			return false
+		}
+	}
+	return true
 }
 
 // varGroupName builds a capturing group name for the indexed variable.

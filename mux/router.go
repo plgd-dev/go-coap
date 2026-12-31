@@ -58,6 +58,7 @@ type Router struct {
 	errors         ErrorFunc        // guarded by m
 	defaultHandler Handler          // guarded by m
 	z              map[string]Route // guarded by m
+	variable       map[string]Route // routes of z with variables, guarded by m
 }
 
 type Route struct {
@@ -80,8 +81,9 @@ func NewRouter() *Router {
 			fmt.Println(err)
 		},
 
-		m: new(sync.RWMutex),
-		z: make(map[string]Route),
+		m:        new(sync.RWMutex),
+		z:        make(map[string]Route),
+		variable: make(map[string]Route),
 	}
 	router.defaultHandler = HandlerFunc(func(w ResponseWriter, req *Message) {
 		if req.Type() == message.Confirmable && req.Code() >= 64 && req.Code() < 192 {
@@ -113,7 +115,7 @@ func (r *Router) SetErrorHandler(h func(error)) {
 
 // Does path match pattern?
 func pathMatch(pattern Route, path string) bool {
-	return pattern.regexMatcher.regexp.MatchString(path)
+	return pattern.regexMatcher.hasLiterals(path) && pattern.regexMatcher.regexp.MatchString(path)
 }
 
 // FilterPath checks the unfiltered input path or pattern against a blacklist and transforms them into valid paths
@@ -126,7 +128,8 @@ func FilterPath(unfiltered string) string {
 }
 
 // Find a handler on a handler map given a path string
-// Most-specific (longest) pattern wins
+// Most-specific (longest) pattern wins, and of patterns with the same length one
+// without variables
 func (r *Router) Match(path string, routeParams *RouteParams) (matchedRoute *Route, matchedPattern string) {
 	path = FilterPath(path)
 	r.m.RLock()
@@ -140,7 +143,12 @@ func (r *Router) Match(path string, routeParams *RouteParams) (matchedRoute *Rou
 // closely. The caller holds r.m.
 func (r *Router) matchLocked(path string) (matchedRoute *Route, matchedPattern string) {
 	n := 0
-	for pattern, route := range r.z {
+	if route, ok := r.z[path]; ok && len(route.regexMatcher.varsN) == 0 {
+		n = len(path)
+		matchedRoute = &route
+		matchedPattern = path
+	}
+	for pattern, route := range r.variable {
 		if !pathMatch(route, path) {
 			continue
 		}
@@ -182,7 +190,11 @@ func (r *Router) Handle(pattern string, handler Handler) error {
 	}
 
 	r.m.Lock()
-	r.z[pattern] = Route{h: handler, pattern: pattern, regexMatcher: routeRegex}
+	route := Route{h: handler, pattern: pattern, regexMatcher: routeRegex}
+	r.z[pattern] = route
+	if len(routeRegex.varsN) > 0 {
+		r.variable[pattern] = route
+	}
 	r.m.Unlock()
 	return nil
 }
@@ -215,6 +227,7 @@ func (r *Router) HandleRemove(pattern string) error {
 	defer r.m.Unlock()
 	if _, ok := r.z[pattern]; ok {
 		delete(r.z, pattern)
+		delete(r.variable, pattern)
 		return nil
 	}
 	return errors.New("pattern is not registered in")
