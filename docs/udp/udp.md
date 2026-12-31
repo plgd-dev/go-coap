@@ -674,6 +674,11 @@ on their representation (RFC 7959 §2.4):
   shorter representation in one block without an ETag. A response to another
   method, FETCH included, is not asked for again: its continuation carries no
   payload, so it would not repeat the request.
+- For the same reason, a block that arrives while less than one block of the
+  body is held, for example a late duplicate of the last block, makes the
+  client ask for block 0 only when the request was a GET or when the block
+  belongs to the rest of a FETCH notification. In every other case the block
+  is dropped and reported through the errors callback of the connection.
 - Every block must be protected the way block 0 was: a transfer that mixes
   blocks verified by OSCORE with plaintext blocks, or blocks protected under
   different OSCORE security contexts, is rejected with

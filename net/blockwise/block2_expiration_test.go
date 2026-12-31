@@ -2,12 +2,14 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
@@ -71,6 +73,79 @@ func TestBlock2FinalWithoutTransfer(t *testing.T) {
 				require.Zero(t, num)
 			}
 		})
+	}
+}
+
+// Asking for block 0 makes the server run the request again, without its
+// payload. A block that arrives while less than one block is held therefore
+// must not make a method other than GET go out a second time, and an
+// unprotected OSCORE error is handed over as a single message.
+func TestBlock2DoesNotRepeatRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		num     int64
+		more    bool
+		payload int
+		observe bool
+		mark    func(context.Context) context.Context
+	}{
+		{name: "final block without transfer", num: 1},
+		{name: "later block without transfer", num: 1, more: true, payload: 16},
+		{name: "empty block 0", more: true},
+		{name: "short block 0", more: true, payload: 15},
+		{name: "empty block 0 with Observe", more: true, observe: true},
+		{name: "unprotected processing error", more: true, payload: 16, mark: oscore.ContextWithUnprotectedProcessingError},
+		{name: "unprotected proxy error", more: true, payload: 16, mark: oscore.ContextWithUnprotectedProxyError},
+	}
+	for _, tt := range tests {
+		for _, method := range []codes.Code{codes.POST, codes.PUT, codes.DELETE, codes.FETCH, codes.PATCH, codes.IPATCH} {
+			if tt.observe && method == codes.FETCH {
+				// A FETCH notification may restart its continuation.
+				continue
+			}
+			t.Run(tt.name+"/"+method.String(), func(t *testing.T) {
+				cc := newTestClient()
+				token := message.Token{1}
+				var reported error
+				bw := New(cc, time.Minute, func(err error) { reported = err }, func(message.Token) (*pool.Message, bool) {
+					req := cc.AcquireMessage(t.Context())
+					req.SetCode(method)
+					req.SetToken(token)
+					return req, true
+				})
+				resp := cc.AcquireMessage(t.Context())
+				defer cc.ReleaseMessage(resp)
+				resp.SetCode(codes.Changed)
+				if tt.mark != nil {
+					resp.SetCode(codes.Unauthorized)
+					resp.SetContext(tt.mark(t.Context()))
+				}
+				if tt.observe {
+					resp.SetObserve(1)
+				}
+				resp.SetToken(token)
+				value, err := EncodeBlockOption(SZX16, tt.num, tt.more)
+				require.NoError(t, err)
+				resp.SetOptionUint32(message.Block2, value)
+				resp.SetBody(bytes.NewReader(make([]byte, tt.payload)))
+				w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+				defer func() { cc.ReleaseMessage(w.Message()) }()
+				delivered := false
+				bw.Handle(w, resp, SZX16, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+					delivered = true
+					require.True(t, oscore.IsUnprotectedError(r.Context()))
+				})
+				require.Equal(t, codes.Empty, w.Message().Code(), "the request went out again")
+				require.Equal(t, tt.mark != nil, delivered)
+				if delivered {
+					require.NoError(t, reported)
+				} else {
+					require.ErrorIs(t, reported, ErrRequestEntityIncomplete)
+				}
+				require.Zero(t, bw.receivingMessagesCache.Length())
+				require.Zero(t, bw.sendingMessagesCache.Length())
+			})
+		}
 	}
 }
 

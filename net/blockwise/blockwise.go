@@ -4810,10 +4810,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		}
 		matchedResponse = isMatchedResponse(matchedRequest, receivedCode)
 	default:
-		if r.Code() >= codes.Created {
-			// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
-			r.Remove(message.Block1)
-		}
+		removeNonBodyBlocks(r)
 		ctx.maxSZX = fitSZX(r, message.Block2, ctx.maxSZX)
 		matchedRequest, errP := b.processReceivedMessage(w, r, ctx.maxSZX, ctx.next, ctx.remoteAddr,
 			transferKeys{exchange: ctx.exchangeKey, sendingKey: ctx.sendingExchangeKey},
@@ -4852,6 +4849,23 @@ func (payload fetchPayload) or(other fetchPayload) fetchPayload {
 		return payload
 	}
 	return other
+}
+
+// removeNonBodyBlocks removes the Block options of r that carry no
+// block of a response body.
+func removeNonBodyBlocks(r *pool.Message) {
+	if r.Code() >= codes.Created {
+		// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
+		r.Remove(message.Block1)
+	}
+	if oscore.IsUnprotectedError(r.Context()) {
+		// An unprotected error is not authenticated (RFC 8613 Appendix
+		// D.5.3): whoever is on the path may have written it. It is
+		// delivered as the one message it is and starts no transfer,
+		// because fetching its next block would repeat the request under
+		// a new Partial IV.
+		r.Remove(message.Block2)
+	}
 }
 
 // requestHandler returns the handler of a request of code. A DELETE or a
@@ -7859,12 +7873,23 @@ func optionCount(msg *pool.Message, id message.OptionID) int {
 }
 
 // isRestartableBlock2Request reports whether a Block2 transfer that answers
-// request may start again from block 0 when its representation changes. Its
+// request may start again from block 0, e.g. if its representation changes. Its
 // continuation repeats the request without a payload, so only a GET, which
 // is safe and has none, is repeated (RFC 7959 section 2.4). A continuation of
 // FETCH would be a new FETCH without its payload.
 func isRestartableBlock2Request(request *pool.Message) bool {
 	return request != nil && request.Code() == codes.GET
+}
+
+// mayRequestBlock0 reports whether the client may answer block, a Block2
+// block of the response to request received while less than one block of the
+// body is held, by asking for block 0. The server takes a request for block 0
+// as a new request and runs it once more, this time with no payload. That is
+// harmless for a GET. The only other case let through is the continuation of
+// a FETCH notification: FETCH is safe (RFC 8132 section 2) and the
+// continuation runs under its own token.
+func mayRequestBlock0(request *pool.Message, block receivedBlock) bool {
+	return isRestartableBlock2Request(request) || block.continuation != nil && request.Code() == codes.FETCH
 }
 
 // checkBlock2Representation checks that block r of a response received in
@@ -8289,6 +8314,12 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 		return nil
 	}
 	szx := getSzx(block.szx, block.maxSzx)
+	if block.blockType == message.Block2 && payloadSize < szx.Size() && !mayRequestBlock0(sentRequest, block) {
+		// Only the block is refused. A Do that waits for this response is
+		// left alone, since the block may be a late copy of the response it
+		// has just been given.
+		return fmt.Errorf("%w: not asking again for block 0 of the response to %v", ErrRequestEntityIncomplete, sentRequest.Code())
+	}
 	num := block.num
 	sendMessage := b.cc.AcquireMessage(r.Context())
 	sendMessage.SetToken(block.token)
