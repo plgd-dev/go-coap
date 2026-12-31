@@ -122,8 +122,12 @@ func (c *observeBlock2Client) requireDelivered(i int, observe uint32, body []byt
 // receive hands resp to the client and returns the request it sends in reply,
 // or nil.
 func (c *observeBlock2Client) receive(resp *pool.Message) *pool.Message {
+	return c.receiveWithMaxSZX(resp, SZX16)
+}
+
+func (c *observeBlock2Client) receiveWithMaxSZX(resp *pool.Message, maxSZX SZX) *pool.Message {
 	w := responsewriter.New(c.bw.cc.AcquireMessage(context.Background()), c.bw.cc)
-	c.handled = c.bw.HandleWithResult(w, resp, SZX16, 1024, c.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+	c.handled = c.bw.HandleWithResult(w, resp, maxSZX, 1024, c.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		c.delivered = append(c.delivered, r)
 	})
 	req := w.Message()
@@ -203,7 +207,7 @@ func TestObserveBlock2NotificationKeepsFirstBlockObserve(t *testing.T) {
 // is delivered under the observation token (RFC 7959 §2.6).
 func TestObserveBlock2RestartedContinuationIsDeliveredToObservation(t *testing.T) {
 	token := message.Token{0x42}
-	c := newObserveBlock2Client(t, codes.FETCH, token, bytes.Repeat([]byte("0123456789abcdef"), 2))
+	c := newObserveBlock2Client(t, codes.GET, token, bytes.Repeat([]byte("0123456789abcdef"), 2))
 	req := c.receive(c.block(token, 0, 7))
 	require.NotNil(t, req)
 	continuation := req.Token()
@@ -279,7 +283,7 @@ func TestObserveBlock2ContinuationRepliesWithoutObserve(t *testing.T) {
 	// (M=0) and makes the client ask for block 0 again.
 	for _, lostAt := range []int64{1, 2} {
 		t.Run(fmt.Sprintf("restarted by block %d", lostAt), func(t *testing.T) {
-			c := newObserveBlock2Client(t, codes.FETCH, token, body)
+			c := newObserveBlock2Client(t, codes.GET, token, body)
 			req := c.receive(c.block(token, 0, 7))
 			continuation := req.Token()
 			if lostAt == 2 {
@@ -298,6 +302,76 @@ func TestObserveBlock2ContinuationRepliesWithoutObserve(t *testing.T) {
 			require.Zero(t, c.bw.sendingMessagesCache.Length())
 		})
 	}
+}
+
+// The continuation of a FETCH notification has no payload, so asking for block
+// 0 again would query another representation: when its transfer is lost, the
+// notification is dropped, and the next one starts a new continuation.
+func TestObserveBlock2FetchContinuationIsNotRestarted(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
+	for _, lostAt := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("lost before block %d", lostAt), func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.FETCH, token, body)
+			var errs []error
+			c.bw.errors = func(err error) { errs = append(errs, err) }
+			req := c.receive(c.block(token, 0, 7))
+			continuation := req.Token()
+			if lostAt == 2 {
+				req = c.receive(c.blockWithoutObserve(continuation, 1))
+				require.Equal(t, int64(2), requestedBlock(t, req))
+			}
+			_, loaded := c.bw.receivingMessagesCache.LoadAndDelete(tokenExchangeKey(continuation))
+			require.True(t, loaded)
+			require.Nil(t, c.receive(c.blockWithoutObserve(continuation, lostAt)))
+			require.Len(t, errs, 1)
+			require.ErrorIs(t, errs[0], ErrRequestEntityIncomplete)
+			require.Empty(t, c.delivered)
+			require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends")
+			require.Zero(t, c.bw.receivingMessagesCache.Length())
+
+			req = c.receive(c.block(token, 0, 8))
+			for req != nil {
+				req = c.receive(c.blockWithoutObserve(req.Token(), requestedBlock(t, req)))
+			}
+			require.Len(t, c.delivered, 1)
+			c.requireDelivered(0, 8, body)
+		})
+	}
+
+	t.Run("larger block", func(t *testing.T) {
+		c := newObserveBlock2Client(t, codes.FETCH, token, body)
+		var errs []error
+		c.bw.errors = func(err error) { errs = append(errs, err) }
+		req := c.receive(c.block(token, 0, 7))
+		large := c.blockWithoutObserve(req.Token(), 1)
+		value, err := EncodeBlockOption(SZX64, 1, true)
+		require.NoError(t, err)
+		large.SetOptionUint32(message.Block2, value)
+		large.SetBody(bytes.NewReader(make([]byte, 64)))
+		require.Nil(t, c.receiveWithMaxSZX(large, SZX64))
+		for num := int64(1); num < 3; num++ {
+			c.receive(c.blockWithoutObserve(req.Token(), num))
+		}
+		require.Len(t, errs, 1)
+		require.ErrorIs(t, errs[0], ErrRequestEntityIncomplete)
+		require.Len(t, c.delivered, 1, "the transfer goes on")
+		c.requireDelivered(0, 7, body)
+	})
+
+	t.Run("empty first block", func(t *testing.T) {
+		c := newObserveBlock2Client(t, codes.FETCH, token, body)
+		var errs []error
+		c.bw.errors = func(err error) { errs = append(errs, err) }
+		first := c.block(token, 0, 7)
+		first.SetBody(bytes.NewReader(nil))
+		require.Nil(t, c.receive(first))
+		require.Len(t, errs, 1)
+		require.ErrorIs(t, errs[0], ErrRequestEntityIncomplete)
+		require.Empty(t, c.delivered)
+		require.Zero(t, c.bw.sendingMessagesCache.Length())
+		require.Zero(t, c.bw.receivingMessagesCache.Length())
+	})
 }
 
 // A restarted continuation that the server answers in one block, as when the

@@ -4877,10 +4877,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		}
 		matchedResponse = isMatchedResponse(matchedRequest, receivedCode)
 	default:
-		if r.Code() >= codes.Created {
-			// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
-			r.Remove(message.Block1)
-		}
+		removeNonBodyBlocks(r)
 		ctx.maxSZX = fitSZX(r, message.Block2, ctx.maxSZX)
 		matchedRequest, errP := b.processReceivedMessage(w, r, ctx.maxSZX, ctx.next, ctx.remoteAddr,
 			transferKeys{exchange: ctx.exchangeKey, sendingKey: ctx.sendingExchangeKey},
@@ -4919,6 +4916,23 @@ func (payload fetchPayload) or(other fetchPayload) fetchPayload {
 		return payload
 	}
 	return other
+}
+
+// removeNonBodyBlocks removes the Block options of r that carry no
+// block of a response body.
+func removeNonBodyBlocks(r *pool.Message) {
+	if r.Code() >= codes.Created {
+		// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
+		r.Remove(message.Block1)
+	}
+	if oscore.IsUnprotectedError(r.Context()) {
+		// An unprotected error is not authenticated (RFC 8613 Appendix
+		// D.5.3): whoever is on the path may have written it. It is
+		// delivered as the one message it is and starts no transfer,
+		// because fetching its next block would repeat the request under
+		// a new Partial IV.
+		r.Remove(message.Block2)
+	}
 }
 
 // requestHandler returns the handler of a request of code. A DELETE or a
@@ -7927,7 +7941,7 @@ func optionCount(msg *pool.Message, id message.OptionID) int {
 }
 
 // isRestartableBlock2Request reports whether a Block2 transfer that answers
-// request may start again from block 0 when its representation changes. Its
+// request may start again from block 0, e.g. if its representation changes. Its
 // continuation repeats the request without a payload, so only a GET, which
 // is safe and has none, is repeated (RFC 7959 section 2.4). A continuation of
 // FETCH would be a new FETCH without its payload.
@@ -8121,15 +8135,29 @@ func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock, err error) {
 	if block.continuation == nil {
 		return
 	}
-	sending := b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
+	sending := b.dropContinuation(block)
 	if sending == nil {
 		return
 	}
-	b.deleteReceivedMessage(block.exchangeKey)
 	sending.failWait(err)
 	if b.debug != nil {
 		b.debugf("blockwise: end continuation token=%x of observation token=%x: its transfer was rejected", block.token, block.continuation.token)
 	}
+}
+
+// dropContinuation ends the continuation that block answers, if any, and its
+// transfer. It returns the entry of the continuation, or nil when there is none
+// or another reply ended it. The caller tells the registration that waits for
+// the response that it will not be fetched (see observeContinuation.endFetch).
+func (b *BlockWise[C]) dropContinuation(block receivedBlock) *sendingMessage {
+	if block.continuation == nil {
+		return nil
+	}
+	sending := b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
+	if sending != nil {
+		b.deleteReceivedMessage(block.exchangeKey)
+	}
+	return sending
 }
 
 func (b *BlockWise[C]) validateCachedReceivedBlock(
@@ -8341,6 +8369,44 @@ func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, mg *message
 	}
 }
 
+// refuseBlock2Restart handles Block2 block r of the response to sentRequest,
+// received while less than one block of the body is held. Only block 0 could
+// follow, but the server takes a request for block 0 as a new request and runs
+// it once more, this time without the payload, so it is made only for a GET
+// (see isRestartableBlock2Request).
+//
+// A block 0 that is not a full block though more follow, and any block of a
+// continuation whose transfer was lost, end the wait for the response or the
+// continuation. Only the former does not end the wait when OSCORE has yet to
+// verify it, as the authentic response may still come. Another
+// block may be a late copy of one of a response that was already delivered: it
+// is dropped without an error, which would reject a confirmable block with RST.
+func (b *BlockWise[C]) refuseBlock2Restart(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
+	err := fmt.Errorf("%w: not asking again for block 0 of the response to %v", ErrRequestEntityIncomplete, sentRequest.Code())
+	// A full block 0 while a transfer waits for its next block is only of a
+	// larger size than that one, and is dropped as any other such block.
+	incomplete := block.num == 0 && (payloadSize == 0 || checkFullBlock(r, block.reqSzx) != nil)
+	if incomplete && isUnverifiedBlock(r, sentRequest) {
+		if sending := b.dropContinuation(block); sending != nil {
+			sending.continuationOf.endFetch()
+		}
+		return err
+	}
+	if incomplete || block.continuation != nil && payloadSize == 0 {
+		b.rejectBlock2Transfer(r, block, sentRequest, err)
+	}
+	if incomplete {
+		return err
+	}
+	if mg != nil && payloadSize == 0 {
+		// The transfer that the block itself opened, not one that waits for
+		// its next block, of a smaller size than this one.
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+	}
+	b.errors(err)
+	return nil
+}
+
 // sendReceivedBlockContinue asks for the next block of the transfer of mg, or for
 // the first one when mg is nil, as r started no transfer.
 func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWriter[C], r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
@@ -8357,6 +8423,9 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 		return nil
 	}
 	szx := getSzx(block.szx, block.maxSzx)
+	if block.blockType == message.Block2 && payloadSize < szx.Size() && !isRestartableBlock2Request(sentRequest) {
+		return b.refuseBlock2Restart(r, mg, block, sentRequest, payloadSize)
+	}
 	num := block.num
 	sendMessage := b.cc.AcquireMessage(r.Context())
 	sendMessage.SetToken(block.token)

@@ -559,6 +559,11 @@ They are not authenticated origin responses and may be spoofed by an on-path
 attacker. Direct OSCORE exchanges continue to reject unprotected application
 errors.
 
+With inner block-wise, an unprotected error of either kind is never treated as
+a block of a transfer. Its Block2 option is removed before it is delivered and
+no further block is requested, because that request would be the original
+request sent once more under a new Partial IV.
+
 An observation treats both kinds of unprotected error alike. An unprotected
 error answering the registration makes `Observe` fail and sends a
 deregistration, because the server may have registered the observation. Once
