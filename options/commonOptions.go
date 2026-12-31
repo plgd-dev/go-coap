@@ -733,8 +733,9 @@ func (o PeriodicRunnerOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 }
 
 // WithPeriodicRunner sets the runner used for periodic connection maintenance.
-// UDP server cache expiry and retransmissions depend on this runner, even
-// while the peer is sending traffic.
+// UDP server cache expiry depends on this runner, even while the peer is
+// sending traffic. Retransmissions of Confirmable messages follow their own ACK
+// timeout; the runner only retries those whose write failed.
 func WithPeriodicRunner(periodicRunner periodic.Func) PeriodicRunnerOpt {
 	return PeriodicRunnerOpt{periodicRunner: periodicRunner}
 }

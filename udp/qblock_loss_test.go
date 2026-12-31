@@ -1064,7 +1064,7 @@ func TestQBlock1ConfirmableACKExhaustionReturnsError(t *testing.T) {
 	cc, err := udp.Dial(addr,
 		options.WithBlockwise(true, blockwise.SZX128, 30*time.Second),
 		options.WithQBlockwise(options.QBlockwiseOnly),
-		options.WithTransmission(1, 20*time.Millisecond, 1, 1),
+		options.WithTransmission(1, 500*time.Millisecond, 1, 1),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cc.Close()) })
@@ -1131,7 +1131,7 @@ func TestQBlock1LateFinalResponseDoesNotReviveRetiredTransfer(t *testing.T) {
 		options.WithBlockwise(true, blockwise.SZX16, 30*time.Second),
 		options.WithQBlockwise(options.QBlockwiseOnly),
 		options.WithQBlockwiseConfig(config),
-		options.WithTransmission(1, 50*time.Millisecond, 1, 1),
+		options.WithTransmission(1, 500*time.Millisecond, 1, 1),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cc.Close()) })
@@ -1277,7 +1277,7 @@ func runQBlockConfirmableFaultCase(t *testing.T, tt qBlockConfirmableFaultCase) 
 		options.WithQBlockwise(options.QBlockwiseOnly),
 		options.WithQBlockwiseConfig(config),
 		options.WithRequestMonitor(counts.monitor),
-		options.WithTransmission(1, 50*time.Millisecond, 3, 1),
+		options.WithTransmission(1, 500*time.Millisecond, 3, 1),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cc.Close()) })
