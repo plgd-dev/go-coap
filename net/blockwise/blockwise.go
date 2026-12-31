@@ -945,6 +945,24 @@ func (b *BlockWise[C]) reserveSendingTransfer() (release func(), ok bool) {
 	}
 }
 
+// reserveReplacedTransfer is reserveSendingTransfer for a request in outer
+// block-wise blocks, which the transport verifies as one of identity only after
+// the reservation. With no free entry, it may use the entry of the response
+// that WriteMessage stored for that identity with token: once verified, the
+// request removes it before its handler runs (see RequestAccepted). A request
+// that fails the verification stores nothing, so only such requests that are
+// handled at the same time can exceed the limit.
+func (b *BlockWise[C]) reserveReplacedTransfer(remoteAddr net.Addr, token message.Token, identity blockProtectionIdentity) (release func(), ok bool) {
+	if release, ok = b.reserveSendingTransfer(); ok {
+		return release, true
+	}
+	if _, _, ok = b.findWriteMessageTransfer(token, remoteAddr, blockwiseKey{}, identity); !ok {
+		return nil, false
+	}
+	b.sendingReservations.Add(1)
+	return func() { b.sendingReservations.Add(-1) }, true
+}
+
 // sendingReservation is the entry reserved for the transfer of the response
 // to a request; see reserveSendingTransfer.
 type sendingReservation struct {
@@ -990,7 +1008,12 @@ func (b *BlockWise[C]) newSendingReservation(remoteAddr net.Addr, token message.
 		// The identity of an outer block-wise request is taken before the
 		// transport verifies it, and its handler runs only once it did, so the
 		// separate response of the handler is written for the verified one.
-		identity.verified = identity.protected
+		if identity.protected && !identity.verified {
+			identity.verified = true
+			reservation.reserve = func() (func(), bool) {
+				return b.reserveReplacedTransfer(remoteAddr, token, identity)
+			}
+		}
 		exchange := newFetchObservation(remoteAddr.String(), token, identity)
 		reservation.track = func(release func()) (*handlerReservation, func() bool) {
 			return b.handlerReservations.add(exchange, release)
@@ -3463,9 +3486,14 @@ func (b *BlockWise[C]) settleEndingFetchObservation(match sendingMatch, notSent 
 // 7641 section 4.1) and, for a deregistration, the Q-Block one. Handling the
 // blocks did none of it, as anyone could have sent them.
 func (b *BlockWise[C]) RequestAccepted(r *pool.Message, remoteAddr net.Addr) {
+	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isRequestCode(r.Code()) {
+		// Whatever its Block2 option asks for: r goes to the handler and not to
+		// that response, whose entry it may have reserved (see
+		// reserveReplacedTransfer).
+		b.removeWriteMessageTransfer(r.Token(), remoteAddr, blockwiseKey{}, blockProtectionIdentityFor(r))
+	}
 	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isInitialBlockRequest(r) {
 		identity := blockProtectionIdentityFor(r)
-		b.removeWriteMessageTransfer(r.Token(), remoteAddr, blockwiseKey{}, identity)
 		if r.Code() == codes.GET || r.Code() == codes.FETCH {
 			b.endFetchObservation(newFetchObservation(remoteAddr.String(), r.Token(), identity))
 		}
