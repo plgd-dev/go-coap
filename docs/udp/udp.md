@@ -593,24 +593,28 @@ comparing errors directly.
 
 ## ICMP errors on connected clients
 
-ICMP errors associated with earlier datagrams (port, host or network
-unreachable and similar) are not authenticated, so they do not by themselves
-close UDP or DTLS client sessions. Those received while reading are reported through
-the configured error callback, at most once a second per session with a
-count (errors after a report are counted into the next one or into a final
-report when the session ends). A
-peer-unreachable error encountered during a datagram write is retried once: if
-the retry succeeds, the first error is not reported; if it fails, for example
-because there is no route to the peer, the write is handled as a lost datagram,
-like a transient local send error: a confirmable message stays queued for
-retransmission, a request fails only after `MAX_RETRANSMIT`, and a failed
-response write does not close the session. A write whose context ends between
-the two attempts returns a `*net/client.RequestNotSentError`. A message size
-error on a datagram write, which a connected socket also reports for an ICMP
-"fragmentation needed" or "packet too big" left pending by an earlier
-datagram, is retried once as well; if the retry fails, the datagram itself is
-too large: a request, or the block-wise request that the datagram continues,
-fails at once, and the session stays open, as after a failed response write.
+ICMP errors associated with earlier datagrams (port, host or network unreachable
+and similar) are not authenticated, so they do not by themselves close UDP or
+DTLS client sessions. Those received while reading are reported through the
+configured error callback, at most once a second per session with a count
+(errors after a report are counted into the next one or into a final report when
+the session ends). A peer-unreachable error encountered during a datagram write
+is retried once: if the retry succeeds, the first error is not reported; if it
+fails, for example because there is no route to the peer, the write is handled
+as a lost datagram, like a transient local send error: a confirmable message
+stays queued for retransmission and its request fails only after
+`MAX_RETRANSMIT`, a non-confirmable request fails at once, and a failed response
+write does not close the session. A write whose context ends between the two
+attempts returns a `*net/client.RequestNotSentError`. A message size error on a
+datagram write, which a connected socket also reports for an ICMP "fragmentation
+needed" or "packet too big" left pending by an earlier datagram, is retried once
+as well. If the retry fails with a message size error too, a message of up to
+1,152 bytes, the size RFC 7252 section 4.6 recommends for an unknown path, is
+handled as a lost datagram too. It can still be too large for a path with a
+smaller MTU when the application forbids fragmentation on the socket: a
+confirmable request then fails after `MAX_RETRANSMIT`. A larger one is taken to
+be too large: a request, or the block-wise request that it continues, fails at
+once, and a failed response write does not close the session.
 
 A block-wise request fails as any other one, also after its first block: when
 the peer does not acknowledge the request with, or for, the next block after its

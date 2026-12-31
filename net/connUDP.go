@@ -876,11 +876,11 @@ func (c *UDPConn) writeWithCfg(buffer []byte, cfg UDPWriteCfg) error {
 		// consume the pending socket error), so the retry sends the datagram
 		// once. Without a pending error, as for a missing route or a datagram
 		// that is too large, the retry fails the same way and nothing was
-		// sent either.
+		// sent either. So it does when one more ICMP error came in between.
 		if ctxErr := udpWriteContextError(cfg.Ctx); ctxErr != nil {
 			return &requestnotsent.Error{Err: errors.Join(ctxErr, err)}
 		}
-		return write()
+		return retriedDatagramWriteError(write(), len(buffer))
 	})
 }
 
@@ -957,7 +957,13 @@ func (c *UDPConn) readWithCfg(buffer []byte, cfg UDPReadCfg) (int, error) {
 	if c.closed.Load() {
 		return -1, ErrConnectionIsClosed
 	}
-	n, cm, srcAddr, err := c.packetConn.ReadFrom(buffer)
+	var n int
+	var cm *ControlMessage
+	var srcAddr net.Addr
+	err := readDatagram(cfg.Ctx, func() (err error) {
+		n, cm, srcAddr, err = c.packetConn.ReadFrom(buffer)
+		return err
+	})
 	if err != nil {
 		return -1, fmt.Errorf("cannot read from udp connection: %w", err)
 	}
