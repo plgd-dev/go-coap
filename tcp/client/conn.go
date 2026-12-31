@@ -151,6 +151,18 @@ type tcpOSCOREExchange struct {
 	// wait is what a response verified with exchange is bound to when
 	// exchange registers no observation (see tcpOSCOREResponseWaitOf), or nil.
 	wait *tcpOSCOREResponseWait
+	// refresh is set when exchange is that of a registration sent again for
+	// an active observation, which stays active meanwhile. It is shared by the
+	// copies of the entry and guarded by oscoreMu.
+	refresh *tcpOSCORERefreshState
+}
+
+// tcpOSCORERefreshState is what the copies of the entry of a refresh share.
+type tcpOSCORERefreshState struct {
+	// replaced is the entry that the refresh replaced, set once the write of
+	// the refresh failed: a later request that replaced the refresh meanwhile
+	// must not bring it back when its own write fails.
+	replaced *tcpOSCOREExchange
 }
 
 // tcpOSCORERegistrationState is what the copies of the entry of an Observe
@@ -291,9 +303,19 @@ func (w tcpOSCOREResponseWait) observationEnded() bool {
 var errTCPOSCOREExchangeAnswered = fmt.Errorf("%w: OSCORE exchange already answered", oscore.ErrNoSecurityContext)
 
 // activeObservation reports whether e belongs to an observation that has
-// received a protected notification and has not been canceled.
+// received a protected notification and has not been canceled. It may be the
+// entry of a registration that refreshes the observation (RFC 7641 section
+// 3.3.1) and waits for its response.
 func (e tcpOSCOREExchange) activeObservation() bool {
-	return e.observe && e.expires.IsZero()
+	return e.observe && (e.expires.IsZero() || e.refresh != nil && !e.released)
+}
+
+// setCancellation gives e the Observe cancellation of other, if any.
+func (e *tcpOSCOREExchange) setCancellation(other tcpOSCOREExchange) {
+	e.cancelContext = other.cancelContext
+	e.cancelExchange = other.cancelExchange
+	e.cancelExpires = other.cancelExpires
+	e.cancelWait = other.cancelWait
 }
 
 // answersLaterRequest reports whether e has neither the exchange of an Observe
@@ -746,7 +768,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	wireMessage.SetMessage(protected)
 	defer cc.ReleaseMessage(wireMessage)
 	if err := cc.session.WriteMessage(wireMessage); err != nil {
-		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, restorePrevious)
+		cc.rollbackTCPOSCOREWrite(key, exchange, next, previous, hadPrevious && restorePrevious)
 		return err
 	}
 	requirementExpiry := expires
@@ -789,16 +811,17 @@ func (cc *Conn) withTCPOSCORECancellationLocked(
 		return attached, true
 	}
 	if continuation && hadPrevious && previous.pendingCancellation(cc.now()) {
-		next.cancelContext = previous.cancelContext
-		next.cancelExchange = previous.cancelExchange
-		next.cancelExpires = previous.cancelExpires
-		next.cancelWait = previous.cancelWait
+		next.setCancellation(previous)
 		// So is what tells when the response to the cancellation answers no
 		// request in flight (see tcpOSCOREResponseWait): the registration
 		// and the observation it registers. A response verified with next
 		// itself has the wait of the response that req continues.
 		next.registration = previous.registration
 		next.owner = previous.owner
+		return next, true
+	}
+	if next.observe && hadPrevious && previous.owner == next.owner && previous.activeObservation() && !previous.answered {
+		next.refresh = &tcpOSCORERefreshState{}
 		return next, true
 	}
 	return next, false
@@ -910,21 +933,25 @@ func (cc *Conn) oscoreObserveCancelExpiry() time.Time {
 	return cc.now().Add(tcpOSCOREObserveCancelBackstop)
 }
 
+// rollbackTCPOSCOREWrite undoes the publication of exchange, whose write
+// failed. published is the entry that was stored for it, and previous the one
+// that published replaced, which is stored again if restore is set.
 func (cc *Conn) rollbackTCPOSCOREWrite(
 	key string,
 	exchange oscore.Exchange,
-	previous tcpOSCOREExchange,
-	hadPrevious,
-	observeCancellation bool,
+	published, previous tcpOSCOREExchange,
+	restore bool,
 ) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
+	if published.refresh != nil && published.exchange == exchange {
+		published.refresh.replaced = &previous
+	}
 	if current, exists := cc.oscoreExchanges[key]; exists &&
 		(current.exchange == exchange || current.cancelExchange == exchange) {
-		previous = withLaterTCPOSCOREState(previous, current)
-		if observeCancellation && hadPrevious &&
-			(!previous.answered || previous.pendingCancellation(cc.now())) {
-			cc.restoreTCPOSCOREExchangeLocked(key, previous)
+		sent := withLaterTCPOSCOREState(previous.lastSent(), current, exchange)
+		if restore && (!sent.answered || sent.pendingCancellation(cc.now())) {
+			cc.restoreTCPOSCOREExchangeLocked(key, sent)
 		} else {
 			delete(cc.oscoreExchanges, key)
 		}
@@ -977,11 +1004,29 @@ func (cc *Conn) acceptResponseWithoutExchange(response *pool.Message, key string
 	return nil
 }
 
-// withLaterTCPOSCOREState returns previous, the entry taken before a write,
-// with what happened to its exchange since then, as current shows it.
-func withLaterTCPOSCOREState(previous, current tcpOSCOREExchange) tcpOSCOREExchange {
+// lastSent returns e or, when e is a refresh whose write failed, the entry of
+// the last registration before it whose write did not.
+func (e tcpOSCOREExchange) lastSent() tcpOSCOREExchange {
+	for e.refresh != nil && e.refresh.replaced != nil {
+		e = withLaterTCPOSCOREState(*e.refresh.replaced, e, e.exchange)
+	}
+	return e
+}
+
+// withLaterTCPOSCOREState returns previous, the entry taken before the write
+// of failed, with what happened to its exchange since then, as current shows it.
+//
+// The write may be that of a refresh, whose registration a cancellation has
+// been sent for meanwhile: that one then belongs to the registration before
+// the refresh.
+func withLaterTCPOSCOREState(previous, current tcpOSCOREExchange, failed oscore.Exchange) tcpOSCOREExchange {
 	if previous.exchange != current.exchange {
-		return previous
+		if current.cancelExchange == failed || current.refresh == nil {
+			return previous
+		}
+		if current.cancelContext != nil {
+			previous.setCancellation(current)
+		}
 	}
 	if current.answered {
 		// The final response arrived after previous was taken: an earlier
@@ -993,6 +1038,9 @@ func withLaterTCPOSCOREState(previous, current tcpOSCOREExchange) tcpOSCOREExcha
 		// become active again.
 		previous.released = true
 		previous.expires = current.expires
+		if previous.registration != nil && current.registration != nil && current.registration.released.Load() {
+			previous.registration.released.Store(true)
+		}
 	}
 	if current.observe && current.expires.IsZero() && !previous.released {
 		// A notification arrived after previous was taken: the observation
@@ -1169,7 +1217,7 @@ func (cc *Conn) oscoreExchangeForResponse(key string) (tcpOSCOREExchange, bool) 
 	exchange, ok := cc.oscoreExchanges[key]
 	if ok {
 		now := cc.now()
-		if !exchange.expires.IsZero() && now.After(exchange.expires) && !exchange.pendingCancellation(now) &&
+		if !exchange.expires.IsZero() && !exchange.activeObservation() && now.After(exchange.expires) && !exchange.pendingCancellation(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, key)
@@ -2221,7 +2269,7 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 			}
 			cc.oscoreExchanges[token] = exchange
 		}
-		if !exchange.expires.IsZero() && !now.Before(exchange.expires) && !exchange.pendingCancellation(now) &&
+		if !exchange.expires.IsZero() && !exchange.activeObservation() && !now.Before(exchange.expires) && !exchange.pendingCancellation(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, token)
