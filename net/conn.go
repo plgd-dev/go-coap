@@ -215,10 +215,11 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	}
 	err := c.handshakeContext(handshakeCtx)
 	cancel()
-	if err != nil && c.dtlsV4 {
-		err = &handshake.Error{Err: err}
-	}
 	if err != nil {
+		err = handshake.BoundMessage(err)
+		if c.dtlsV4 {
+			err = &handshake.Error{Err: err}
+		}
 		failure := err
 		if _, ok := errors.AsType[*handshake.Error](err); !ok {
 			failure = &handshake.Error{Err: err}

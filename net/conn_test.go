@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -645,6 +646,37 @@ func TestHandshakeEndsForEveryWaiterOnClose(t *testing.T) {
 	}
 	require.ErrorIs(t, conn.handshake(context.Background()), net.ErrClosed)
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+}
+
+// countedError counts how often its message is formatted.
+type countedError struct {
+	error
+	formatted int
+}
+
+func (e *countedError) Error() string {
+	e.formatted++
+	return e.error.Error()
+}
+
+// The error of a failed handshake is given to every caller that waits for the
+// handshake, so its message is short and formatted once.
+func TestHandshakeErrorMessageIsBounded(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	cause := &countedError{error: errors.New(strings.Repeat("9", 1<<20))}
+	conn := NewConn(newPendingHandshakeDTLSConn(raw, cause))
+	defer conn.Close()
+
+	// The first write waits for the handshake, the second one finds the
+	// connection closed by it.
+	for range 2 {
+		err := conn.WriteWithContext(context.Background(), []byte("frame"))
+		require.ErrorIs(t, err, cause)
+		require.Contains(t, err.Error(), strings.Repeat("9", 32))
+		require.Less(t, len(err.Error()), 2048)
+	}
+	require.Equal(t, 1, cause.formatted)
 }
 
 func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
