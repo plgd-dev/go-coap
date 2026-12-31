@@ -368,6 +368,7 @@ type recordingSession struct {
 	cancel         context.CancelFunc
 	raddr          *net.UDPAddr
 	done           chan struct{}
+	closeOnce      sync.Once
 	writeErr       error
 	writeErrorHook func()
 	// writeHook, if set, is called with each message before it is recorded.
@@ -387,11 +388,7 @@ func newRecordingSession() *recordingSession {
 func (s *recordingSession) Context() context.Context { return s.ctx }
 func (s *recordingSession) Close() error {
 	s.cancel()
-	select {
-	case <-s.done:
-	default:
-		close(s.done)
-	}
+	s.closeOnce.Do(func() { close(s.done) })
 	return nil
 }
 func (s *recordingSession) MaxMessageSize() uint32 { return 64 * 1024 }

@@ -481,6 +481,14 @@ type sendingMessage struct {
 	// answered tells which requests the later blocks of a response written with
 	// WriteMessage are for. It is set before the transfer is stored.
 	answered answeredRequest
+	// responded is set once a final response to a request of ours arrived: its
+	// upload is over, whatever becomes of the blocks not acknowledged yet (see
+	// failedUploadEnder). It changes only under mutex.
+	responded bool
+	// failRegistration ends the wait of the Observe registration that this
+	// request is the upload of, or is nil. It is set before the transfer is
+	// stored.
+	failRegistration func(error)
 	// protectedRequest marks a request that carries the OSCORE option; see
 	// continuesUpload. It is set before the transfer is stored.
 	protectedRequest bool
@@ -731,6 +739,131 @@ type messageGuard struct {
 	// sending is the entry that the transfer belongs to, or nil (see
 	// sendingOfBlock). It does not change.
 	sending *cache.Element[*sendingMessage]
+	// requests counts our requests for the next Block2 block.
+	requests blockRequests
+}
+
+// blockRequests counts the requests that continue a transfer from the same
+// offset: a repeated response of the peer makes the client send another one.
+// Any of them may still get the answer that goes on with the transfer, so the
+// transfer ends only when all of them failed (see EndContinuation), or one of
+// them was not sent, and not for those of an offset it has left.
+type blockRequests struct {
+	mutex sync.Mutex
+	turn  *blockTurn
+	// added tells that a request was counted.
+	added bool
+	// ended tells that a failed request ended the transfer (see failed).
+	ended bool
+}
+
+// blockTurn holds the requests that continue a transfer from offset.
+type blockTurn struct {
+	offset int64
+	// waiting is the number of requests that neither failed nor were answered.
+	waiting int
+}
+
+// blockRequest is a request that blockRequests counts.
+type blockRequest struct {
+	requests *blockRequests
+	turn     *blockTurn
+	ended    bool
+}
+
+// add counts a request that continues the transfer from offset, sent in reply
+// to a response with ctx. The request that this response answers, if known (see
+// WithAnsweredRequest), no longer counts: its answer did not go on with the
+// transfer.
+func (q *blockRequests) add(ctx context.Context, offset int64) *blockRequest {
+	q.mutex.Lock()
+	if q.turn == nil || q.turn.offset != offset {
+		q.turn = &blockTurn{offset: offset}
+	}
+	q.turn.waiting++
+	q.added = true
+	request := &blockRequest{requests: q, turn: q.turn}
+	q.mutex.Unlock()
+	endAnsweredRequest(ctx)
+	return request
+}
+
+// endAnsweredRequest ends the request that the response with ctx answers, if
+// known (see WithAnsweredRequest), and reports whether nothing continues the
+// transfer any longer.
+func endAnsweredRequest(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	answered, ok := ctx.Value(answeredRequestKey{}).(*blockRequest)
+	if !ok {
+		return false
+	}
+	last, current := answered.end()
+	return last && current
+}
+
+// end tells that nothing waits for the answer to the request any longer, and
+// reports whether it was the last one of its turn, and whether the transfer has
+// not left that turn. Both are false when the request had ended before.
+func (r *blockRequest) end() (last, current bool) {
+	r.requests.mutex.Lock()
+	defer r.requests.mutex.Unlock()
+	return r.endLocked()
+}
+
+// endLocked is end for a caller that holds the mutex of the requests.
+func (r *blockRequest) endLocked() (last, current bool) {
+	if r.ended {
+		return false, false
+	}
+	r.ended = true
+	r.turn.waiting--
+	return r.turn.waiting == 0, r.turn == r.requests.turn
+}
+
+// failed tells that the request failed with err, and reports whether the
+// transfer ends: nothing continues it any longer, or the request was not sent.
+// The latter happens, for example, when too many of them are pending: with
+// OSCORE, a response to one of those sent before may then not verify.
+func (r *blockRequest) failed(err error) bool {
+	var notSent *requestnotsent.Error
+	r.requests.mutex.Lock()
+	defer r.requests.mutex.Unlock()
+	last, current := r.endLocked()
+	if !current || !last && !errors.As(err, &notSent) {
+		return false
+	}
+	r.requests.ended = true
+	return true
+}
+
+// advance tells that the transfer goes on with a received block, so requests
+// sent before no longer continue it, and reports whether it does: false if one
+// of them failed and ended it before.
+func (q *blockRequests) advance() bool {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	if q.ended {
+		return false
+	}
+	q.turn = nil
+	return true
+}
+
+// continued reports whether any request continued the transfer.
+func (q *blockRequests) continued() bool {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	return q.added
+}
+
+// restart tells that the transfer starts anew: requests sent before do not
+// continue it, also when it gets to their offset again.
+func (q *blockRequests) restart() {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	q.turn = nil
 }
 
 // endFetch tells the registration that waits for the response in mg, if any,
@@ -1524,6 +1657,9 @@ type responseFailure struct {
 	failed chan struct{}
 	err    error
 	done   atomic.Bool
+	// restarts counts the requests for the first block sent while no transfer
+	// is stored, see continuingRequests.
+	restarts blockRequests
 }
 
 func newResponseFailure() *responseFailure {
@@ -1622,6 +1758,83 @@ func ContinuationOf(ctx context.Context) (context.Context, bool) {
 // continuationTransferKey is the key of the transfer that a request continues,
 // in the context of a request for the next Block2 block.
 type continuationTransferKey struct{ connctx.MessageKey }
+
+// continuationEndKey is the key of the function that EndContinuation calls,
+// in the context of a request that block-wise transfer sends in reply to a
+// received response.
+type continuationEndKey struct{ connctx.MessageKey }
+
+// continuationEnd is the value of continuationEndKey.
+type continuationEnd struct {
+	// request is the request, or nil when it is not counted.
+	request *blockRequest
+	end     func(error)
+	// fail ends only the wait for the response, for FailContinuation, or is nil
+	// when nothing waits.
+	fail func(error)
+}
+
+// answeredRequestKey is the key of the blockRequest that a received response
+// answers, in the context of that response.
+type answeredRequestKey struct{ connctx.MessageKey }
+
+// WithAnsweredRequest returns ctx, the context of a received response, marked
+// as the answer to the request with the context request, which the transport
+// matched it to by more than its token, e.g. by the message ID. When the
+// response makes block-wise transfer send another request for the same block, the
+// answered one no longer counts as one that may get it (see EndContinuation).
+func WithAnsweredRequest(ctx, request context.Context) context.Context {
+	if ctx == nil || request == nil {
+		return ctx
+	}
+	// Not the context of the request itself: the next request has one derived
+	// from ctx, and would keep those of all the requests before.
+	if end, ok := request.Value(continuationEndKey{}).(continuationEnd); ok && end.request != nil {
+		return context.WithValue(ctx, answeredRequestKey{}, end.request)
+	}
+	return ctx
+}
+
+// withContinuationEnd returns ctx, that of a request that continues a received
+// response, with end for EndContinuation.
+func withContinuationEnd(ctx context.Context, end continuationEnd) context.Context {
+	return context.WithValue(ctx, continuationEndKey{}, end)
+}
+
+// EndContinuation ends with err the transfer that a request with ctx
+// continues, if block-wise transfer set the request as the reply to a received
+// response (see ContinuationOf). The transport calls it when that request
+// failed, so that its response will not come, e.g. as it was not sent or not
+// acknowledged. The Do that waits for the response, if any, returns err at
+// once. So does the registration of an observation, but not for a response
+// that may not be authentic, and only once the rest of no other response to it
+// is fetched: that one may still complete it. While another request for the same
+// block may still be answered, the transfer goes on, unless err tells that the
+// request was not sent, as a client.RequestNotSentError. The error returned
+// does not wrap that one, as the requests before were sent.
+func EndContinuation(ctx context.Context, err error) {
+	if ctx == nil || err == nil {
+		return
+	}
+	if end, ok := ctx.Value(continuationEndKey{}).(continuationEnd); ok {
+		end.end(err)
+	}
+}
+
+// FailContinuation is EndContinuation for a transport that closes the
+// connection as the request with ctx failed. No other request will be answered
+// then, so the Do or the registration that waits for the response returns err
+// also when the transfer went on, another request for the block is pending, or
+// the response may not be authentic. The transport calls it before it closes
+// the connection.
+func FailContinuation(ctx context.Context, err error) {
+	if ctx == nil || err == nil {
+		return
+	}
+	if end, ok := ctx.Value(continuationEndKey{}).(continuationEnd); ok && end.fail != nil {
+		end.fail(requestnotsent.MaybeSent(err))
+	}
+}
 
 // ContinuationReplaced reports whether a request with ctx fetches the next
 // Block2 block of the final response to the registration of an observation
@@ -1722,7 +1935,8 @@ type rejectedResponse struct {
 // random.
 //
 // A rejected response with Observe ends the wait only when refused for its
-// size (ErrRequestEntityTooLarge), and only once the rest of no other response
+// size (ErrRequestEntityTooLarge) or when the request for its next block failed
+// (unansweredContinuationError), and only once the rest of no other response
 // to the registration is fetched, by a continuation or, for a response without
 // Observe, with the token of the registration, or delivered: that response may
 // still complete the registration. The refusal is then kept (see
@@ -1747,7 +1961,8 @@ func (b *BlockWise[C]) responseWaitFailer(ctx context.Context, rejected rejected
 		return registration.Fail
 	}
 	return func(err error) {
-		if errors.Is(err, ErrRequestEntityTooLarge) {
+		var unanswered *unansweredContinuationError
+		if errors.Is(err, ErrRequestEntityTooLarge) || errors.As(err, &unanswered) {
 			if !registration.Refuse(err) {
 				return
 			}
@@ -3086,7 +3301,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	}
 	first := w.Message().Context()
 	notSent = false
-	err = writeMessage(w.Message())
+	err = writeFirstBlock(w.Message(), writeMessage, withdraw)
 	var errNotSent *requestnotsent.Error
 	if !isRequestCode(request.Code()) && errors.As(err, &errNotSent) {
 		// With OSCORE, the connection may not have put back what the response
@@ -3103,6 +3318,19 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	// The first block may have been sent, also when the transport did not
 	// admit it itself: its continuations are served.
 	_ = responseadmission.Admit(first)
+	return err
+}
+
+// writeFirstBlock writes first, a message or its first block, with writeMessage.
+// A request that fails is withdrawn, if withdraw is not nil: the caller of
+// WriteMessage gives up on it, so its upload does not keep the token from a
+// later one.
+func writeFirstBlock(first *pool.Message, writeMessage func(r *pool.Message) error, withdraw func()) error {
+	isRequest := isRequestCode(first.Code())
+	err := writeMessage(first)
+	if err != nil && isRequest && withdraw != nil {
+		withdraw()
+	}
 	return err
 }
 
@@ -4600,19 +4828,29 @@ func (b *BlockWise[C]) continuesUpload(received receivedMessageSnapshot, exchang
 	if element == nil {
 		return false
 	}
-	observe := received.options.HasOption(message.Observe)
 	sending := element.Data()
-	sending.mutex.Lock()
-	uploading := sending.Message != nil && sending.local && isRequestCode(sending.Code())
-	continues := !observe && uploading && sending.identity == identity && acknowledgesBlockBeforeLast(sending, received)
-	ends := uploading && !continues && (!observe || sending.block1.lastSent) && mayEndProtectedUpload(sending, received, identity)
-	sending.mutex.Unlock()
+	continues, ends := sending.answerUpload(received, identity)
 	// trackedRequest is set before the transfer is stored and does not
 	// change, so it is read without the mutex.
 	if ends && !sending.trackedRequest {
 		b.dropWrittenRequest(exchangeKey, element)
 	}
 	return continues
+}
+
+// answerUpload reports whether received, a final response with the identity
+// identity, continues the upload s, or ends it; see continuesUpload.
+func (s *sendingMessage) answerUpload(received receivedMessageSnapshot, identity blockProtectionIdentity) (continues, ends bool) {
+	observe := received.options.HasOption(message.Observe)
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	uploading := s.Message != nil && s.local && isRequestCode(s.Code())
+	continues = !observe && uploading && s.identity == identity && acknowledgesBlockBeforeLast(s, received)
+	ends = uploading && !continues && (!observe || s.block1.lastSent) && mayEndProtectedUpload(s, received, identity)
+	if ends {
+		s.responded = true
+	}
+	return continues, ends
 }
 
 // mayEndProtectedUpload reports whether received, a final response with the
@@ -4664,6 +4902,13 @@ func (b *BlockWise[C]) dropWrittenRequest(exchangeKey blockwiseKey, element *cac
 	sending := element.Data()
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
+	b.dropWrittenRequestLocked(exchangeKey, element)
+}
+
+// dropWrittenRequestLocked is dropWrittenRequest for a caller that holds the
+// mutex of the transfer.
+func (b *BlockWise[C]) dropWrittenRequestLocked(exchangeKey blockwiseKey, element *cache.Element[*sendingMessage]) {
+	sending := element.Data()
 	if sending.Message == nil {
 		return
 	}
@@ -5329,8 +5574,52 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 	if err != nil {
 		return false, nil, err
 	}
+	if blockType == message.Block1 && !isRequestCode(r.Code()) {
+		fail := responseFailureCallback(sendMessage.Context())
+		if fail == nil {
+			fail = sending.failRegistration
+		}
+		sendMessage.SetContext(withContinuationEnd(sendMessage.Context(), b.failedUploadEnder(r, selected.exchangeKey, value, fail)))
+	}
 	w.SetMessage(sendMessage)
 	return more, value, nil
+}
+
+// registrationWaitFailer returns the function that ends the wait of the Observe
+// registration with token for its first response, or nil if none waits. It is
+// called as the registration is written: a later one with the token is not
+// that of the upload.
+func (b *BlockWise[C]) registrationWaitFailer(token message.Token) func(error) {
+	request, _ := b.getSentRequestFromOutsideOrEmpty(token)
+	if request == nil {
+		return nil
+	}
+	defer b.cc.ReleaseMessage(request)
+	return b.responseWaitFailer(request.Context(), rejectedResponse{})
+}
+
+// failedUploadEnder returns what ends the upload stored in element under
+// exchangeKey when the request with its next block, sent in reply to r,
+// fails (see EndContinuation), and the wait for its response with fail,
+// unless nil. It does nothing when the upload went on, as the peer
+// acknowledged the block otherwise, is answered, or another request with the
+// block may get the answer. A Do removes the upload itself as it returns:
+// until then, it keeps the token from another Do. The caller holds the mutex
+// of the upload.
+func (b *BlockWise[C]) failedUploadEnder(r *pool.Message, exchangeKey blockwiseKey, element *cache.Element[*sendingMessage], fail func(error)) continuationEnd {
+	sending := element.Data()
+	request := sending.block1.requests.add(r.Context(), sending.block1.start)
+	return continuationEnd{request: request, fail: fail, end: func(err error) {
+		sending.mutex.Lock()
+		ends := request.failed(err) && !sending.responded
+		if ends && sending.local && !sending.trackedRequest {
+			b.dropWrittenRequestLocked(exchangeKey, element)
+		}
+		sending.mutex.Unlock()
+		if ends && fail != nil {
+			fail(requestnotsent.MaybeSent(err))
+		}
+	}}
 }
 
 // createContinuation creates the block of sending that block, the option
@@ -5383,6 +5672,8 @@ type block1Progress struct {
 	// answered its acknowledgement.
 	prev    block1Block
 	prevSet bool
+	// requests counts the requests sent with the last block.
+	requests blockRequests
 }
 
 // block1Block is a Block1 block sent of a size szx, which spans the bytes
@@ -5549,8 +5840,9 @@ func isFetchObservationResponse(sending *sendingMessage) bool {
 // authenticated sequence number, if any (see
 // observation.SetAuthenticatedSequenceNumber), and whether the transport
 // matched that block by message ID to a request of its own. It is
-// immutable once created, so it is shared without a lock by the entry of the
-// continuation and the blocks of its transfer.
+// immutable once created, except for restarts, which has a lock of its own, so
+// it is shared without a lock by the entry of the continuation and the blocks
+// of its transfer.
 type observeContinuation struct {
 	token              message.Token
 	observation        any
@@ -5569,6 +5861,9 @@ type observeContinuation struct {
 	// its observation: it tells the registration, at most once, that the
 	// response was delivered or will not be (see endFetch).
 	fetchEnded func()
+	// restarts counts the requests for the first block sent while no transfer
+	// is stored, see continuingRequests.
+	restarts blockRequests
 }
 
 // endFetch tells the registration that waits for the response whose rest the
@@ -5891,8 +6186,7 @@ func (b *BlockWise[C]) startSendingTransferWithdrawable(w *responsewriter.Respon
 		}))
 	}
 	if isRequestCode(sendingMessage.Code()) {
-		sending.block1.recordFirst(sendingMessage)
-		sending.protectedRequest = originalSendingMessage.HasOption(message.OSCORE)
+		b.recordRequest(sending, sendingMessage)
 	}
 	if isObserveResponse(w.Message()) || match.endsObservation {
 		// A FETCH Observe response, GET ones returned above, or the final
@@ -5931,6 +6225,16 @@ func (b *BlockWise[C]) startSendingTransferWithdrawable(w *responsewriter.Respon
 	sending.mutex.Unlock()
 	b.bindWrittenRequest(exchangeKey, el)
 	return false, func() { b.deleteSendingMessageIfCurrent(exchangeKey, el) }, nil
+}
+
+// recordRequest records in sending, before it is stored, what the upload of its
+// request starts with: first, its first block, and the registration it is of.
+func (b *BlockWise[C]) recordRequest(sending *sendingMessage, first *pool.Message) {
+	sending.block1.recordFirst(first)
+	sending.protectedRequest = sending.HasOption(message.OSCORE)
+	if observe, err := sending.Observe(); err == nil && observe == 0 {
+		sending.failRegistration = b.registrationWaitFailer(sending.Token())
+	}
 }
 
 // storeSendingTransfer stores sending under exchangeKey; see
@@ -8137,6 +8441,7 @@ func (b *BlockWise[C]) truncateBlock2Transfer(mg *messageGuard, block receivedBl
 		return fmt.Errorf("cannot truncate cached response: %w", err)
 	}
 	b.setReceived(block.exchangeKey, mg, 0)
+	mg.requests.restart()
 	return nil
 }
 
@@ -8327,13 +8632,29 @@ func (b *BlockWise[C]) checkReassembledPayloadSize(r *pool.Message, off int64, s
 	return nil
 }
 
+// admitNextBlock reports, as an error, why block r, the next one of the transfer
+// of mg, is not appended to it.
+func (b *BlockWise[C]) admitNextBlock(r *pool.Message, mg *messageGuard, block receivedBlock) error {
+	if !block.more && block.beforeComplete != nil && !block.beforeComplete(r) {
+		b.keepRefusedTransfer(block.exchangeKey, mg)
+		return ErrSendingMessagesCacheFull
+	}
+	if !mg.requests.advance() {
+		// The request for this block failed just before, which ends the
+		// transfer and the wait for the response: the block must not start
+		// another transfer (see errReceivedTransferEnded), or that would
+		// seem to go on.
+		return fmt.Errorf("%w: block %v came as the request for it failed", ErrRequestEntityIncomplete, block.num)
+	}
+	return nil
+}
+
 func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, mg *messageGuard, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock, sentRequest *pool.Message, payloadFile *memfile.File, payloadSize, off int64) error {
 	if off != payloadSize {
 		return b.sendReceivedBlockContinue(w, r, mg, block, sentRequest, payloadSize)
 	}
-	if !block.more && block.beforeComplete != nil && !block.beforeComplete(r) {
-		b.keepRefusedTransfer(block.exchangeKey, mg)
-		return ErrSendingMessagesCacheFull
+	if err := b.admitNextBlock(r, mg, block); err != nil {
+		return err
 	}
 	payloadSize, err := copyToPayloadFromOffset(r, payloadFile, off)
 	if err != nil {
@@ -8468,18 +8789,23 @@ func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, mg *message
 // verify it, as the authentic response may still come. Another
 // block may be a late copy of one of a response that was already delivered: it
 // is dropped without an error, which would reject a confirmable block with RST.
+// It ends the transfer only when it answers the last request that may get the
+// next block (see EndContinuation).
 func (b *BlockWise[C]) refuseBlock2Restart(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
 	err := fmt.Errorf("%w: not asking again for block 0 of the response to %v", ErrRequestEntityIncomplete, sentRequest.Code())
 	// A full block 0 while a transfer waits for its next block is only of a
 	// larger size than that one, and is dropped as any other such block.
 	incomplete := block.num == 0 && (payloadSize == 0 || checkFullBlock(r, block.reqSzx) != nil)
-	if incomplete && isUnverifiedBlock(r, sentRequest) {
+	unverified := isUnverifiedBlock(r, sentRequest)
+	lastAnswer := endAnsweredRequest(r.Context()) && !unverified
+	if incomplete && unverified {
 		if sending := b.dropContinuation(block); sending != nil {
 			sending.continuationOf.endFetch()
 		}
 		return err
 	}
-	if incomplete || block.continuation != nil && payloadSize == 0 {
+	rejected := incomplete || block.continuation != nil && payloadSize == 0
+	if rejected {
 		b.rejectBlock2Transfer(r, block, sentRequest, err)
 	}
 	if incomplete {
@@ -8490,7 +8816,115 @@ func (b *BlockWise[C]) refuseBlock2Restart(r *pool.Message, mg *messageGuard, bl
 		// its next block, of a smaller size than this one.
 		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 	}
+	if lastAnswer && !rejected {
+		// Not a late copy, but the answer to our last request for the block.
+		b.endAnsweredBlock2Transfer(r, mg, block, sentRequest, err)
+	}
 	b.errors(err)
+	return nil
+}
+
+// endAnsweredBlock2Transfer ends the transfer of mg with err, as block r
+// answers the last request that continues it. Another transfer that is stored
+// now has requests of its own and goes on.
+func (b *BlockWise[C]) endAnsweredBlock2Transfer(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, err error) {
+	answered, ok := r.Context().Value(answeredRequestKey{}).(*blockRequest)
+	current := cachedReceivedMessageGuardByToken(b, block.exchangeKey)
+	if ok && current != nil && answered.requests != &current.requests {
+		return
+	}
+	b.rejectBlock2Transfer(r, block, sentRequest, err)
+	if mg != nil {
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+	}
+}
+
+// unansweredContinuationError marks the error with which the request for the
+// next block of a notification failed, for responseWaitFailer.
+type unansweredContinuationError struct {
+	err error
+}
+
+func (e *unansweredContinuationError) Error() string {
+	return e.err.Error()
+}
+
+func (e *unansweredContinuationError) Unwrap() error {
+	return e.err
+}
+
+// failedContinuationEnder returns what ends the transfer of mg when the
+// request for its next block, at offset, sent in reply to block r, fails
+// (see EndContinuation). It does nothing when that request no longer
+// matters: the transfer went on or started anew, another request for the
+// block may get the answer, or the transfer is complete or was replaced. mg
+// is nil when r started no transfer: then a transfer started meanwhile goes
+// on. It ends the wait for the response as the rejection of r does (see
+// rejectBlock2Transfer), except that r may be any block of the transfer: one
+// that answers no continuation belongs to a response without Observe.
+func (b *BlockWise[C]) failedContinuationEnder(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, offset int64) continuationEnd {
+	unverified := isUnverifiedBlock(r, sentRequest)
+	fail := b.responseWaitFailer(sentRequest.Context(), rejectedResponse{unverified: unverified})
+	var request *blockRequest
+	if requests := continuingRequests(mg, block, sentRequest); requests != nil {
+		request = requests.add(r.Context(), offset)
+	}
+	// Once the connection is closed, no verified response will come either.
+	failClosed := b.responseWaitFailer(sentRequest.Context(), rejectedResponse{})
+	return continuationEnd{request: request, fail: failClosed, end: func(err error) {
+		if request != nil && !request.failed(err) || b.receivedTransferWentOn(mg, block) {
+			return
+		}
+		err = requestnotsent.MaybeSent(err)
+		if block.continuation == nil {
+			b.endReceivedTransfer(mg, block, fail, err)
+			return
+		}
+		if !unverified {
+			err = &unansweredContinuationError{err: err}
+		}
+		b.endRejectedContinuation(block, err)
+	}}
+}
+
+// receivedTransferWentOn reports whether a failed request for the next block of
+// the transfer of mg, or for the first one when mg is nil, no longer matters:
+// the transfer is complete, or another one took its place. One that no request
+// continued did not: it may be that of a block that is about to be refused.
+func (b *BlockWise[C]) receivedTransferWentOn(mg *messageGuard, block receivedBlock) bool {
+	if mg != nil && (mg.completed.Load() || mg.replaced.Load()) {
+		return true
+	}
+	current := cachedReceivedMessageGuardByToken(b, block.exchangeKey)
+	return current != nil && current != mg && !current.answersNoRequestInFlight() && current.requests.continued()
+}
+
+// endReceivedTransfer removes the transfer of mg, unless nil, and ends the wait
+// for its response with fail, unless nil.
+func (b *BlockWise[C]) endReceivedTransfer(mg *messageGuard, block receivedBlock, fail func(error), err error) {
+	if mg != nil {
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+	}
+	if fail != nil {
+		fail(err)
+	}
+}
+
+// continuingRequests returns the requests that a request for the next block of
+// the transfer of mg counts to. Without a transfer, when mg is nil, it is one
+// that asks for the first block again: these are counted for the Do or the
+// continuation of a notification that waits for the response. It returns nil
+// for the registration of an observation, which has no such place.
+func continuingRequests(mg *messageGuard, block receivedBlock, sentRequest *pool.Message) *blockRequests {
+	switch {
+	case mg != nil:
+		return &mg.requests
+	case block.continuation != nil:
+		return &block.continuation.restarts
+	}
+	if wait := responseFailureOf(sentRequest.Context()); wait != nil {
+		return &wait.restarts
+	}
 	return nil
 }
 
@@ -8517,7 +8951,10 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 	sendMessage := b.cc.AcquireMessage(r.Context())
 	sendMessage.SetToken(block.token)
 	if block.blockType == message.Block2 {
-		sendMessage.SetContext(context.WithValue(continuationContext(r, r), continuationTransferKey{}, mg))
+		sendMessage.SetContext(withContinuationEnd(
+			context.WithValue(continuationContext(r, r), continuationTransferKey{}, mg),
+			b.failedContinuationEnder(r, mg, block, sentRequest, payloadSize),
+		))
 		num = payloadSize / szx.Size()
 		sendMessage.ResetOptionsTo(sentRequest.Options())
 		sendMessage.SetCode(sentRequest.Code())

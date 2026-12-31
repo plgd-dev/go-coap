@@ -339,8 +339,24 @@ the two attempts returns a `*net/client.RequestNotSentError`. A message size
 error on a datagram write, which a connected socket also reports for an ICMP
 "fragmentation needed" or "packet too big" left pending by an earlier
 datagram, is retried once as well; if the retry fails, the datagram itself is
-too large: a request fails at once, and a failed response write does not close
-the session.
+too large: a request, or the block-wise request that the datagram continues,
+fails at once, and the session stays open, as after a failed response write.
+
+A block-wise request fails as any other one, also after its first block: when
+the peer does not acknowledge the request with, or for, the next block after its
+last retransmission (`client.ErrMessageNotAcknowledged`), or rejects it with a
+Reset (`client.ErrMessageReset`), only that request fails, at once, and the
+connection stays open. If the client has sent another request for the same
+block, as the server repeated its response, the request fails once that one
+failed too, or was answered in its acknowledgement with a block that the client
+has already. The connection also stays open when the client rejects the
+response, e.g. as it is too large, while the last block of the request is not
+acknowledged yet. The
+registration of an observation fails likewise, unless another notification is
+still being fetched, which may complete it, or the response is not verified yet,
+as with OSCORE Outer Block-wise: then it waits on. It does not wait for another
+request that asks for the first block again, as the client got only the last
+one.
 
 A client therefore no longer closes when its peer goes away. `udp.Dial` and
 `dtls.Dial` use no inactivity monitor by default, so a client that talks to a

@@ -14,6 +14,7 @@ import (
 
 	piondtls "github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/dtls"
+	"github.com/plgd-dev/go-coap/v3/dtls/server"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -45,7 +46,7 @@ func testDialPSK([]byte) ([]byte, error) {
 // startDialTestServer starts a PSK DTLS server and returns its address and
 // the legacy config that a client dials it with. The cleanup stops the
 // server before it waits for Serve to return, and closes the listener last.
-func startDialTestServer(t *testing.T) (string, *piondtls.Config) {
+func startDialTestServer(t *testing.T, opts ...server.Option) (string, *piondtls.Config) {
 	t.Helper()
 	dtlsCfg := &piondtls.Config{
 		PSK:             testDialPSK,
@@ -55,7 +56,7 @@ func startDialTestServer(t *testing.T) (string, *piondtls.Config) {
 	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:0", dtlsCfg)
 	require.NoError(t, err)
 
-	s := dtls.NewServer()
+	s := dtls.NewServer(opts...)
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
