@@ -1292,6 +1292,7 @@ func requestMayHaveBeenSent(err error) bool {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	defer keepControlMessage(req)()
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return nil, cc.oscoreOuterBlockwiseErr
 	}
@@ -2055,6 +2056,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 // notification is for. A response without that context is not sent once its token
 // was used by requests of different clients or for different resources.
 func (cc *Conn) WriteMessage(req *pool.Message) error {
+	defer keepControlMessage(req)()
 	if codes.IsRequestClassCode(req.Code()) {
 		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
 			return err
@@ -4425,7 +4427,27 @@ func (cc *Conn) remoteIP() net.IP {
 	return raddr.IP
 }
 
+// keepControlMessage returns a function that gives msg, a message of the
+// caller, back the control message it has now. The one that this connection sends
+// it with tells the interface and the source address of this connection only, so
+// it must not stay in msg: the caller may send it on another connection.
+func keepControlMessage(msg *pool.Message) func() {
+	cm := msg.ControlMessage()
+	return func() {
+		if msg.ControlMessage() != cm {
+			msg.SetControlMessage(cm)
+		}
+	}
+}
+
+// upsertControlInformation sets the interface and the source address that msg is
+// sent with, unless the caller chose them.
 func (cc *Conn) upsertControlInformation(msg *pool.Message) {
+	if cm := msg.ControlMessage(); cm != nil && len(cm.Dst) > 0 {
+		// Only a received message has a destination. The caller forwards it, and
+		// its control message tells how it came, not how to send it.
+		msg.SetControlMessage(nil)
+	}
 	ifIndex := int(cc.interfaceIndex.Load())
 	localAddrPtr := cc.localAddr.Load()
 	if ifIndex < 1 && localAddrPtr == nil {
