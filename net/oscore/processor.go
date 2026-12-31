@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
@@ -85,8 +86,8 @@ func ProtectReplayRecoveryResponseForPeer(
 }
 
 type (
-	unprotectedProcessingErrorKey struct{}
-	unprotectedProxyErrorKey      struct{}
+	unprotectedProcessingErrorKey struct{ connctx.MessageKey }
+	unprotectedProxyErrorKey      struct{ connctx.MessageKey }
 )
 
 // IsUnprotectedProcessingErrorCode reports whether RFC 8613 permits this

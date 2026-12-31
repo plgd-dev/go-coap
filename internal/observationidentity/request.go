@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -264,7 +265,7 @@ func (s Requests) HasOther(request Request) bool {
 	})
 }
 
-type receivedRequestContextKey struct{}
+type receivedRequestContextKey struct{ connctx.MessageKey }
 
 // WithReceivedRequest returns ctx, that of a protected request that came, with
 // what the connection knows of the request: Q-Block keeps it with the
@@ -316,7 +317,7 @@ func ShareHandled(ctx context.Context, handled *Handled) {
 	}
 }
 
-type answeredRequestContextKey struct{}
+type answeredRequestContextKey struct{ connctx.MessageKey }
 
 // WithAnsweredRequest returns ctx, that of a response being written, with the
 // request that the connection protects the response for: block-wise serves its

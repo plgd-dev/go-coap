@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
@@ -219,7 +220,7 @@ func (b *Engine[C]) cancelQObservationOfKeyLocked(key string, client bool) {
 	}
 }
 
-type qObservationContextKey struct{}
+type qObservationContextKey struct{ connctx.MessageKey }
 
 // withQObservation returns ctx carrying observation, the registration a
 // notification payload built with it is sent for. A nil ctx is taken for

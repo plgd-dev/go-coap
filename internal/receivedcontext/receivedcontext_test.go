@@ -106,3 +106,15 @@ func TestRestoreFromContextOfBlock(t *testing.T) {
 	require.Equal(t, "received", assembled.Context().Value(key("later")))
 	require.Equal(t, "application", assembled.Context().Value(key("application")))
 }
+
+// A message without a context gets the remembered one, with its cancellation.
+func TestRestoreOfNilContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), key("transport"), "value"))
+	msg := pool.NewMessage(ctx)
+	receivedcontext.Record(msg)
+	msg.SetContext(nil) //nolint:staticcheck
+	receivedcontext.Restore(msg)
+	require.Equal(t, "value", msg.Context().Value(key("transport")))
+	cancel()
+	require.ErrorIs(t, msg.Context().Err(), context.Canceled)
+}

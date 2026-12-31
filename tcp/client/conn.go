@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
@@ -279,7 +280,7 @@ func deadlineOf(ctx context.Context) time.Time {
 
 // tcpOSCOREVerifiedObservationKey is the key of the observation, in the
 // context of a response, whose registration verified the response.
-type tcpOSCOREVerifiedObservationKey struct{}
+type tcpOSCOREVerifiedObservationKey struct{ connctx.MessageKey }
 
 // verifiedTCPOSCOREObservation returns the observation whose registration
 // verified r, if it is known.
@@ -334,17 +335,17 @@ func (e tcpOSCOREExchange) pendingCancellation(now time.Time) bool {
 type (
 	// tcpOSCORECancellationWaitKey is the key of the wait of a Do for the
 	// response to its Observe cancellation in the context of its request.
-	tcpOSCORECancellationWaitKey struct{}
-	tcpOSCORERequestContextKey   struct{}
-	tcpOSCORERequestConsumerKey  struct{}
+	tcpOSCORECancellationWaitKey struct{ connctx.MessageKey }
+	tcpOSCORERequestContextKey   struct{ connctx.MessageKey }
+	tcpOSCORERequestConsumerKey  struct{ connctx.MessageKey }
 	// tcpOSCOREDoWaitKey is the key of the *tcpOSCOREDoWait of the Do that
 	// sends a request in the context of the request.
-	tcpOSCOREDoWaitKey struct{}
+	tcpOSCOREDoWaitKey struct{ connctx.MessageKey }
 	// tcpOSCOREResponseWaitKey is the key of the tcpOSCOREResponseWait of a
 	// response in its context.
-	tcpOSCOREResponseWaitKey        struct{}
-	tcpOSCOREBlockwiseConsumerKey   struct{}
-	tcpOSCOREResponseRequirementKey struct{}
+	tcpOSCOREResponseWaitKey        struct{ connctx.MessageKey }
+	tcpOSCOREBlockwiseConsumerKey   struct{ connctx.MessageKey }
+	tcpOSCOREResponseRequirementKey struct{ connctx.MessageKey }
 )
 
 const tcpOSCOREObserveCancelBackstop = 247 * time.Second
@@ -356,7 +357,7 @@ var pingWriteTimeout = 5 * time.Second
 
 // tcpPlaintextRequestContextKey is the key of a plaintext request in its context:
 // a tcpOSCORERequestContext without context and exchange.
-type tcpPlaintextRequestContextKey struct{}
+type tcpPlaintextRequestContextKey struct{ connctx.MessageKey }
 
 type tcpOSCORERequestContext struct {
 	context  *oscore.Context

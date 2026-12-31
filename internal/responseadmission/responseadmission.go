@@ -6,16 +6,17 @@ package responseadmission
 import (
 	"context"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
 type (
-	admitKey    struct{}
-	announceKey struct{}
-	protectKey  struct{}
-	answerKey   struct{}
-	otherKey    struct{}
+	admitKey    struct{ connctx.MessageKey }
+	announceKey struct{ connctx.MessageKey }
+	protectKey  struct{ connctx.MessageKey }
+	answerKey   struct{ connctx.MessageKey }
+	otherKey    struct{ connctx.MessageKey }
 )
 
 // Announce tells the writer of resp, in its context, that the transport calls

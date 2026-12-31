@@ -733,7 +733,7 @@ func TestConnCachedDuplicateMarkNotInherited(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow(t, "the duplicate was not dispatched")
 	}
-	require.Equal(t, cc.Context(), processorContext, "the processor got a marked context")
+	require.Nil(t, processorContext.Value(duplicateMarkKey{}), "the processor got a marked context")
 	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
 	require.Equal(t, codes.Content, session.firstWritten().Code(), "the duplicate was not answered from the cache")
 
