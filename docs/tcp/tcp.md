@@ -44,7 +44,9 @@ these settings; a zero limit removes the bound and a nonpositive timeout
 disables the timeout. Unlimited handshakes can exhaust server resources.
 Evicted handshakes and failures other than cancellation or closed-connection
 errors are reported through the configured error callback with
-`handshake failed`.
+`handshake failed`. A failed handshake counts for the limit until the callback
+returns, as its error may be long, so a callback that
+blocks, even for one handshake, can delay new ones at the limit.
 
 TCP-TLS completes the handshake before creating the CoAP session and calling
 `OnNewConn`. Plain TCP is unaffected. A sustained flood can still prevent slow

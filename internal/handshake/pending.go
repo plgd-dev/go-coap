@@ -116,12 +116,10 @@ func (a *Attempt) startClose() {
 	})
 }
 
-func (p *Pending) remove(a *Attempt) error {
+func (p *Pending) remove(a *Attempt) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	cause := context.Cause(a.ctx)
 	p.unlink(a)
-	return cause
 }
 
 func (p *Pending) complete(ctx context.Context, a *Attempt) error {
@@ -135,11 +133,14 @@ func (p *Pending) complete(ctx context.Context, a *Attempt) error {
 	return nil
 }
 
-// Run performs the handshake and releases its slot after failure cleanup.
-// It returns an error when called on a nil attempt.
-func (a *Attempt) Run(timeout time.Duration) error {
+// Run performs the handshake and reports whether it succeeded. If not, it calls
+// failed with the error, once conn is closed. The attempt keeps its slot until
+// failed returns: the error may refer to what the peer sent, such as its
+// certificate, and be long when formatted, so the limit covers that as well.
+func (a *Attempt) Run(timeout time.Duration, failed func(error)) bool {
 	if a == nil {
-		return errors.New("nil handshake attempt")
+		failed(errors.New("nil handshake attempt"))
+		return false
 	}
 	ctx := a.ctx
 	cancel := func() {
@@ -153,17 +154,20 @@ func (a *Attempt) Run(timeout time.Duration) error {
 		err = a.pending.complete(ctx, a)
 	}
 	cancel()
-	if err != nil {
-		a.startClose()
-		<-a.closed
-		if cause := a.pending.remove(a); errors.Is(cause, ErrTooManyPending) {
-			if !errors.Is(err, ErrTooManyPending) {
-				// Do not wrap cancellation or close errors: server callbacks filter them.
-				err = fmt.Errorf("%w: %s", cause, err.Error())
-			} else {
-				err = cause
-			}
+	if err == nil {
+		return true
+	}
+	defer a.pending.remove(a)
+	a.startClose()
+	<-a.closed
+	if cause := context.Cause(a.ctx); errors.Is(cause, ErrTooManyPending) {
+		if !errors.Is(err, ErrTooManyPending) {
+			// Do not wrap cancellation or close errors: server callbacks filter them.
+			err = fmt.Errorf("%w: %s", cause, err.Error())
+		} else {
+			err = cause
 		}
 	}
-	return err
+	failed(err)
+	return false
 }

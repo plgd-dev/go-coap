@@ -54,6 +54,15 @@ func readResult[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
+// run runs attempt and returns the error that it fails with, or nil.
+func run(attempt *Attempt, timeout time.Duration) error {
+	var failure error
+	if attempt.Run(timeout, func(err error) { failure = err }) != (failure == nil) {
+		return errors.New("Run does not tell whether the handshake failed")
+	}
+	return failure
+}
+
 func TestCanceledHandshakeCannotSucceed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pending := NewPending(1)
@@ -64,7 +73,7 @@ func TestCanceledHandshakeCannotSucceed(t *testing.T) {
 	attempt := pending.Admit(ctx, conn)
 	require.NotNil(t, attempt)
 	cancel()
-	err := attempt.Run(0)
+	err := run(attempt, 0)
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = conn.Write([]byte{1})
 	require.ErrorIs(t, err, io.ErrClosedPipe)
@@ -79,7 +88,7 @@ func TestTimedOutHandshakeCannotSucceed(t *testing.T) {
 	})
 	attempt := pending.Admit(context.Background(), conn)
 	require.NotNil(t, attempt)
-	require.ErrorIs(t, attempt.Run(time.Millisecond), context.DeadlineExceeded)
+	require.ErrorIs(t, run(attempt, time.Millisecond), context.DeadlineExceeded)
 	select {
 	case <-conn.closed:
 	default:
@@ -91,12 +100,12 @@ func TestTimedOutHandshakeCannotSucceed(t *testing.T) {
 	replacement := newTestConn(t, func(context.Context) error { return nil })
 	next := pending.Admit(ctx, replacement)
 	require.NotNil(t, next, "timed-out handshake did not release its slot")
-	require.NoError(t, next.Run(0))
+	require.NoError(t, run(next, 0))
 }
 
 func TestNilAttempt(t *testing.T) {
 	var attempt *Attempt
-	require.ErrorContains(t, attempt.Run(0), "nil handshake attempt")
+	require.ErrorContains(t, run(attempt, 0), "nil handshake attempt")
 }
 
 func TestEvictionClosesStalledConnectionAndPreservesError(t *testing.T) {
@@ -111,7 +120,7 @@ func TestEvictionClosesStalledConnectionAndPreservesError(t *testing.T) {
 	}
 	first := pending.Admit(context.Background(), conn)
 	result := make(chan error, 1)
-	go func() { result <- first.Run(0) }()
+	go func() { result <- run(first, 0) }()
 	<-started
 	replacement := newTestConn(t, func(context.Context) error { return nil })
 	next := pending.Admit(context.Background(), replacement)
@@ -119,7 +128,7 @@ func TestEvictionClosesStalledConnectionAndPreservesError(t *testing.T) {
 	err := readResult(t, result)
 	require.ErrorIs(t, err, ErrTooManyPending)
 	require.ErrorContains(t, err, originalErr.Error())
-	require.NoError(t, next.Run(0))
+	require.NoError(t, run(next, 0))
 }
 
 func TestPendingEvictionFIFO(t *testing.T) {
@@ -136,7 +145,7 @@ func TestPendingEvictionFIFO(t *testing.T) {
 		results[i] = make(chan error, 1)
 		attempt := pending.Admit(ctx, conns[i])
 		require.NotNil(t, attempt)
-		go func() { results[i] <- attempt.Run(0) }()
+		go func() { results[i] <- run(attempt, 0) }()
 	}
 	require.ErrorIs(t, readResult(t, results[0]), ErrTooManyPending)
 	select {
@@ -163,7 +172,7 @@ func TestAdmitCanceledWhileWaiting(t *testing.T) {
 	}
 	first := pending.Admit(context.Background(), firstConn)
 	result := make(chan error, 1)
-	go func() { result <- first.Run(0) }()
+	go func() { result <- run(first, 0) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	second := newTestConn(t, func(context.Context) error { return nil })
@@ -207,7 +216,7 @@ func TestAdmitWakesWhenAnotherHandshakeReleasesSlot(t *testing.T) {
 	}
 	oldest := pending.Admit(context.Background(), oldestConn)
 	oldestResult := make(chan error, 1)
-	go func() { oldestResult <- oldest.Run(0) }()
+	go func() { oldestResult <- run(oldest, 0) }()
 
 	releaseOther := make(chan struct{})
 	var otherOnce sync.Once
@@ -218,7 +227,7 @@ func TestAdmitWakesWhenAnotherHandshakeReleasesSlot(t *testing.T) {
 	})
 	other := pending.Admit(context.Background(), otherConn)
 	otherResult := make(chan error, 1)
-	go func() { otherResult <- other.Run(0) }()
+	go func() { otherResult <- run(other, 0) }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -235,7 +244,7 @@ func TestAdmitWakesWhenAnotherHandshakeReleasesSlot(t *testing.T) {
 	pending.mu.Unlock()
 	require.Equal(t, uint64(2), count)
 	require.Same(t, oldest, first)
-	require.NoError(t, next.Run(0))
+	require.NoError(t, run(next, 0))
 	releaseOnce.Do(func() { close(releaseOldest) })
 	require.ErrorIs(t, readResult(t, oldestResult), ErrTooManyPending)
 }
@@ -256,7 +265,7 @@ func TestAdmitCanceledWhileCloseBlocked(t *testing.T) {
 	}
 	oldest := pending.Admit(context.Background(), conn)
 	result := make(chan error, 1)
-	go func() { result <- oldest.Run(0) }()
+	go func() { result <- run(oldest, 0) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	replacement := newTestConn(t, func(context.Context) error { return nil })
@@ -284,7 +293,7 @@ func TestUnlimitedPending(t *testing.T) {
 		conns = append(conns, conn)
 		attempt := pending.Admit(ctx, conn)
 		require.NotNil(t, attempt)
-		go func() { results <- attempt.Run(0) }()
+		go func() { results <- run(attempt, 0) }()
 	}
 	for _, conn := range conns {
 		select {
@@ -318,7 +327,7 @@ func TestConcurrentAdmit(t *testing.T) {
 				results <- ctx.Err()
 				return
 			}
-			results <- attempt.Run(0)
+			results <- run(attempt, 0)
 		}()
 	}
 	require.Eventually(t, func() bool { return started.Load() == count }, 5*time.Second, time.Millisecond)
@@ -344,7 +353,7 @@ func TestHandshakeCompletionDuringEviction(t *testing.T) {
 			}
 			first := pending.Admit(context.Background(), conn)
 			result := make(chan error, 1)
-			go func() { result <- first.Run(0) }()
+			go func() { result <- run(first, 0) }()
 			replacement := newTestConn(t, func(context.Context) error { return nil })
 			next := pending.Admit(context.Background(), replacement)
 			err := readResult(t, result)
@@ -352,7 +361,23 @@ func TestHandshakeCompletionDuringEviction(t *testing.T) {
 			if handshakeErr != nil {
 				require.ErrorContains(t, err, handshakeErr.Error())
 			}
-			require.NoError(t, next.Run(0))
+			require.NoError(t, run(next, 0))
 		})
 	}
+}
+
+// The error of a failed handshake may be long when formatted, so the slot is
+// released only once it was reported.
+func TestFailedHandshakeKeepsSlotWhileReported(t *testing.T) {
+	p := NewPending(1)
+	other := newTestConn(t, func(context.Context) error { return nil })
+	attempt := p.Admit(context.Background(), newTestConn(t, func(context.Context) error { return errors.New("refused") }))
+	require.NotNil(t, attempt)
+	require.False(t, attempt.Run(0, func(err error) {
+		require.ErrorContains(t, err, "refused")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		require.Nil(t, p.Admit(ctx, other), "the slot was released")
+	}))
+	require.NotNil(t, p.Admit(context.Background(), other))
 }
