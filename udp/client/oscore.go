@@ -1347,18 +1347,37 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 
 func (cc *Conn) sendOSCOREProcessingErrorResponse(req *pool.Message, received receipt, resp *pool.Message, protected bool) error {
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
-	if protected && req.Type() == message.Confirmable {
-		if err := cc.addOrderedResponseToCache(received.id, received.arrival, resp); err != nil {
-			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
-		}
+	if protected {
+		return cc.sendReplayRecoveryResponse(req, received, resp)
 	}
 	if err := cc.session.WriteMessage(resp); err != nil {
-		if protected {
-			return fmt.Errorf("send protected replay recovery response: %w", err)
-		}
 		return fmt.Errorf("send OSCORE processing-error response: %w", err)
 	}
 	return nil
+}
+
+// sendReplayRecoveryResponse sends resp, the protected Echo challenge for req.
+// The replay window refuses req from now on, so one failure must not leave its
+// sender without the challenge: it is sent also when it cannot be cached, and
+// when only the write fails, no error is returned, as with a lost datagram: the
+// cached challenge answers a retransmission of req.
+func (cc *Conn) sendReplayRecoveryResponse(req *pool.Message, received receipt, resp *pool.Message) error {
+	var cacheErr error
+	cached := false
+	if req.Type() == message.Confirmable {
+		if err := cc.addOrderedResponseToCache(received.id, received.arrival, resp); err != nil {
+			cacheErr = fmt.Errorf("cache protected replay recovery response: %w", err)
+		}
+		cached = cacheErr == nil
+	}
+	if err := cc.session.WriteMessage(resp); err != nil {
+		err = fmt.Errorf("send protected replay recovery response: %w", err)
+		if !cached {
+			return errors.Join(cacheErr, err)
+		}
+		cc.errors(err)
+	}
+	return cacheErr
 }
 
 // retransmitOSCOREResponse answers a copy of the protected request cached with its

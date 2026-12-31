@@ -2177,6 +2177,86 @@ func TestDuplicateOSCOREReplayRecoveryChallengeRetransmitsCachedResponse(t *test
 		"a duplicate Confirmable request must receive an ACK response")
 }
 
+// failingStoreCache fails to store a response.
+type failingStoreCache struct{ MessageCache }
+
+func (failingStoreCache) Store(string, *pool.Message) error { return errors.New("cache store failed") }
+
+// The replay window refuses a challenged request after the recovery, so its
+// sender must get the challenge also when it cannot be cached, or from the
+// cache when the write failed.
+func TestOSCOREReplayRecoveryChallengeSurvivesOneFailure(t *testing.T) {
+	const mid = 0x4325
+	newContext := func(senderID, recipientID string, requireRecovery bool) *oscore.Context {
+		securityContext, err := oscore.NewContext(oscore.ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        !requireRecovery,
+			RequireEchoRecovery:          requireRecovery,
+			MasterSecret:                 []byte("failed OSCORE replay-recovery challenge"),
+			SenderID:                     []byte(senderID),
+			RecipientID:                  []byte(recipientID),
+		})
+		require.NoError(t, err)
+		return securityContext
+	}
+	for _, test := range []struct {
+		name     string
+		cache    MessageCache
+		writeErr error
+	}{
+		{name: "write", cache: newMessageCache(), writeErr: errors.New("write failed")},
+		{name: "cache", cache: failingStoreCache{newMessageCache()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientContext, serverContext := newContext("client", "server", false), newContext("server", "client", true)
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+			require.NoError(t, err)
+			cfg := DefaultConfig
+			cfg.OSCORE = processor
+			cc, session := newCustomCacheConn(t, &cfg, test.cache)
+			protect := func(options message.Options) (message.Message, oscore.Exchange) {
+				protected, exchange, errP := clientContext.ProtectRequest(message.Message{
+					Code: codes.GET, Token: message.Token{0x47}, Options: options,
+					Type: message.Confirmable, MessageID: mid,
+				})
+				require.NoError(t, errP)
+				return protected, exchange
+			}
+			first, _ := protect(nil)
+			_, _, err = serverContext.UnprotectRequest(first)
+			echo, ok := oscore.ReplayRecoveryEcho(err)
+			require.True(t, ok)
+			recovery, _ := protect(message.Options{{ID: message.Echo, Value: echo}})
+			challenged, exchange := protect(nil)
+			receive := func() {
+				request := cc.AcquireMessage(context.Background())
+				defer cc.ReleaseMessage(request)
+				request.SetMessage(challenged)
+				handled, _ := cc.processIncomingOSCORERequest(request, challenged.Payload)
+				require.True(t, handled)
+			}
+
+			session.setWriteError(test.writeErr)
+			receive()
+			session.setWriteError(nil)
+			_, _, err = serverContext.UnprotectRequest(recovery)
+			require.NoError(t, err)
+			if test.writeErr != nil {
+				require.Zero(t, session.writtenCount())
+				receive()
+			}
+
+			require.Equal(t, 1, session.writtenCount())
+			response, err := udpPoolMessageToOSCOREMessage(session.lastWritten())
+			require.NoError(t, err)
+			plaintext, err := clientContext.UnprotectResponse(response, exchange)
+			require.NoError(t, err)
+			require.Equal(t, codes.Unauthorized, plaintext.Code)
+			require.True(t, plaintext.Options.HasOption(message.Echo))
+		})
+	}
+}
+
 func TestDuplicateOSCOREProcessingErrorRetransmitsCachedResponse(t *testing.T) {
 	const mid = 0x4324
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{

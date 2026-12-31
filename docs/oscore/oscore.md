@@ -685,7 +685,9 @@ request; retransmitting
 the old request or adding Echo outside the OSCORE protection does not recover
 the context. The first valid response to the challenge seeds the replay window
 conservatively, rejecting every sequence up to and including the recovery
-request. Challenges are random and specific to each `Context`, and a context
+request, and newer requests that were answered with a challenge. A newer
+request that got no challenge, as the budget was used up, is not rejected by
+this and can still be accepted once. Challenges are random and specific to each `Context`, and a context
 limits challenge responses to eight per peer in a one-second window. After successful
 recovery the Echo value may be reused on a fresh, authenticated request; normal
 Partial IV replay checks still reject a repeated request. This mode is mutually exclusive with

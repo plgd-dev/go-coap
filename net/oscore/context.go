@@ -168,6 +168,7 @@ type Context struct {
 	replayRecoveryMu         sync.Mutex
 	replayRecoveryEcho       []byte
 	replayRecoveryPending    bool
+	replayRecoverySequence   uint64 // of the request that completed the recovery
 	replayRecoveryWindow     time.Time
 	replayRecoveryCount      int
 	replayRecoveryPeers      map[string]*replayRecoveryPeerState
@@ -221,6 +222,27 @@ func (c *Context) allowReplayRecoveryChallengeForPeer(peer string) error {
 	}
 	c.replayRecoveryCount++
 	return nil
+}
+
+// recordReplayRecoveryChallenge records the request with partialIV as used, as a
+// challenge is about to be sent for it: its sender sends it again as a new
+// request, so this one must not be accepted anymore. It returns ErrReplay, and
+// no challenge may be sent, if a copy of the request may have been accepted
+// after another request completed the recovery.
+func (c *Context) recordReplayRecoveryChallenge(partialIV []byte) error {
+	sequence, err := decodePartialIV(partialIV)
+	if err != nil {
+		return err
+	}
+	c.replayRecoveryMu.Lock()
+	defer c.replayRecoveryMu.Unlock()
+	err = c.replay.Accept(sequence, func() error { return nil })
+	if errors.Is(err, ErrReplay) && (c.replayRecoveryPending || sequence < c.replayRecoverySequence) {
+		// Nothing is accepted before the recovery, and nothing older than the
+		// request that completed it is accepted after it.
+		return nil
+	}
+	return err
 }
 
 func (c *Context) allowPeerReplayRecoveryChallenge(peer string, now time.Time) error {

@@ -2,6 +2,7 @@ package oscore
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -65,6 +66,47 @@ func TestReplayWindowRecoveryFailureDoesNotSeedState(t *testing.T) {
 	}
 	if err := window.Accept(10, func() error { return nil }); err != nil {
 		t.Fatalf("failed recovery changed replay window: %v", err)
+	}
+}
+
+func TestReplayWindowRecoveryKeepsOnlyChallengedSequences(t *testing.T) {
+	for _, size := range []uint8{1, 4, 64} {
+		t.Run(fmt.Sprintf("size %d", size), func(t *testing.T) {
+			testRecoveryKeepsOnlyChallengedSequences(t, size)
+		})
+	}
+}
+
+func testRecoveryKeepsOnlyChallengedSequences(t *testing.T, size uint8) {
+	t.Helper()
+	window, err := NewReplayWindow(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	succeed := func() error { return nil }
+	verifyErr := errors.New("invalid recovery authentication")
+	if err := window.acceptRecovery(200, func() error { return verifyErr }); !errors.Is(err, verifyErr) {
+		t.Fatalf("recovery error = %v, want %v", err, verifyErr)
+	}
+	for _, sequence := range []uint64{10, 100, 20, 98} {
+		// Recorded as challenged, or already too old for the window.
+		if err := window.Accept(sequence, succeed); err != nil && !errors.Is(err, ErrReplay) {
+			t.Fatalf("record of challenged sequence %d: %v", sequence, err)
+		}
+	}
+	if err := window.acceptRecovery(5, succeed); err != nil {
+		t.Fatalf("recovery older than the challenged sequences: %v", err)
+	}
+	for _, sequence := range []uint64{4, 5, 10, 20, 98, 100} {
+		if err := window.Accept(sequence, succeed); !errors.Is(err, ErrReplay) {
+			t.Errorf("Accept(%d) after recovery error = %v, want ErrReplay", sequence, err)
+		}
+	}
+	if err := window.Accept(99, succeed); size > 1 && err != nil {
+		t.Errorf("Accept of a sequence that was never challenged: %v", err)
+	}
+	if err := window.Accept(101, succeed); err != nil {
+		t.Errorf("window moved by a sequence that failed authentication: %v", err)
 	}
 }
 

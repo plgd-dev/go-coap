@@ -49,7 +49,9 @@ func ReplayRecoveryEcho(err error) ([]byte, bool) {
 // authenticated replay-recovery Echo challenge. The supplied response provides
 // transport fields such as type and message ID; its code, token, options, and
 // payload are replaced with the challenge response bound to the authenticated
-// request.
+// request. The request is refused as a replay from then on, so the response
+// must be sent. On an error there is no response to send, and the request is
+// not recorded as used.
 func ProtectReplayRecoveryResponse(err error, response message.Message) (message.Message, bool, error) {
 	return ProtectReplayRecoveryResponseForPeer(err, response, "")
 }
@@ -82,6 +84,10 @@ func ProtectReplayRecoveryResponseForPeer(
 	protected, protectErr := state.context.ProtectResponseWithPartialIV(response, recoveryErr.exchange)
 	if protectErr != nil {
 		return message.Message{}, true, fmt.Errorf("protect replay recovery response: %w", protectErr)
+	}
+	// Last, so that a request that gets no challenge can still be accepted.
+	if err := state.context.recordReplayRecoveryChallenge(state.requestPartialIV); err != nil {
+		return message.Message{}, true, fmt.Errorf("record replay recovery challenge: %w", err)
 	}
 	return protected, true, nil
 }

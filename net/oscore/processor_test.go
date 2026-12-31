@@ -269,6 +269,153 @@ func TestUnprotectRequestIgnoresSupernumeraryEcho(t *testing.T) {
 	}
 }
 
+// echoRecovery is a server context that waits for the Echo recovery, and the
+// requests of its client.
+type echoRecovery struct {
+	t              *testing.T
+	client, server *Context
+}
+
+func newEchoRecovery(t *testing.T) echoRecovery {
+	t.Helper()
+	return echoRecovery{
+		t:      t,
+		client: newEchoRecoveryContext(t, []byte("client"), []byte("server"), false),
+		server: newEchoRecoveryContext(t, []byte("server"), []byte("client"), true),
+	}
+}
+
+// request returns the next request of the client, with the right Echo or none.
+func (r echoRecovery) request(withEcho bool) message.Message {
+	r.t.Helper()
+	request := message.Message{Code: codes.POST, Token: message.Token{1}}
+	if withEcho {
+		request.Options = message.Options{{ID: message.Echo, Value: r.server.replayRecoveryEcho}}
+	}
+	protected, _, err := r.client.ProtectRequest(request)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return protected
+}
+
+// receive lets the server verify request and checks the error.
+func (r echoRecovery) receive(request message.Message, want error) {
+	r.t.Helper()
+	if _, _, err := r.server.UnprotectRequest(request); !errors.Is(err, want) {
+		r.t.Fatalf("UnprotectRequest error = %v, want %v", err, want)
+	}
+}
+
+// refuse lets the server verify request, which needs a challenge, and returns
+// the error to build it from.
+func (r echoRecovery) refuse(request message.Message) error {
+	r.t.Helper()
+	_, _, err := r.server.UnprotectRequest(request)
+	if !errors.Is(err, ErrReplayRecoveryRequired) {
+		r.t.Fatalf("UnprotectRequest error = %v, want %v", err, ErrReplayRecoveryRequired)
+	}
+	return err
+}
+
+// challenge builds the response to a request that the server refused with err.
+func (r echoRecovery) challenge(err, want error) {
+	r.t.Helper()
+	_, handled, challengeErr := ProtectReplayRecoveryResponseForPeer(err, message.Message{}, "peer")
+	if !handled || !errors.Is(challengeErr, want) {
+		r.t.Fatalf("challenge: handled=%t, error = %v, want %v", handled, challengeErr, want)
+	}
+}
+
+// A request answered with a challenge is not run, so it must not be accepted
+// after the recovery either, also when it is newer than the request that
+// recovered the context.
+func TestEchoRecoveryRefusesChallengedRequest(t *testing.T) {
+	r := newEchoRecovery(t)
+	held, challenged, retry := r.request(true), r.request(false), r.request(true)
+	for range 2 { // a copy is challenged again
+		r.challenge(r.refuse(challenged), nil)
+	}
+	r.receive(held, nil)
+	r.receive(retry, nil)
+	r.receive(challenged, ErrReplay)
+}
+
+// A request that got no challenge can be accepted once after the recovery.
+func TestEchoRecoveryAcceptsRequestWithoutChallenge(t *testing.T) {
+	t.Run("over budget", func(t *testing.T) {
+		r := newEchoRecovery(t)
+		now := time.Unix(1_800_000_000, 0)
+		r.server.replayRecoveryNow = func() time.Time { return now }
+		for range replayRecoveryChallengeLimit {
+			r.challenge(r.refuse(r.request(false)), nil)
+		}
+		held, refused := r.request(true), r.request(false)
+		r.challenge(r.refuse(refused), ErrReplayRecoveryRateLimited)
+		r.receive(held, nil)
+		r.receive(refused, nil)
+		r.receive(refused, ErrReplay)
+	})
+	t.Run("protection failed", func(t *testing.T) {
+		r := newEchoRecovery(t)
+		held, refused := r.request(true), r.request(false)
+		err := r.refuse(refused)
+		r.server.senderSequence.exhausted = true
+		r.challenge(err, ErrSenderSequenceExhausted)
+		r.receive(held, nil)
+		r.receive(refused, nil)
+		r.receive(refused, ErrReplay)
+	})
+}
+
+// Another request completes the recovery before the challenge is built.
+func TestEchoRecoveryCompletedBeforeChallenge(t *testing.T) {
+	t.Run("by an older request", func(t *testing.T) {
+		r := newEchoRecovery(t)
+		held, challenged := r.request(true), r.request(false)
+		err := r.refuse(challenged)
+		r.receive(held, nil)
+		r.challenge(err, nil)
+		r.receive(challenged, ErrReplay)
+	})
+	t.Run("by a newer request", func(t *testing.T) {
+		r := newEchoRecovery(t)
+		challenged, newer := r.request(false), r.request(true)
+		err := r.refuse(challenged)
+		r.receive(newer, nil)
+		r.challenge(err, nil)
+		r.receive(challenged, ErrReplay)
+	})
+	t.Run("and a copy is accepted", func(t *testing.T) {
+		r := newEchoRecovery(t)
+		held, request := r.request(true), r.request(false)
+		err := r.refuse(request)
+		r.receive(held, nil)
+		r.receive(request, nil)
+		r.challenge(err, ErrReplay)
+	})
+}
+
+// A request is either challenged or accepted, also when a copy of it arrives
+// while its challenge is built.
+func TestEchoRecoveryChallengeWithConcurrentCopy(t *testing.T) {
+	for range 200 {
+		r := newEchoRecovery(t)
+		held, request := r.request(true), r.request(false)
+		err := r.refuse(request)
+		r.receive(held, nil)
+		copyErr := make(chan error, 1)
+		go func() {
+			_, _, errC := r.server.UnprotectRequest(request)
+			copyErr <- errC
+		}()
+		_, _, challengeErr := ProtectReplayRecoveryResponseForPeer(err, message.Message{}, "peer")
+		if errC := <-copyErr; (errC == nil) == (challengeErr == nil) {
+			t.Fatalf("copy error = %v, challenge error = %v, want exactly one ErrReplay", errC, challengeErr)
+		}
+	}
+}
+
 func TestProcessorLimitsReplayRecoveryChallengesPerContext(t *testing.T) {
 	client := newEchoRecoveryContext(t, []byte("client"), []byte("server"), false)
 	server := newEchoRecoveryContext(t, []byte("server"), []byte("client"), true)
