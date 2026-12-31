@@ -550,6 +550,7 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 		name     string
 		option   message.OptionID
 		value    []byte
+		repeated []byte
 		expected message.Token
 		accepted bool
 	}{
@@ -558,9 +559,13 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 		{name: "first block", option: message.Block2, value: []byte{0x0a}},
 		{name: "last block", option: message.Block2, value: []byte{0x12}},
 		{name: "invalid block", option: message.Block2, value: []byte{1, 2, 3, 4}},
+		{name: "block option too long", option: message.Block2, value: []byte{0, 0, 0, 0}},
+		{name: "repeated block option", option: message.Block2, value: []byte{0x02}, repeated: []byte{0x0a}},
 		{name: "whole with Q-Block2", option: message.QBlock2, value: []byte{0x02}, accepted: true},
 		{name: "first Q-Block2 block", option: message.QBlock2, value: []byte{0x0a}},
 		{name: "last Q-Block2 block", option: message.QBlock2, value: []byte{0x12}},
+		{name: "Q-Block option too long", option: message.QBlock2, value: []byte{0, 0, 0, 0}},
+		{name: "repeated Q-Block option", option: message.QBlock2, value: []byte{0x02}, repeated: []byte{0x0a}},
 	} {
 		for _, outer := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%v, outer %v", test.name, outer), func(t *testing.T) {
@@ -575,6 +580,9 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 				before := session.writtenCount()
 				resp := newPlaintextResponse(cc, codes.Content, token)
 				resp.SetOptionBytes(test.option, test.value)
+				if test.repeated != nil {
+					resp.AddOptionBytes(test.option, test.repeated)
+				}
 				require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
 				cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
 				require.Equal(t, before, session.writtenCount())

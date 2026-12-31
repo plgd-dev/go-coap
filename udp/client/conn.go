@@ -2151,16 +2151,23 @@ func (cc *Conn) handlePlaintextResponse(w *responsewriter.ResponseWriter[*Conn],
 }
 
 // isPartOfResponse reports whether m is one block of several of a response, or
-// has a block option that cannot be decoded.
+// has a block option that is invalid or repeated.
 func isPartOfResponse(m *pool.Message) bool {
 	for id, decode := range map[message.OptionID]func(uint32) (blockwise.SZX, int64, bool, error){
 		message.Block2:  blockwise.DecodeBlockOption,
 		message.QBlock2: blockwise.DecodeQBlockOption,
 	} {
-		value, err := m.GetOptionUint32(id)
+		first, last, err := m.Options().Find(id)
 		if err != nil {
 			// There is no such option.
 			continue
+		}
+		if last-first != 1 || !message.VerifyOptLen(id, len(m.Options()[first].Value)) {
+			return true
+		}
+		value, err := m.GetOptionUint32(id)
+		if err != nil {
+			return true
 		}
 		if _, num, more, err := decode(value); err != nil || num != 0 || more {
 			return true
