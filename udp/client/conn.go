@@ -3354,7 +3354,8 @@ func (cc *Conn) checkResponseCache(id int32, req *pool.Message, w *responsewrite
 // tells only by a lookup; a failed lookup is not a duplicate, and does not
 // close the connection, as nothing would be sent anyway. A CON message, request
 // or not, is looked up to be answered from the cache, so a failed lookup for
-// it closes the connection (see checkResponseCache).
+// it closes the connection, except when only the option limit made it fail
+// (see handleRequest).
 func (cc *Conn) dropNonConfirmableNonRequestDuplicate(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) bool {
 	if cc.tracksResponses() || !cc.hasCachedResponse(req.MessageID()) {
 		return false
@@ -3762,7 +3763,13 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 		defer l.Unlock()
 	}
 
-	if ok, err := cc.checkResponseCache(received.id, req, w); err != nil {
+	if ok, err := cc.checkResponseCache(received.id, req, w); errors.Is(err, message.ErrTooManyOptions) {
+		// A custom cache can hold a response with more options than
+		// UnmarshalWithDecoder accepts. So req is a duplicate, but its response
+		// cannot be repeated.
+		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+		received.mark.duplicate = true
+	} else if err != nil {
 		cc.closeConnection()
 		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
 		return

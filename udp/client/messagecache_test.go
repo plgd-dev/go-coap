@@ -14,6 +14,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
+	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -632,4 +634,61 @@ func TestConnQueuedDuplicateOfCachedEmptyAckAcknowledged(t *testing.T) {
 	require.Equal(t, codes.Empty, ack.Code())
 	require.Equal(t, message.Acknowledgement, ack.Type())
 	require.Equal(t, int32(1), ack.MessageID())
+}
+
+// A response may have more options than a received message. A duplicate of its
+// request keeps the connection open and is not processed again: the default
+// cache repeats the response, a custom cache that cannot load it leaves the
+// duplicate unanswered.
+func TestConnDuplicateOfResponseOverDecodedOptionLimit(t *testing.T) {
+	relayed := make(message.Options, message.MaxDecodedOptions)
+	for i := range relayed {
+		relayed[i].ID = message.LocationQuery
+	}
+	for _, tc := range []struct {
+		name    string
+		cache   func() MessageCache
+		written int
+	}{
+		{name: "default-cache", cache: func() MessageCache { return newMessageCache() }, written: 2},
+		{name: "custom-cache", cache: func() MessageCache { return newMapResponseCache() }, written: 1},
+	} {
+		for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+			t.Run(tc.name+"/"+typ.String(), func(t *testing.T) {
+				var handlerCalls atomic.Int32
+				completed := make(chan struct{}, 1)
+				cfg := DefaultConfig
+				cfg.Errors = func(error) {}
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					handlerCalls.Add(1)
+					// The body adds Content-Format, the one option too many.
+					assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, bytes.NewReader([]byte("ok")), relayed...))
+				}
+				cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+					cc.ProcessReceivedMessageWithHandler(req, handler)
+					completed <- struct{}{}
+				}
+				cc, session := newCustomCacheConn(t, &cfg, tc.cache())
+
+				processAndWait(t, cc, completed, marshalPOST(t, typ, 1))
+				processAndWait(t, cc, completed, marshalPOST(t, typ, 1))
+				require.NoError(t, cc.Context().Err(), "the duplicate closed the connection")
+				require.Equal(t, int32(1), handlerCalls.Load(), "the duplicate reached the handler")
+				require.Equal(t, tc.written, session.writtenCount())
+				first, last := session.firstWritten(), session.lastWritten()
+				require.Len(t, first.Options(), message.MaxDecodedOptions+1)
+				require.Equal(t, first.String(), last.String())
+				require.Equal(t, first.Options(), last.Options())
+				body, err := last.ReadBody()
+				require.NoError(t, err)
+				require.Equal(t, []byte("ok"), body)
+
+				// An Empty ACK is still sent for a CON response with the same Message ID.
+				processAndWait(t, cc, completed, marshalNonRequest(t, message.Confirmable, codes.Content, 1))
+				require.NoError(t, cc.Context().Err())
+				require.Equal(t, tc.written+1, session.writtenCount())
+				requireEmptyAck(t, session.lastWritten(), 1)
+			})
+		}
+	}
 }

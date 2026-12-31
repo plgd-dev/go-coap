@@ -470,7 +470,10 @@ verified. A response stored under a key that is in use is to take the place of
 the earlier one. To recognise a non-confirmable message that is not a request
 but reuses the Message ID of a request, the connection looks up such a custom
 cache for every one of them, such as every non-confirmable notification and
-Q-Block2 block.
+Q-Block2 block. When its lookup
+fails with `message.ErrTooManyOptions`, as `UnmarshalWithDecoder` does for a
+response with more than 1024 options, the connection stays open and the
+duplicate is not answered. The default cache repeats such a response.
 
 ## Interface selection
 

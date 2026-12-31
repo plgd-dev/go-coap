@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"math"
 	"strconv"
 	"sync"
@@ -62,6 +63,7 @@ type responseTracker interface {
 type messageCacheEntry struct {
 	key        string
 	data       []byte
+	options    int // number of options in data
 	expires    time.Time
 	order      uint64
 	emptyAck   bool
@@ -114,17 +116,23 @@ func isExpired(expires, now time.Time) bool {
 func (m *messageCache) Load(key string, msg *pool.Message) (bool, error) {
 	m.mu.Lock()
 	var data []byte
+	var options int
 	if entry, ok := m.entries[key]; ok && !isExpired(entry.expires, time.Now()) {
-		data = entry.data
+		data, options = entry.data, entry.options
 	}
 	m.mu.Unlock()
 	// data is never modified after Store, so it is unmarshaled without the lock.
 	if len(data) == 0 {
 		return false, nil
 	}
-	if _, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, data); err != nil {
+	// msg.UnmarshalWithDecoder refuses more than message.MaxDecodedOptions
+	// options. That limit is for received messages, and data was encoded by this
+	// endpoint. msg refers to a copy of data.
+	cached := message.Message{Options: make(message.Options, 0, options)}
+	if _, err := coder.DefaultCoder.Decode(bytes.Clone(data), &cached); err != nil {
 		return false, err
 	}
+	setMessagePreservingControlMessage(msg, cached)
 	return true, nil
 }
 
@@ -170,7 +178,7 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 	copy(cacheMsg, marshaledResp)
 	// Insert first: the response of a late store may itself be the one that
 	// expires first, and then it is the one evicted.
-	m.insert(&messageCacheEntry{key: key, data: cacheMsg, expires: expires, order: order, emptyAck: emptyAck})
+	m.insert(&messageCacheEntry{key: key, data: cacheMsg, options: len(msg.Options()), expires: expires, order: order, emptyAck: emptyAck})
 	for uint64(len(m.entries)) > uint64(m.maxEntries) {
 		evicted := m.front
 		m.remove(evicted)
