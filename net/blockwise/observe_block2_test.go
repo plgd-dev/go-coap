@@ -122,8 +122,12 @@ func (c *observeBlock2Client) requireDelivered(i int, observe uint32, body []byt
 // receive hands resp to the client and returns the request it sends in reply,
 // or nil.
 func (c *observeBlock2Client) receive(resp *pool.Message) *pool.Message {
+	return c.receiveWithMaxSZX(resp, SZX16)
+}
+
+func (c *observeBlock2Client) receiveWithMaxSZX(resp *pool.Message, maxSZX SZX) *pool.Message {
 	w := responsewriter.New(c.bw.cc.AcquireMessage(context.Background()), c.bw.cc)
-	c.handled = c.bw.HandleWithResult(w, resp, SZX16, 1024, c.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+	c.handled = c.bw.HandleWithResult(w, resp, maxSZX, 1024, c.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		c.delivered = append(c.delivered, r)
 	})
 	req := w.Message()
@@ -334,6 +338,26 @@ func TestObserveBlock2FetchContinuationIsNotRestarted(t *testing.T) {
 			c.requireDelivered(0, 8, body)
 		})
 	}
+
+	t.Run("larger block", func(t *testing.T) {
+		c := newObserveBlock2Client(t, codes.FETCH, token, body)
+		var errs []error
+		c.bw.errors = func(err error) { errs = append(errs, err) }
+		req := c.receive(c.block(token, 0, 7))
+		large := c.blockWithoutObserve(req.Token(), 1)
+		value, err := EncodeBlockOption(SZX64, 1, true)
+		require.NoError(t, err)
+		large.SetOptionUint32(message.Block2, value)
+		large.SetBody(bytes.NewReader(make([]byte, 64)))
+		require.Nil(t, c.receiveWithMaxSZX(large, SZX64))
+		for num := int64(1); num < 3; num++ {
+			c.receive(c.blockWithoutObserve(req.Token(), num))
+		}
+		require.Len(t, errs, 1)
+		require.ErrorIs(t, errs[0], ErrRequestEntityIncomplete)
+		require.Len(t, c.delivered, 1, "the transfer goes on")
+		c.requireDelivered(0, 7, body)
+	})
 
 	t.Run("empty first block", func(t *testing.T) {
 		c := newObserveBlock2Client(t, codes.FETCH, token, body)

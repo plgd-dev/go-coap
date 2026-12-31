@@ -8067,15 +8067,29 @@ func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock, err error) {
 	if block.continuation == nil {
 		return
 	}
-	sending := b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
+	sending := b.dropContinuation(block)
 	if sending == nil {
 		return
 	}
-	b.deleteReceivedMessage(block.exchangeKey)
 	sending.failWait(err)
 	if b.debug != nil {
 		b.debugf("blockwise: end continuation token=%x of observation token=%x: its transfer was rejected", block.token, block.continuation.token)
 	}
+}
+
+// dropContinuation ends the continuation that block answers, if any, and its
+// transfer. It returns the entry of the continuation, or nil when there is none
+// or another reply ended it. The caller tells the registration that waits for
+// the response that it will not be fetched (see observeContinuation.endFetch).
+func (b *BlockWise[C]) dropContinuation(block receivedBlock) *sendingMessage {
+	if block.continuation == nil {
+		return nil
+	}
+	sending := b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
+	if sending != nil {
+		b.deleteReceivedMessage(block.exchangeKey)
+	}
+	return sending
 }
 
 func (b *BlockWise[C]) validateCachedReceivedBlock(
@@ -8294,18 +8308,26 @@ func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, mg *message
 // (see isRestartableBlock2Request).
 //
 // A block 0 that is not a full block though more follow, and any block of a
-// continuation, end the wait for the response or the continuation. Another
+// continuation whose transfer was lost, end the wait for the response or the
+// continuation. Only the former does not end the wait when OSCORE has yet to
+// verify it, as the authentic response may still come. Another
 // block may be a late copy of one of a response that was already delivered: it
 // is dropped without an error, which would reject a confirmable block with RST.
 func (b *BlockWise[C]) refuseBlock2Restart(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
 	err := fmt.Errorf("%w: not asking again for block 0 of the response to %v", ErrRequestEntityIncomplete, sentRequest.Code())
-	if block.num == 0 && isUnverifiedBlock(r, sentRequest) {
+	// A full block 0 while a transfer waits for its next block is only of a
+	// larger size than that one, and is dropped as any other such block.
+	incomplete := block.num == 0 && (payloadSize == 0 || checkFullBlock(r, block.reqSzx) != nil)
+	if incomplete && isUnverifiedBlock(r, sentRequest) {
+		if sending := b.dropContinuation(block); sending != nil {
+			sending.continuationOf.endFetch()
+		}
 		return err
 	}
-	if block.num == 0 || block.continuation != nil {
+	if incomplete || block.continuation != nil && payloadSize == 0 {
 		b.rejectBlock2Transfer(r, block, sentRequest, err)
 	}
-	if block.num == 0 {
+	if incomplete {
 		return err
 	}
 	if mg != nil && payloadSize == 0 {
