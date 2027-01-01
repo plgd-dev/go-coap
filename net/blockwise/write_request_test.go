@@ -165,17 +165,29 @@ func startWrittenUpload(ctx context.Context, t *testing.T, szx SZX, size int) wr
 // application got the response.
 func (u writtenUpload) respond(t *testing.T, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
 	t.Helper()
-	return u.respondWithin(t, SZX1024, uint32(SZX1024.Size()), code, opts...)
+	return u.respondWithType(t, message.Acknowledgement, code, opts...)
+}
+
+// respondWithType is respond with a response of type typ: a separate response
+// is not an ACK (RFC 7252 section 5.2.2).
+func (u writtenUpload) respondWithType(t *testing.T, typ message.Type, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
+	t.Helper()
+	return u.receiveResponse(t, typ, SZX1024, uint32(SZX1024.Size()), code, opts...)
 }
 
 // respondWithin is respond with the block and message size of the connection.
 func (u writtenUpload) respondWithin(t *testing.T, maxSZX SZX, maxMessageSize uint32, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
 	t.Helper()
+	return u.receiveResponse(t, message.Acknowledgement, maxSZX, maxMessageSize, code, opts...)
+}
+
+func (u writtenUpload) receiveResponse(t *testing.T, typ message.Type, maxSZX SZX, maxMessageSize uint32, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
+	t.Helper()
 	resp := u.sender.cc.AcquireMessage(context.Background())
 	defer u.sender.cc.ReleaseMessage(resp)
 	resp.SetCode(code)
 	resp.SetToken(u.token)
-	resp.SetType(message.Acknowledgement)
+	resp.SetType(typ)
 	for _, opt := range opts {
 		resp.AddOptionBytes(opt.ID, opt.Value)
 	}
@@ -283,9 +295,9 @@ func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 	}
 	require.Equal(t, want, got)
 
-	// A repeated acknowledgement, e.g. after the block was lost, gets it
-	// again.
-	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 0, true))
+	// A repeated acknowledgement in a separate response, e.g. after the block
+	// was lost, gets it again.
+	next, _ = u.respondWithType(t, message.Confirmable, codes.Continue, block1Option(t, SZX32, 0, true))
 	require.NotNil(t, next)
 	szx, num, _ = decodedBlock1(t, next)
 	require.Equal(t, SZX32, szx)
@@ -298,7 +310,7 @@ func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 	require.NotNil(t, next)
 	_, num, _ = decodedBlock1(t, next)
 	require.Equal(t, int64(5), num)
-	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 4, true))
+	next, _ = u.respondWithType(t, message.Confirmable, codes.Continue, block1Option(t, SZX32, 4, true))
 	require.NotNil(t, next)
 	_, num, _ = decodedBlock1(t, next)
 	require.Equal(t, int64(5), num)
@@ -888,7 +900,7 @@ func TestWriteMessageKeepsTransferUntilFinalResponse(t *testing.T) {
 				require.NotNil(t, next)
 			}
 			require.True(t, u.stored(), "the transfer must stay until the final response")
-			next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 2, true))
+			next, _ := u.respondWithType(t, message.Confirmable, codes.Continue, block1Option(t, SZX16, 2, true))
 			require.NotNil(t, next, "the lost last block must be sent again")
 			_, num, more := decodedBlock1(t, next)
 			require.Equal(t, int64(3), num)
@@ -916,7 +928,7 @@ func TestUploadResendsLastBlockOnSmallerRepeatedAcknowledgement(t *testing.T) {
 			block1Option(t, SZX32, 0, true), // numbered in the size sent
 			block1Option(t, SZX32, 3, true), // by its last unit of 32 bytes
 		} {
-			next, _ = u.respond(t, codes.Continue, ack)
+			next, _ = u.respondWithType(t, message.NonConfirmable, codes.Continue, ack)
 			require.NotNil(t, next, "the last block must be sent again")
 			szx, num, _ := decodedBlock1(t, next)
 			require.Equal(t, SZX32, szx)
@@ -924,6 +936,27 @@ func TestUploadResendsLastBlockOnSmallerRepeatedAcknowledgement(t *testing.T) {
 			got, err := next.ReadBody()
 			require.NoError(t, err)
 			require.Equal(t, byte(128), got[0])
+		}
+	})
+}
+
+// A duplicate ACK message, which matches no outstanding message, sends
+// nothing, also with a 2.xx response of a peer that processes the blocks one
+// by one: the block after the one it acknowledges is Confirmable, so the
+// transport retransmits it. The next ACK continues the upload.
+func TestUploadIgnoresDuplicateACK(t *testing.T) {
+	uploadWith(t, SZX128, 600, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+		for num := range int64(4) {
+			ack := block1Option(t, SZX128, num, true)
+			next, _ := u.respond(t, codes.Continue, ack)
+			require.NotNil(t, next)
+			_, got, _ := decodedBlock1(t, next)
+			require.Equal(t, num+1, got)
+			for _, code := range []codes.Code{codes.Continue, codes.Changed} {
+				next, handled := u.respond(t, code, ack)
+				require.Nil(t, next, "a duplicate ACK must not send block %d again", num+1)
+				require.False(t, handled)
+			}
 		}
 	})
 }

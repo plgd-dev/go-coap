@@ -185,16 +185,28 @@ func TestBlock2ContinuationsOfUploadAreBounded(t *testing.T) {
 	injectEmptyAck(t, h, block0)
 	releaseSlot := takeOutstandingSlot(t, h.cc)
 
+	// Separate responses: a copy of an ACK makes no request.
+	respond := func(code codes.Code, more bool) {
+		m := pool.NewMessage(context.Background())
+		m.SetType(message.NonConfirmable)
+		m.SetMessageID(h.cc.GetMessageID())
+		m.SetToken(block0.Token())
+		m.SetCode(code)
+		block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, more)
+		require.NoError(t, err)
+		m.SetOptionUint32(message.Block1, block)
+		processMessage(t, h.cc, m)
+		waitProcessed(t, h)
+	}
 	before := runtime.NumGoroutine()
 	for range 200 {
-		h.injectAck(t, block0, codes.Continue, 0, true)
-		waitProcessed(t, h)
+		respond(codes.Continue, true)
 	}
 	require.Less(t, runtime.NumGoroutine()-before, 50)
 	require.Equal(t, 1, queuedBlock2Continuations(h.cc))
 
 	// A final response is the end of the upload.
-	h.injectAck(t, block0, codes.RequestEntityTooLarge, 0, false)
+	respond(codes.RequestEntityTooLarge, false)
 	<-putDone
 	releaseSlot()
 	injectEmptyAck(t, h, receiveWrite(t, h))
