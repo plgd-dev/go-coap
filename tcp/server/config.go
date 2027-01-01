@@ -81,6 +81,13 @@ type Config struct {
 	// limit. At the limit the server accepts no connection until one closes,
 	// and with TLS a connection counts only after its handshake.
 	MaxConnections uint32
+	// MaxConnectionsPerHost limits the connections of one remote host, that is
+	// one IP address, served at once; zero, the default, means no limit. A new
+	// connection of a host at its limit is closed as soon as it is accepted,
+	// with TLS before its handshake. With TLS a connection counts only after
+	// its handshake, so one whose host reaches the limit meanwhile is closed
+	// after it.
+	MaxConnectionsPerHost uint32
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	// On TCP and TLS it bounds waiting for other writes and for the TLS
 	// handshake, and then the write of the message from its start, so one
@@ -91,6 +98,11 @@ type Config struct {
 // serveConfig configures the checks of the expirations of the connections
 // and the accept loop of Serve, which adds what the server itself provides.
 func (cfg *Config) serveConfig() connserver.ServeConfig {
-	limits := acceptloop.Limits{MaxPendingHandshakes: cfg.MaxPendingHandshakes, HandshakeTimeout: cfg.HandshakeTimeout, MaxConnections: cfg.MaxConnections}
+	limits := acceptloop.Limits{
+		MaxPendingHandshakes:  cfg.MaxPendingHandshakes,
+		HandshakeTimeout:      cfg.HandshakeTimeout,
+		MaxConnections:        cfg.MaxConnections,
+		MaxConnectionsPerHost: cfg.MaxConnectionsPerHost,
+	}
 	return connserver.ServeConfig{PeriodicRunner: cfg.PeriodicRunner, Errors: cfg.Errors, Limits: limits}
 }

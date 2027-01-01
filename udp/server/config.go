@@ -272,6 +272,15 @@ type Config struct {
 	// inactivity monitor or keepalive whose callback does not close the
 	// connection keeps it counted.
 	MaxConnections uint32
+	// MaxConnectionsPerHost limits the connections the server holds of one
+	// remote host, that is one IP address, whatever its ports, a link-local one
+	// per interface where that is known; zero, the default, means no limit.
+	// Connections count as for MaxConnections, those created by NewConn
+	// included. No connection is created for a host at its limit, and none is
+	// evicted to make room for one. Plain UDP does not verify source addresses,
+	// so a sender that forges the address of a host can use up its slots; see
+	// docs/udp/udp.md.
+	MaxConnectionsPerHost uint32
 	// ResponseMessageCacheMaxEntries limits the responses retained per
 	// connection to answer duplicate requests (RFC 7252 §4.5). Zero selects
 	// the default limit of 1024: unlike MaxPendingMessages and

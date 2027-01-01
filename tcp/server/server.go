@@ -48,6 +48,11 @@ var ErrServerClosed = coapNet.ErrServerClosed
 // because it serves MaxConnections connections already.
 var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
 
+// ErrMaxConnectionsPerHostReached is reported when the server refuses a
+// connection because it serves MaxConnectionsPerHost connections of the same
+// remote host already.
+var ErrMaxConnectionsPerHostReached = coapNet.ErrMaxConnectionsPerHostReached
+
 type Server struct {
 	// core serves the listener once and closes it.
 	core   connserver.Server

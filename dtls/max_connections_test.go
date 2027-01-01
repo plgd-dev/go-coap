@@ -104,3 +104,59 @@ func TestServerMaxConnectionsListenerClosedWhileFull(t *testing.T) {
 		t.Fatal("Serve did not return after the listener of a full server was closed")
 	}
 }
+
+// At the limit per host the server closes a new connection of the host before
+// its handshake: the client retransmits its handshake and is served once a
+// connection of the host has closed.
+func TestServerMaxConnectionsPerHost(t *testing.T) {
+	serverCfg, clientCfg, _, err := createDTLSConfig()
+	require.NoError(t, err)
+	listener, err := coapNet.NewDTLSListener("udp4", "127.0.0.1:0", serverCfg)
+	require.NoError(t, err)
+	defer listener.Close()
+	refused := make(chan error, 16)
+	s := dtls.NewServer(
+		options.WithMaxConnectionsPerHost(1),
+		options.WithErrors(func(err error) {
+			if errors.Is(err, server.ErrMaxConnectionsPerHostReached) {
+				select {
+				case refused <- err:
+				default:
+				}
+			}
+		}),
+	)
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	defer func() {
+		s.Stop()
+		require.NoError(t, <-served)
+	}()
+	addr := listener.Addr().String()
+
+	first, err := dtls.Dial(addr, clientCfg)
+	require.NoError(t, err)
+	require.NoError(t, pingWithin(first, 5*time.Second))
+
+	second, err := dtls.Dial(addr, clientCfg)
+	require.NoError(t, err)
+	defer second.Close()
+	pinged := make(chan error, 1)
+	go func() { pinged <- pingWithin(second, 15*time.Second) }()
+	select {
+	case refusal := <-refused:
+		require.ErrorIs(t, refusal, server.ErrMaxConnectionsPerHostReached)
+	case err := <-pinged:
+		t.Fatalf("a second connection of the host was served: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refusal was not reported")
+	}
+
+	require.NoError(t, first.Close())
+	select {
+	case err := <-pinged:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the waiting client was not served once a slot was freed")
+	}
+}
