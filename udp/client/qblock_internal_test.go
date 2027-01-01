@@ -304,7 +304,7 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 	}
 	// protected marks msg as an OSCORE message, as enqueueCopy does.
 	protected := func(msg *pool.Message) *pool.Message {
-		msg.SetContext(context.WithValue(msg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+		msg.SetContext(context.WithValue(msg.Context(), oscoreResponseAlreadyProcessedContextKey{}, &Conn{}))
 		return msg
 	}
 	authenticated := func(observe uint32, sequence uint64) *pool.Message {
@@ -627,7 +627,7 @@ func TestQBlockRouteOverflowKeepsTheOSCOREMarkOfACopy(t *testing.T) {
 	route, reported := newOverflowRoute(1)
 	oscoreNotification := func(observe uint32) *pool.Message {
 		msg := overflowNotification(observe)
-		msg.SetContext(context.WithValue(msg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+		msg.SetContext(context.WithValue(msg.Context(), oscoreResponseAlreadyProcessedContextKey{}, &Conn{}))
 		return msg
 	}
 	authenticated := oscoreNotification(5)
@@ -2332,7 +2332,7 @@ func TestQBlockObservationRouteLegacyBlock2OuterBlockwise(t *testing.T) {
 			defer route.Close()
 			ctx := context.Background()
 			if tc.processed {
-				ctx = context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, true)
+				ctx = context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, &Conn{})
 			}
 			msg := pool.NewMessage(ctx)
 			msg.SetCode(codes.Content)

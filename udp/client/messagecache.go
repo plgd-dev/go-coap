@@ -16,6 +16,8 @@ type MessageCache interface {
 	Load(key string, msg *pool.Message) (bool, error)
 	// Store must retain an independent representation; the message may be released
 	// or reused as soon as Store returns.
+	// It may be called with a lock of the connection held, so it must not call
+	// methods of the connection, nor wait for anything that does.
 	Store(key string, msg *pool.Message) error
 	CheckExpirations(time.Time)
 }
@@ -49,14 +51,17 @@ func isEmptyAckState(state responseState) bool {
 type responseTracker interface {
 	responseState(key string, now time.Time) responseState
 	// storeReceived stores msg as Store does, but it expires ExchangeLifetime
-	// after receivedAt, the time the request was received; zero means now.
-	storeReceived(key string, msg *pool.Message, receivedAt time.Time) error
+	// after receivedAt, the time the request was received; zero means now. It
+	// takes the place of a response stored earlier with the same or a lower
+	// order, unless order is zero.
+	storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) error
 }
 
 type messageCacheEntry struct {
 	key        string
 	data       []byte
 	expires    time.Time
+	order      uint64
 	emptyAck   bool
 	prev, next *messageCacheEntry
 }
@@ -124,10 +129,10 @@ func (m *messageCache) Load(key string, msg *pool.Message) (bool, error) {
 // Store stores a message in the cache. The first response stored for a key
 // is kept until it expires.
 func (m *messageCache) Store(key string, msg *pool.Message) error {
-	return m.storeReceived(key, msg, time.Time{})
+	return m.storeReceived(key, msg, time.Time{}, 0)
 }
 
-func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt time.Time) error {
+func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) error {
 	marshaledResp, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return err
@@ -146,7 +151,7 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 		return nil
 	}
 	if entry, ok := m.entries[key]; ok {
-		if !isExpired(entry.expires, now) {
+		if !isExpired(entry.expires, now) && (order == 0 || order < entry.order) {
 			return nil
 		}
 		m.remove(entry)
@@ -156,7 +161,7 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 	copy(cacheMsg, marshaledResp)
 	// Insert first: the response of a late store may itself be the one that
 	// expires first, and then it is the one evicted.
-	m.insert(&messageCacheEntry{key: key, data: cacheMsg, expires: expires, emptyAck: emptyAck})
+	m.insert(&messageCacheEntry{key: key, data: cacheMsg, expires: expires, order: order, emptyAck: emptyAck})
 	for uint64(len(m.entries)) > uint64(m.maxEntries) {
 		evicted := m.front
 		m.remove(evicted)

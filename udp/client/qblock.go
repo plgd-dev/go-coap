@@ -626,7 +626,7 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 	if isOSCOREResponseAlreadyProcessed(msg) {
 		// Tells an OSCORE notification without a Partial IV from a plain one
 		// (see qBlockNotificationFresher).
-		copyMsg.SetContext(context.WithValue(copyMsg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+		copyMsg.SetContext(context.WithValue(copyMsg.Context(), oscoreResponseAlreadyProcessedContextKey{}, verifiedBy(msg.Context())))
 	}
 	// A piggybacked response to a deregistration is told by them (see
 	// deregistration.IsLateNotification).

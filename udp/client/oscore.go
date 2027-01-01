@@ -184,17 +184,32 @@ type udpOSCORERequest struct {
 	digest   [sha256.Size]byte
 	expires  time.Time
 	inFlight bool
+	// arrival is that of the request (see udpOSCORERequestContext).
+	arrival uint64
+	// replied is set once the reply to this request was cached. Until then the
+	// cache may hold the reply to an earlier request with its message ID.
+	replied bool
 	// acknowledged is set once an Empty ACK to the request was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
+	// rejected is set once the request, a confirmable one, was rejected with a
+	// Reset, which a copy gets again.
+	rejected bool
 }
 
 type udpOSCOREResponse struct {
 	digest  [sha256.Size]byte
 	expires time.Time
-	// acknowledged is set once an Empty ACK to the response was cached, so
-	// that a retransmission is acknowledged also after the cache evicted it.
+	// arrival numbers the response among the confirmable ones that OSCORE
+	// verified on the connection, in the order in which they arrive.
+	arrival uint64
+	// acknowledged is set once a reply to the response was cached. Only then a
+	// retransmission is acknowledged: the cache may have evicted that reply, or
+	// hold the one to an earlier response with the same message ID.
 	acknowledged bool
+	// rejected is set once the response, a confirmable one, was rejected with a
+	// Reset, which a copy gets again.
+	rejected bool
 }
 
 func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
@@ -227,14 +242,26 @@ func setMessagePreservingControlMessage(msg *pool.Message, replacement message.M
 
 type oscoreOuterBlockwiseContextKey struct{ connctx.MessageKey }
 
+// oscoreResponseAlreadyProcessedContextKey is the key of the connection that
+// verified a response in the context of it.
 type oscoreResponseAlreadyProcessedContextKey struct{ connctx.MessageKey }
+
+// udpOSCOREResponseArrivalContextKey is the key of the arrival of a response in
+// its context (see udpOSCOREResponse).
+type udpOSCOREResponseArrivalContextKey struct{ connctx.MessageKey }
 
 func isOSCOREResponseAlreadyProcessed(resp *pool.Message) bool {
 	if resp.Context() == nil {
 		return false
 	}
-	processed, _ := resp.Context().Value(oscoreResponseAlreadyProcessedContextKey{}).(bool)
-	return processed
+	return verifiedBy(resp.Context()) != nil
+}
+
+// verifiedBy returns the connection that verified the response with the context
+// ctx, or nil if none did.
+func verifiedBy(ctx context.Context) *Conn {
+	cc, _ := ctx.Value(oscoreResponseAlreadyProcessedContextKey{}).(*Conn)
+	return cc
 }
 
 func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(bool), error) {
@@ -674,7 +701,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 			oscoreRegistrationContextKey{}, exchange.registration,
 		))
 	}
-	setResponseProtection(resp, responseprotection.Verified)
+	cc.setResponseProtection(resp, responseprotection.Verified)
 	return nil
 }
 
@@ -703,9 +730,9 @@ func isOSCOREResponseDecided(resp *pool.Message) bool {
 
 // setResponseProtection records in resp how it was accepted, and in its
 // context, which a message that block-wise transfer assembles takes over.
-func setResponseProtection(resp *pool.Message, state responseprotection.State) {
+func (cc *Conn) setResponseProtection(resp *pool.Message, state responseprotection.State) {
 	resp.SetResponseProtection(state)
-	markResponseProtection(resp)
+	cc.markResponseProtection(resp)
 	// A response in outer blocks was recorded before.
 	receivedcontext.Update(resp)
 }
@@ -714,7 +741,7 @@ func setResponseProtection(resp *pool.Message, state responseprotection.State) {
 // unless it is marked so already. It is called again once resp is handled, as
 // the processor set by WithProcessReceivedMessageFunc may have replaced the
 // context.
-func markResponseProtection(resp *pool.Message) {
+func (cc *Conn) markResponseProtection(resp *pool.Message) {
 	ctx := resp.Context()
 	if ctx == nil {
 		ctx = context.Background()
@@ -722,8 +749,8 @@ func markResponseProtection(resp *pool.Message) {
 	switch state := resp.ResponseProtection(); state {
 	case responseprotection.Undecided:
 	case responseprotection.Verified:
-		if !isOSCOREResponseAlreadyProcessed(resp) {
-			resp.SetContext(context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, true))
+		if verifiedBy(ctx) != cc {
+			resp.SetContext(context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, cc))
 		}
 	case responseprotection.UnprotectedError:
 		if !oscore.IsUnprotectedError(ctx) {
@@ -750,11 +777,11 @@ func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCORE
 		return cc.acceptPlaintextResponse(resp)
 	}
 	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
-		setResponseProtection(resp, responseprotection.UnprotectedProxyError)
+		cc.setResponseProtection(resp, responseprotection.UnprotectedProxyError)
 		return nil
 	}
 	if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
-		setResponseProtection(resp, responseprotection.UnprotectedError)
+		cc.setResponseProtection(resp, responseprotection.UnprotectedError)
 		return nil
 	}
 	return oscore.ErrOSCORERequired
@@ -792,7 +819,7 @@ func (cc *Conn) acceptPlaintextResponse(resp *pool.Message) error {
 	default:
 		return errUnexpectedPlaintextResponse
 	}
-	setResponseProtection(resp, accepted)
+	cc.setResponseProtection(resp, accepted)
 	return nil
 }
 
@@ -852,15 +879,27 @@ func (cc *Conn) isTokenInUse(token message.Token) bool {
 // isMessageIDReceived reports whether a message with mid is being handled, or
 // was handled and is still known.
 func (cc *Conn) isMessageIDReceived(mid int32) bool {
-	now := time.Now()
+	return cc.isKnownMessage(mid, time.Now()) || cc.isVerifiedMessageIDReceived(mid)
+}
+
+// isKnownMessage reports whether the message id, a number that receivedMessageID
+// returned, is being handled, or its response is still known.
+func (cc *Conn) isKnownMessage(id int32, now time.Time) bool {
 	// A custom cache tells only by a lookup.
-	if cc.responseStateOf(mid, now) != responseUnknown || cc.hasCachedResponse(mid) {
+	if cc.responseStateOf(id, now) != responseUnknown || cc.hasCachedResponse(id) {
 		return true
 	}
 	cc.pendingMessagesMutex.Lock()
-	pending, ok := cc.pendingMessages[mid]
-	cc.pendingMessagesMutex.Unlock()
-	if ok && now.Before(pending.expires) {
+	defer cc.pendingMessagesMutex.Unlock()
+	pending, ok := cc.pendingMessages[id]
+	return ok && now.Before(pending.expires)
+}
+
+// isVerifiedMessageIDReceived is isMessageIDReceived for the messages that
+// OSCORE verified.
+func (cc *Conn) isVerifiedMessageIDReceived(mid int32) bool {
+	now := time.Now()
+	if cc.isKnownMessage(verifiedMessageID(mid), now) || cc.isKnownMessage(verifiedResponseID(mid), now) {
 		return true
 	}
 	cc.oscoreMu.Lock()
@@ -1018,15 +1057,22 @@ func qBlockResponseHasMore(options message.Options) bool {
 }
 
 func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte) (bool, error) {
+	return cc.processOSCORERequest(req, datagram, verifiedMessageID(req.MessageID()))
+}
+
+// processOSCORERequest is processIncomingOSCORERequest for a request whose
+// copies are recognized by the number id (see receivedMessageID).
+func (cc *Conn) processOSCORERequest(req *pool.Message, datagram []byte, id int32) (bool, error) {
 	if cc.oscoreProcessor == nil ||
 		!req.HasOption(message.OSCORE) && !codes.IsRequestClassCode(req.Code()) {
 		return false, nil
 	}
 	digest := sha256.Sum256(datagram)
+	arrival := cc.oscoreRequestArrivals.Add(1)
 	protected := req.HasOption(message.OSCORE)
 	processed := false
 	if protected {
-		handled, err := cc.beginOSCORERequest(req, digest)
+		handled, err := cc.beginOSCORERequest(req, digest, arrival)
 		if handled || err != nil {
 			return handled, err
 		}
@@ -1041,7 +1087,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	}
 	plaintext, securityContext, exchange, err := cc.oscoreProcessor.ProcessIncomingRequest(outer)
 	if err != nil {
-		responded, responseErr := cc.respondToOSCOREProcessingError(req, err)
+		responded, responseErr := cc.respondToOSCOREProcessingError(req, id, err)
 		if responded {
 			_, isEchoChallenge := oscore.ReplayRecoveryEcho(err)
 			processed = responseErr == nil && isEchoChallenge &&
@@ -1055,7 +1101,6 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	if securityContext != nil {
 		processed = protected
 		requestInfo = securityContext.RequestInfo()
-		arrival := cc.oscoreRequestArrivals.Add(1)
 		ctx := observationidentity.WithRequestArrival(req.Context(), arrival)
 		binding := udpOSCORERequestContext{
 			context:  securityContext,
@@ -1076,7 +1121,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 			code:    plaintext.Code,
 			options: oscore.CloneOptions(plaintext.Options),
 			payload: observationidentity.NewPayload(plaintext),
-			arrival: cc.oscoreRequestArrivals.Add(1),
+			arrival: arrival,
 			conn:    cc,
 			token:   oscore.ExchangeTrackerKey(req.Token()),
 		}))
@@ -1100,7 +1145,7 @@ func (cc *Conn) lostReceivedContext(ctx context.Context, req *pool.Message) bool
 	return req.ReceivedContext() == nil
 }
 
-func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) (bool, error) {
+func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte, arrival uint64) (bool, error) {
 	cc.oscoreMu.Lock()
 	cached, exists := cc.oscoreRequests[req.MessageID()]
 	if exists && !cached.inFlight && !time.Now().Before(cached.expires) {
@@ -1112,6 +1157,7 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 			digest:   digest,
 			expires:  time.Now().Add(ExchangeLifetime),
 			inFlight: true,
+			arrival:  arrival,
 		}
 		cc.oscoreMu.Unlock()
 		return false, nil
@@ -1122,6 +1168,12 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 			oscore.ErrInvalidOSCOREMessage)
 	}
 	if cached.inFlight {
+		return true, nil
+	}
+	if cached.rejected {
+		return true, cc.repeatReset(req)
+	}
+	if !cached.replied {
 		return true, nil
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
@@ -1141,7 +1193,9 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 	}
 }
 
-func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (bool, error) {
+// respondToOSCOREProcessingError answers req, whose copies are recognized by the
+// number id, if processingErr is to be reported to the peer.
+func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, id int32, processingErr error) (bool, error) {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery) {
 		return false, nil
@@ -1154,7 +1208,7 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 		return true, err
 	}
 	if handled {
-		return true, cc.sendOSCOREProcessingErrorResponse(req, resp, true)
+		return true, cc.sendOSCOREProcessingErrorResponse(req, id, resp, true)
 	}
 	resp.SetCode(oscore.ProcessingErrorCode(processingErr))
 	resp.SetType(responseType)
@@ -1163,7 +1217,7 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 	if err := setReplayRecoveryEcho(processingErr, resp); err != nil {
 		return true, err
 	}
-	if err := cc.sendOSCOREProcessingErrorResponse(req, resp, false); err != nil {
+	if err := cc.sendOSCOREProcessingErrorResponse(req, id, resp, false); err != nil {
 		return true, err
 	}
 	return true, nil
@@ -1225,10 +1279,10 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 	return nil
 }
 
-func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected bool) error {
+func (cc *Conn) sendOSCOREProcessingErrorResponse(req *pool.Message, id int32, resp *pool.Message, protected bool) error {
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	if protected && req.Type() == message.Confirmable {
-		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
+		if err := cc.addProcessingErrorResponseToCache(id, resp); err != nil {
 			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
 		}
 	}
@@ -1244,11 +1298,13 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 // retransmitOSCOREResponse answers a retransmitted protected request with its
 // cached response. If the bounded cache has evicted it, a confirmable request
 // whose Empty ACK was cached (acknowledged) is acknowledged again with an Empty
-// ACK built anew (RFC 7252 §4.5); the handler is not invoked again.
+// ACK built anew (RFC 7252 §4.5); the handler is not invoked again. The
+// response to another request with its message ID, which OSCORE does not
+// protect, is never sent for it (see verifiedMessageID).
 func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
-	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
+	ok, err := cc.getResponseFromCache(verifiedMessageID(req.MessageID()), resp)
 	if err != nil {
 		return fmt.Errorf("load cached OSCORE response: %w", err)
 	}
@@ -1258,10 +1314,11 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) e
 		}
 		resp.SetCode(codes.Empty)
 	}
-	resp.SetMessageID(req.MessageID())
 	if req.Type() == message.Confirmable {
 		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(req.MessageID())
 	} else {
+		// It keeps its own message ID, as in repeatCachedResponse.
 		resp.SetType(message.NonConfirmable)
 	}
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))

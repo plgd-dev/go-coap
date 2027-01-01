@@ -289,11 +289,11 @@ type Config struct {
 	// connection to answer duplicate requests (RFC 7252 §4.5). Zero selects
 	// the default limit of 1024: unlike MaxPendingMessages and
 	// MaxConnections, zero neither disables the cache nor removes the
-	// limit. The cache is keyed by 16-bit message ID, so 65536 or more never
-	// evicts. When full, the response that expires first is evicted and its
-	// message ID remembered for most of its lifetime, so a late duplicate
-	// is not processed again. The limit counts responses, not bytes; see
-	// docs/udp/udp.md.
+	// limit. The cache is keyed by 16-bit message ID, so 65536 or more (196608
+	// with OSCORE) never evicts. When full, the response that expires first is
+	// evicted and its message ID remembered for most of its lifetime, so a late
+	// duplicate is not processed again. The limit counts responses, not bytes;
+	// see docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
 	// LegacyACKBlock2Continuation is off by default; see
 	// options.WithLegacyACKBlock2Continuation.

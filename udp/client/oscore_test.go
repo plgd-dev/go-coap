@@ -2097,6 +2097,11 @@ func TestDuplicateOSCOREReplayRecoveryChallengeRetransmitsCachedResponse(t *test
 	cc := NewConnWithOpts(session, &cfg)
 	defer cc.Close()
 
+	// The cache still holds the response to an earlier request.
+	earlier := cc.AcquireMessage(context.Background())
+	earlier.SetMessage(message.Message{Code: codes.Content, Type: message.Acknowledgement, MessageID: mid})
+	require.NoError(t, cc.addResponseToCache(verifiedMessageID(mid), earlier))
+	cc.ReleaseMessage(earlier)
 	for range 2 {
 		request := cc.AcquireMessage(context.Background())
 		request.SetMessage(protected)
@@ -2286,7 +2291,7 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	cc := NewConnWithOpts(session, &cfg)
 	cachedResponse := cc.AcquireMessage(context.Background())
 	cachedResponse.SetMessage(response)
-	require.NoError(t, cc.addResponseToCache(mid, cachedResponse))
+	require.NoError(t, cc.addResponseToCache(verifiedMessageID(mid), cachedResponse))
 	cc.ReleaseMessage(cachedResponse)
 
 	retransmittedRequest := cc.AcquireMessage(context.Background())
@@ -2582,18 +2587,19 @@ func TestDuplicateOSCOREConfirmableResponseIsAcknowledged(t *testing.T) {
 		exchange: exchange,
 		observe:  true,
 	}
-	ack := cc.AcquireMessage(context.Background())
-	ack.SetCode(codes.Empty)
-	ack.SetType(message.Acknowledgement)
-	ack.SetMessageID(mid)
-	require.NoError(t, cc.addResponseToCache(mid, ack))
-	cc.ReleaseMessage(ack)
-
 	first := cc.AcquireMessage(context.Background())
 	first.SetMessage(notification)
 	require.False(t, cc.processIncomingOSCOREMessage(first, datagram),
 		"the first protected notification must continue to normal processing")
+	received := cc.receiptOf(first)
 	cc.ReleaseMessage(first)
+
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(mid)
+	require.NoError(t, cc.addOrderedResponseToCache(received.id, received.arrival, ack))
+	cc.ReleaseMessage(ack)
 
 	duplicate := cc.AcquireMessage(context.Background())
 	duplicate.SetMessage(notification)
@@ -2696,7 +2702,7 @@ func TestProtectedRequestCachesProtectedResponseForRetransmission(t *testing.T) 
 	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
 
 	cachedResponse := cc.AcquireMessage(context.Background())
-	ok, err := cc.getResponseFromCache(mid, cachedResponse)
+	ok, err := cc.getResponseFromCache(verifiedMessageID(mid), cachedResponse)
 	require.NoError(t, err)
 	require.True(t, ok, "the protected response should be cached")
 	require.True(t, cachedResponse.HasOption(message.OSCORE), "cache must contain the protected response")
@@ -2888,7 +2894,7 @@ func testProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T, opts []
 		require.NoError(t, cc.addResponseToCache(7, other))
 		cc.ReleaseMessage(other)
 	}
-	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	hit, err := cc.getResponseFromCache(verifiedMessageID(mid), pool.NewMessage(context.Background()))
 	require.NoError(t, err)
 	require.False(t, hit, "the Empty ACK is still cached")
 
@@ -3160,7 +3166,7 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	}
 	request.SetControlMessage(requestControl)
 
-	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	responded, err := cc.respondToOSCOREProcessingError(request, verifiedMessageID(request.MessageID()), oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 
@@ -3200,7 +3206,7 @@ func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
 	request.SetMessageID(42)
 	request.ResetOptionsTo(message.Options{{ID: message.OSCORE}})
 	request.SetControlMessage(forged)
-	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	responded, err := cc.respondToOSCOREProcessingError(request, verifiedMessageID(request.MessageID()), oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 	requireLastWrittenOn("processing-error response")
@@ -3209,17 +3215,17 @@ func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
 	ack.SetCode(codes.Empty)
 	ack.SetType(message.Acknowledgement)
 	ack.SetMessageID(43)
-	require.NoError(t, cc.addResponseToCache(43, ack))
+	require.NoError(t, cc.addResponseToCache(verifiedResponseID(43), ack))
 	cc.ReleaseMessage(ack)
 	request.SetMessageID(43)
-	require.NoError(t, cc.retransmitCachedOSCOREAcknowledgment(request, false))
+	require.NoError(t, cc.retransmitCachedOSCOREAcknowledgment(request, true))
 	requireLastWrittenOn("cached acknowledgement")
 
 	response := cc.AcquireMessage(context.Background())
 	response.SetCode(codes.Changed)
 	response.SetType(message.Acknowledgement)
 	response.SetMessageID(44)
-	require.NoError(t, cc.addResponseToCache(44, response))
+	require.NoError(t, cc.addResponseToCache(verifiedMessageID(44), response))
 	cc.ReleaseMessage(response)
 	request.SetMessageID(44)
 	require.NoError(t, cc.retransmitOSCOREResponse(request, false))
@@ -3410,25 +3416,8 @@ func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
 }
 
 // A retransmitted protected confirmable response is acknowledged again also
-// after the bounded response cache evicted its Empty ACK, whether the ACK was
-// cached before or after the response was recorded.
+// after the bounded response cache evicted its Empty ACK.
 func TestDuplicateOSCOREConfirmableResponseAcknowledgedAfterEviction(t *testing.T) {
-	for _, order := range []oscoreAckOrder{ackBeforeRecord, ackAfterRecord, ackEvictedBeforeRecord} {
-		t.Run(string(order), func(t *testing.T) {
-			testDuplicateOSCOREResponseAcknowledgedAfterEviction(t, order)
-		})
-	}
-}
-
-type oscoreAckOrder string
-
-const (
-	ackBeforeRecord        oscoreAckOrder = "ack-before-record"
-	ackAfterRecord         oscoreAckOrder = "ack-after-record"
-	ackEvictedBeforeRecord oscoreAckOrder = "ack-evicted-before-record"
-)
-
-func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order oscoreAckOrder) {
 	const mid = 1234
 	masterSecret := []byte("duplicate OSCORE response test secret")
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -3488,44 +3477,21 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order os
 		exchange: exchange,
 		observe:  true,
 	}
-	cacheAck := func() {
-		ack := cc.AcquireMessage(context.Background())
-		ack.SetCode(codes.Empty)
-		ack.SetType(message.Acknowledgement)
-		ack.SetMessageID(mid)
-		require.NoError(t, cc.addResponseToCache(mid, ack))
-		cc.ReleaseMessage(ack)
-	}
+	first := cc.AcquireMessage(context.Background())
+	first.SetMessage(notification)
+	require.False(t, cc.processIncomingOSCOREMessage(first, datagram))
+	received := cc.receiptOf(first)
+	require.Equal(t, verifiedResponseID(mid), received.id)
+	cc.ReleaseMessage(first)
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(mid)
+	require.NoError(t, cc.addOrderedResponseToCache(received.id, received.arrival, ack))
+	cc.ReleaseMessage(ack)
 	// Another response evicts the Empty ACK from the cache of one entry.
-	evictAck := func() {
-		other := cc.AcquireMessage(context.Background())
-		other.SetCode(codes.Changed)
-		other.SetType(message.Acknowledgement)
-		other.SetMessageID(7)
-		require.NoError(t, cc.addResponseToCache(7, other))
-		cc.ReleaseMessage(other)
-	}
-	record := func() {
-		first := cc.AcquireMessage(context.Background())
-		first.SetMessage(notification)
-		require.False(t, cc.processIncomingOSCOREMessage(first, datagram))
-		cc.ReleaseMessage(first)
-	}
-	switch order {
-	case ackBeforeRecord:
-		cacheAck()
-		record()
-		evictAck()
-	case ackAfterRecord:
-		record()
-		cacheAck()
-		evictAck()
-	case ackEvictedBeforeRecord:
-		cacheAck()
-		evictAck()
-		record()
-	}
-	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	cachePiggybackedResponse(t, cc, 7)
+	hit, err := cc.getResponseFromCache(received.id, pool.NewMessage(context.Background()))
 	require.NoError(t, err)
 	require.False(t, hit, "the Empty ACK was not evicted")
 
@@ -3548,42 +3514,27 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order os
 	require.NoError(t, cc.Close())
 }
 
-// A protected CON response that reuses the Message ID of a peer's request whose
-// response is cached, or was evicted from the cache, is a duplicate of that
-// request: its first copy and its retransmission both get an Empty ACK, never
-// the cached response (RFC 7252 §4.5, §5.2.1).
-func TestOSCOREConfirmableResponseReusingRequestMessageIDIsAcknowledged(t *testing.T) {
-	for _, variant := range []reusedMIDCache{
-		reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone,
-		reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst, reusedMIDDroppedAfterFirst,
-	} {
+// A protected CON response that has the Message ID of a plaintext request whose
+// response is cached, or was evicted from the cache, is processed as any other
+// one: it matches no observation, so it is rejected.
+func TestOSCOREConfirmableResponseReusingRequestMessageIDIsProcessed(t *testing.T) {
+	for _, variant := range []reusedMIDCache{reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone} {
 		t.Run(string(variant), func(t *testing.T) {
 			testOSCOREConfirmableResponseReusingRequestMessageID(t, variant)
 		})
 	}
 }
 
-// reusedMIDCache is how the response to the request whose Message ID is reused
-// is kept.
+// reusedMIDCache is how the response to the request with the same Message ID is
+// kept.
 type reusedMIDCache string
 
 const (
 	reusedMIDCached      reusedMIDCache = "cached"
 	reusedMIDEvicted     reusedMIDCache = "evicted"
 	reusedMIDCustomCache reusedMIDCache = "custom"
-	// reusedMIDNone: no request used the Message ID, so the response is not a
-	// duplicate and is processed.
+	// reusedMIDNone: no request had the Message ID.
 	reusedMIDNone reusedMIDCache = "none"
-	// reusedMIDExpiredAfterFirst: the cached response expires after the first
-	// copy got its Empty ACK.
-	reusedMIDExpiredAfterFirst reusedMIDCache = "expired-after-first"
-	// reusedMIDEvictedExpiredAfterFirst: the cached response was evicted, and
-	// the record of its eviction expires after the first copy got its Empty
-	// ACK.
-	reusedMIDEvictedExpiredAfterFirst reusedMIDCache = "evicted-expired-after-first"
-	// reusedMIDDroppedAfterFirst: a custom cache drops the response once the
-	// first copy has looked it up.
-	reusedMIDDroppedAfterFirst reusedMIDCache = "dropped-after-first"
 )
 
 func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant reusedMIDCache) {
@@ -3646,12 +3597,10 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 	}
 	var opts []Option
 	switch variant {
-	case reusedMIDEvicted, reusedMIDEvictedExpiredAfterFirst:
+	case reusedMIDEvicted:
 		cfg.ResponseMessageCacheMaxEntries = 1
 	case reusedMIDCustomCache:
 		opts = append(opts, WithResponseMessageCache(newMapResponseCache()))
-	case reusedMIDDroppedAfterFirst:
-		opts = append(opts, WithResponseMessageCache(&evictingResponseCache{responses: make(map[string][]byte)}))
 	}
 	cc := NewConnWithOpts(session, &cfg, opts...)
 	defer func() { require.NoError(t, cc.Close()) }()
@@ -3660,44 +3609,35 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 		exchange: exchange,
 		observe:  true,
 	}
-	if variant == reusedMIDNone {
-		// The response matches no observation, so it is processed and rejected.
-		processAndWait(t, cc, completed, datagram)
-		require.Equal(t, 1, session.writtenCount())
-		require.Equal(t, message.Reset, session.lastWritten().Type())
-		// Nothing tells that the first copy was acknowledged, so its
-		// retransmission is not.
-		require.NoError(t, cc.Process(nil, datagram))
-		require.Equal(t, 1, session.writtenCount())
-		return
+	if variant != reusedMIDNone {
+		cachePiggybackedResponse(t, cc, mid)
 	}
-	// The peer's request mid was answered with a piggybacked response.
-	cachePiggybackedResponse(t, cc, mid)
-	if variant == reusedMIDEvicted || variant == reusedMIDEvictedExpiredAfterFirst {
+	if variant == reusedMIDEvicted {
 		cachePiggybackedResponse(t, cc, mid+1)
 		require.Equal(t, responseEvicted, cc.responseStateOf(mid, time.Now()))
 	}
-
-	// The first copy is a duplicate of the request.
 	processAndWait(t, cc, completed, datagram)
 	require.Equal(t, 1, session.writtenCount())
-	requireEmptyAck(t, session.lastWritten(), mid)
-
-	switch variant {
-	case reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst:
-		cc.responseMsgCache.CheckExpirations(time.Now().Add(ExchangeLifetime + time.Second))
-		require.Equal(t, responseUnknown, cc.responseStateOf(mid, time.Now()))
-		fallthrough
-	case reusedMIDDroppedAfterFirst:
-		hit, errL := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
-		require.NoError(t, errL)
-		require.False(t, hit, "the cached response is still held")
+	rejection := session.lastWritten()
+	require.Equal(t, message.Reset, rejection.Type())
+	require.Equal(t, codes.Empty, rejection.Code())
+	require.Equal(t, int32(mid), rejection.MessageID())
+	// Its retransmission gets the Reset again, also when a plaintext message
+	// with its Message ID was acknowledged.
+	requireResetAgain := func(count int) {
+		require.NoError(t, cc.Process(nil, datagram))
+		require.Equal(t, count, session.writtenCount())
+		again := session.lastWritten()
+		require.Equal(t, message.Reset, again.Type())
+		require.Equal(t, codes.Empty, again.Code())
+		require.Equal(t, int32(mid), again.MessageID())
 	}
-
-	// Its retransmission, after the first Empty ACK was lost.
-	require.NoError(t, cc.Process(nil, datagram))
-	require.Equal(t, 2, session.writtenCount())
-	requireEmptyAck(t, session.lastWritten(), mid)
+	requireResetAgain(2)
+	ack := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(ack)
+	setEmptyAcknowledgementMessage(ack, mid)
+	require.NoError(t, cc.addResponseToCache(mid, ack))
+	requireResetAgain(3)
 }
 
 // unknownInnerCriticalOptions are critical options that no layer knows. OSCORE

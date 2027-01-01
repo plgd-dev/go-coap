@@ -488,7 +488,7 @@ func TestMessageCacheAnchorsExpirationAtReceipt(t *testing.T) {
 	require.Equal(t, "2", front, "the response to the earlier request expires first")
 
 	// A request handled for longer than the exchange lifetime is not cached.
-	require.NoError(t, cache.storeReceived("3", resp, time.Now().Add(-ExchangeLifetime-time.Second)))
+	require.NoError(t, cache.storeReceived("3", resp, time.Now().Add(-ExchangeLifetime-time.Second), 0))
 	require.Equal(t, responseUnknown, cache.responseState("3", time.Now()))
 }
 
@@ -517,7 +517,7 @@ func TestMessageCacheEvictsLateStoreThatExpiresFirst(t *testing.T) {
 	msg.SetType(message.Acknowledgement)
 	msg.SetMessageID(2)
 	msg.SetCode(codes.Content)
-	require.NoError(t, m.storeReceived("2", msg, time.Now().Add(-100*time.Second)))
+	require.NoError(t, m.storeReceived("2", msg, time.Now().Add(-100*time.Second), 0))
 	require.Equal(t, responseCached, m.responseState("1", time.Now()))
 	require.Equal(t, responseEvicted, m.responseState("2", time.Now()))
 	require.Equal(t, 1, m.length())

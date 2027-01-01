@@ -205,11 +205,11 @@ func TestAcceptedResponseKeepsProtection(t *testing.T) {
 	} {
 		cc, _, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, true, nil)
 		resp := newPlaintextResponse(cc, codes.Unauthorized, message.Token{1})
-		setResponseProtection(resp, state)
+		cc.setResponseProtection(resp, state)
 		requireState := func(r *pool.Message) {
 			t.Helper()
 			require.False(t, isOSCOREResponseDecided(r))
-			markResponseProtection(r)
+			cc.markResponseProtection(r)
 			require.True(t, isOSCOREResponseDecided(r))
 			require.Equal(t, state == responseprotection.Verified, isOSCOREResponseAlreadyProcessed(r))
 			require.Equal(t, state == responseprotection.UnprotectedError || state == responseprotection.UnprotectedProxyError,
@@ -217,7 +217,7 @@ func TestAcceptedResponseKeepsProtection(t *testing.T) {
 			require.Equal(t, state == responseprotection.UnprotectedProxyError, oscore.IsUnprotectedProxyError(r.Context()))
 			require.Equal(t, state.Plaintext(), plaintextResponseOf(r) == state)
 			marked := r.Context()
-			markResponseProtection(r)
+			cc.markResponseProtection(r)
 			require.Equal(t, marked, r.Context(), "marked only once")
 		}
 		clone := cc.AcquireMessage(cc.Context())
@@ -452,7 +452,10 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			cc.tokenHandlerContainer.Delete(string(token))
 		}},
 		{name: "Message ID of a protected response", setup: func(cc *Conn, _ *pool.Message) {
-			cc.recordIncomingOSCOREResponse(mid, []byte("protected"))
+			protected := newPlaintextResponse(cc, codes.Content, token)
+			defer cc.ReleaseMessage(protected)
+			protected.SetMessageID(mid)
+			cc.recordIncomingOSCOREResponse(protected, []byte("protected"))
 		}},
 		{name: "Message ID of a protected request", setup: func(cc *Conn, _ *pool.Message) {
 			cc.oscoreRequests = map[int32]udpOSCORERequest{mid: {expires: time.Now().Add(time.Minute)}}
@@ -460,6 +463,19 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 		{name: "Message ID of a message being handled", setup: func(cc *Conn, _ *pool.Message) {
 			_, err := cc.addPendingMessage(mid, 1, time.Now())
 			require.NoError(t, err)
+		}},
+		{name: "Message ID of a verified response being handled", setup: func(cc *Conn, _ *pool.Message) {
+			_, err := cc.addPendingMessage(verifiedResponseID(mid), 1, time.Now())
+			require.NoError(t, err)
+		}},
+		{name: "Message ID of a verified request being handled", setup: func(cc *Conn, _ *pool.Message) {
+			_, err := cc.addPendingMessage(verifiedMessageID(mid), 1, time.Now())
+			require.NoError(t, err)
+		}},
+		{name: "Message ID of an answered verified response", setup: func(cc *Conn, _ *pool.Message) {
+			answer := newPlaintextResponse(cc, codes.Content, token)
+			defer cc.ReleaseMessage(answer)
+			require.NoError(t, cc.addResponseToCache(verifiedResponseID(mid), answer))
 		}},
 		{name: "Message ID of an answered message", setup: func(cc *Conn, _ *pool.Message) {
 			answer := newPlaintextResponse(cc, codes.Content, token)
@@ -785,4 +801,46 @@ func TestPlaintextBlockAcceptedLateIsGivenToNoObservation(t *testing.T) {
 	defer cc.ReleaseMessage(resp)
 	require.True(t, cc.handleUnpairedBlock2Response(responsewriter.New(cc.AcquireMessage(cc.Context()), cc), resp))
 	require.Equal(t, int32(1), unmatched.Load())
+}
+
+// A plaintext response that is refused or matches nothing only once it is
+// handled gets no Reset either when it has the Message ID of a verified one,
+// which is still handled: the peer could take the Reset for that of the
+// verified one.
+func TestPlaintextResponseWithMessageIDOfVerifiedResponseIsNotReset(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	for _, test := range []struct {
+		name   string
+		policy oscore.PlaintextPolicy
+		outer  bool
+		block2 []byte
+	}{
+		{name: "block in Outer Block-wise", policy: oscore.PlaintextDisabled, outer: true, block2: []byte{0x0a}},
+		{name: "plaintext allowed", policy: oscore.PlaintextAllowed},
+	} {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, known %v", test.name, known), func(t *testing.T) {
+				cc, _, _ := newPlaintextResponseConn(t, test.policy, test.outer, message.Token{9})
+				cc.unmatchedResponseHandler = nil
+				if !known {
+					require.Equal(t, message.Reset, receiveConfirmablePlaintext(t, cc, token, mid, test.block2).Type())
+					return
+				}
+				_, err := cc.addPendingMessage(verifiedResponseID(mid), 1, time.Now())
+				require.NoError(t, err)
+				session, ok := cc.session.(*recordingSession)
+				require.True(t, ok)
+				resp := newPlaintextResponse(cc, codes.Content, token)
+				resp.SetType(message.Confirmable)
+				resp.SetMessageID(mid)
+				if test.block2 != nil {
+					resp.SetOptionBytes(message.Block2, test.block2)
+				}
+				require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
+				cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+				require.Zero(t, session.writtenCount())
+			})
+		}
+	}
 }

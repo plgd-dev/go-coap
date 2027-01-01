@@ -298,7 +298,7 @@ func TestEmptyAcknowledgementCacheOwnsResponse(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 
 	const mid = int32(0x5679)
-	require.NoError(t, cc.writeEmptyAcknowledgement(mid, true, nil))
+	require.NoError(t, cc.writeEmptyAcknowledgement(responseContext{reqMessageID: mid, reqID: mid, cacheResponse: true}))
 	request := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(request)
 	request.SetMessageID(mid)
@@ -307,7 +307,7 @@ func TestEmptyAcknowledgementCacheOwnsResponse(t *testing.T) {
 	response := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(response)
 	writer := responsewriter.New(response, cc)
-	ok, err := cc.checkResponseCache(request, writer)
+	ok, err := cc.checkResponseCache(cc.receivedMessageID(request), request, writer)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, codes.Empty, response.Code())
