@@ -4869,6 +4869,10 @@ func (cc *Conn) removeMidHandlerIfCurrent(key int32, value *midElement) bool {
 func (cc *Conn) CheckExpirations(now time.Time) {
 	cc.pendingMessagesMutex.Lock()
 	cc.expirePendingMessages(now)
+	if len(cc.pendingMessages) == 0 {
+		// Deleting the entries of a map does not free it.
+		cc.pendingMessages = nil
+	}
 	cc.pendingMessagesMutex.Unlock()
 	cc.expireOSCORERequests(now)
 	cc.inactivityMonitor.CheckInactivity(now, cc)
