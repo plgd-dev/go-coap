@@ -69,6 +69,9 @@ type (
 	GetMIDFunc                  = func() int32
 	CreateInactivityMonitorFunc = func() InactivityMonitor
 	RequestMonitorFunc          = func(cc *Conn, req *pool.Message) (drop bool, err error)
+	// UnmatchedResponseHandlerFunc claims a response-class message by returning
+	// true; see Config.UnmatchedResponseHandler.
+	UnmatchedResponseHandlerFunc = func(w *responsewriter.ResponseWriter[*Conn], resp *pool.Message) bool
 )
 
 type InactivityMonitor interface {

@@ -260,6 +260,10 @@ type Config struct {
 	TransmissionAcknowledgeRandomFactor float64
 	TransmissionMaxRetransmit           uint32
 	MTU                                 uint16
+	// UnmatchedResponseHandler can claim responses and notifications that no
+	// request or observation of their connection matches; see
+	// options.WithUnmatchedResponseHandler.
+	UnmatchedResponseHandler udpClient.UnmatchedResponseHandlerFunc
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32

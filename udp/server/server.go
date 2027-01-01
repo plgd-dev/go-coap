@@ -398,7 +398,8 @@ const (
 // Confirmable or Non-confirmable response that may answer a multicast request
 // of the server, which is Non-confirmable (RFC 7252 §8.1), so is never
 // acknowledged, is the exception: it goes to a connection, which passes it to
-// the multicast handler. A datagram whose header or token is malformed, such
+// the multicast handler. So is any response when an UnmatchedResponseHandler is
+// set, as it may claim one. A datagram whose header or token is malformed, such
 // as one with a token length over 8 (RFC 7252 §3) or shorter than its token,
 // creates none either. A message of an unknown CoAP version is ignored (RFC
 // 7252 §3). A datagram too short for a header creates no connection; an
@@ -424,6 +425,10 @@ func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
 		return true, false
 	}
 	if code >= minResponseCode && code <= maxResponseCode {
+		if s.cfg.UnmatchedResponseHandler != nil {
+			// The handler may claim the response, and only a connection calls it.
+			return true, false
+		}
 		if h, ok := s.multicastHandler.Load(string(datagram[coapHeaderLen : coapHeaderLen+tkl])); ok && h.accepting() {
 			return true, false
 		}
@@ -1494,7 +1499,7 @@ func (s *Server) newConnConfig() client.Config {
 	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
 		h, ok := s.multicastHandler.Load(string(r.Token()))
 		if !ok {
-			return false
+			return s.cfg.UnmatchedResponseHandler != nil && s.cfg.UnmatchedResponseHandler(w, r)
 		}
 		return h.handle(w, r)
 	}

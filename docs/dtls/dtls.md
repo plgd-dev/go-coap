@@ -364,8 +364,8 @@ transfer is enabled.
 ## Observe and transfers
 
 The default handlers reject unclaimed Confirmable responses, including
-notifications for unknown tokens, with an empty Reset. Custom handlers can
-handle unsolicited responses themselves.
+notifications for unknown tokens, with an empty Reset. Set
+`options.WithUnmatchedResponseHandler` to claim them instead.
 
 The UDP server's endpoint message ID cache does not apply to DTLS. A reconnect
 establishes a new DTLS session and CoAP connection, so the prior connection's
