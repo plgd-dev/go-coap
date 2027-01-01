@@ -11,11 +11,12 @@ package receivedcontext
 import (
 	"context"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
 // snapshotKey is the key of the *snapshot that a context has the values of.
-type snapshotKey struct{}
+type snapshotKey struct{ connctx.MessageKey }
 
 // snapshot is one state of the context of a received message.
 type snapshot struct{ message *messageID }
@@ -77,7 +78,8 @@ func Restore(msg *pool.Message) {
 	}
 	ctx := msg.Context()
 	if ctx == nil {
-		ctx = context.Background()
+		msg.SetContext(received)
+		return
 	}
 	current, remembered := snapshotOf(ctx), snapshotOf(received)
 	if current == remembered {
@@ -85,16 +87,19 @@ func Restore(msg *pool.Message) {
 	}
 	// An earlier context of msg lacks what Update remembered since.
 	ofAnotherMessage := current != nil && current.message != remembered.message
-	msg.SetContext(restoredContext{Context: ctx, received: received, ofAnotherMessage: ofAnotherMessage})
+	msg.SetContext(restoredContext{applicationContext: ctx, received: received, ofAnotherMessage: ofAnotherMessage})
 }
 
-// restoredContext is Context with the values of received.
+// applicationContext is the context that the application gave a message.
+type applicationContext interface{ context.Context }
+
+// restoredContext is applicationContext with the values of received.
 type restoredContext struct {
-	context.Context
-	received context.Context
-	// ofAnotherMessage reports that Context belongs to another received
-	// message, whose values must not be taken for those of this one. Then
-	// context.Cause does not tell the cause of Context either.
+	applicationContext
+	received interface{ Value(key any) any }
+	// ofAnotherMessage reports that applicationContext belongs to another
+	// received message, whose values must not be taken for those of this one.
+	// Then context.Cause does not tell the cause of applicationContext either.
 	ofAnotherMessage bool
 }
 
@@ -104,7 +109,7 @@ func (c restoredContext) Value(key any) any {
 		// may tell that it is protected.
 		return c.received.Value(key)
 	}
-	if value := c.Context.Value(key); value != nil {
+	if value := c.applicationContext.Value(key); value != nil {
 		return value
 	}
 	return c.received.Value(key)

@@ -2,11 +2,15 @@
 // with OSCORE, but is handed to block-wise transfer before OSCORE verified it.
 package unverifiedresponse
 
-import "context"
+import (
+	"context"
+
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+)
 
 // contextKey is the key of a bool that tells whether OSCORE refuses the
 // response, see WithRefused.
-type contextKey struct{}
+type contextKey struct{ connctx.MessageKey }
 
 // With returns ctx, or the background context when it is nil, marked as the
 // context of a response that is not verified yet.

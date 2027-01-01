@@ -1,8 +1,12 @@
 package oscore
 
-import "context"
+import (
+	"context"
 
-type requestInfoContextKey struct{}
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+)
+
+type requestInfoContextKey struct{ connctx.MessageKey }
 
 // RequestInfo describes the OSCORE identity of an incoming request. RecipientID
 // is the request sender's identifier as seen by this endpoint. IDContextSet

@@ -5,13 +5,14 @@ import (
 	"io"
 	"sync"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
-type postWriteCallbacksKey struct{}
+type postWriteCallbacksKey struct{ connctx.MessageKey }
 
 type postWriteCallbacks struct {
 	mutex     sync.Mutex

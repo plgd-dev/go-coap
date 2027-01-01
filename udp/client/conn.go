@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
@@ -2049,7 +2050,9 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 //
 // If connections was closed context is cancelled.
 func (cc *Conn) Context() context.Context {
-	return cc.session.Context()
+	// The application may supply its own Session, whose context connctx.New
+	// did not create.
+	return connctx.WithoutMessageValues(cc.session.Context())
 }
 
 // AsyncPing sends ping and receivedPong will be called when pong arrives. It returns cancellation of ping operation.
@@ -2645,7 +2648,7 @@ func (cc *Conn) writeOtherExchange(msg *pool.Message, typ message.Type) {
 // protected request with Outer Block-wise. It tells that the connection handles
 // the request itself, and then protects the reply before processHandlerResponse
 // gets it: the OSCORE option of the reply is its own.
-type replyProtectedContextKey struct{}
+type replyProtectedContextKey struct{ connctx.MessageKey }
 
 func setReplyProtected(requestContext context.Context) {
 	if mark, ok := requestContext.Value(replyProtectedContextKey{}).(*atomic.Bool); ok {
@@ -2901,7 +2904,7 @@ type duplicateMark struct {
 // under this key, a duplicateMarkValue that gives back the context the
 // request had before. ProcessReceivedMessage takes the mark off before the
 // processor runs, so no context that a processor sees or derives carries it.
-type duplicateMarkKey struct{}
+type duplicateMarkKey struct{ connctx.MessageKey }
 
 type duplicateMarkValue struct {
 	mark duplicateMark

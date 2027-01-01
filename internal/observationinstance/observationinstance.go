@@ -9,11 +9,15 @@
 // being delivered to that later observation.
 package observationinstance
 
-import "context"
+import (
+	"context"
 
-type instanceKey struct{}
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+)
 
-type noObservationKey struct{}
+type instanceKey struct{ connctx.MessageKey }
+
+type noObservationKey struct{ connctx.MessageKey }
 
 // With returns ctx bound to the observation instance. instance must be
 // comparable, such as a pointer to the observation.
@@ -126,7 +130,7 @@ func ExpiredDo(ctx context.Context) bool {
 }
 
 // registrationAnswerKey is the key of the value set by WithRegistrationAnswer.
-type registrationAnswerKey struct{}
+type registrationAnswerKey struct{ connctx.MessageKey }
 
 // WithRegistrationAnswer returns ctx marked as that of a response that the
 // transport verified as an answer to the registration of an observation, or to
@@ -163,7 +167,7 @@ func WithReturnedExchange(ctx context.Context) context.Context {
 }
 
 // exchangeKey is the key of the value set by WithExchange.
-type exchangeKey struct{}
+type exchangeKey struct{ connctx.MessageKey }
 
 // WithExchange returns ctx marked as that of a response verified with an
 // exchange that the transport keeps verifiable after the request or the
@@ -179,7 +183,7 @@ func WithExchange(ctx context.Context, do Do) context.Context {
 	return context.WithValue(ctx, exchangeKey{}, doBinding{do: do})
 }
 
-type registrationKey struct{}
+type registrationKey struct{ connctx.MessageKey }
 
 // Registration is the wait of an Observe registration for its first
 // response, which the block-wise layer ends when it refuses that response.

@@ -21,7 +21,7 @@ func TestSetReplacesValue(t *testing.T) {
 	base, cancel := context.WithCancel(context.WithValue(context.Background(), parentKey{}, "parent"))
 	c := New(base)
 	before := c.Context()
-	require.Equal(t, base, before)
+	require.Equal(t, base, before.(*withoutMessageValues).parentCtx())
 
 	c.Set(testKey(-1), "kept")
 	for i := range 1000 {
@@ -36,7 +36,7 @@ func TestSetReplacesValue(t *testing.T) {
 	// The context is a single layer of values directly on top of the parent.
 	vc, ok := ctx.(*valuesCtx)
 	require.True(t, ok)
-	require.Equal(t, base, vc.parentCtx())
+	require.Equal(t, before, vc.parentCtx())
 	require.Len(t, vc.values, 2)
 
 	child, cancelChild := context.WithCancel(ctx)
@@ -208,4 +208,26 @@ func BenchmarkValue(b *testing.B) {
 		_ = ctx.Value(testKey(50))
 		_ = ctx.Value(parentKey{})
 	}
+}
+
+// A connection may be created with the context of a message.
+func TestNewHidesMessageValuesOfParent(t *testing.T) {
+	type messageKey struct{ MessageKey }
+	base := context.WithValue(context.Background(), parentKey{}, "parent")
+	c := New(context.WithValue(base, messageKey{}, "other message"))
+	require.Nil(t, c.Context().Value(messageKey{}))
+	require.Equal(t, "parent", c.Context().Value(parentKey{}))
+
+	c.Set(testKey(0), 0)
+	require.Nil(t, c.Context().Value(messageKey{}))
+	require.Equal(t, "parent", c.Context().Value(parentKey{}))
+	require.Equal(t, c.Context(), WithoutMessageValues(c.Context()))
+
+	// What a message of the connection sets for itself is still found.
+	require.Equal(t, "own", context.WithValue(c.Context(), messageKey{}, "own").Value(messageKey{}))
+}
+
+func TestWithoutMessageValuesOfNil(t *testing.T) {
+	var c *Context
+	require.Nil(t, WithoutMessageValues(c.Context()))
 }

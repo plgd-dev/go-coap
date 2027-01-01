@@ -9,12 +9,13 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
 
-type requestArrivalContextKey struct{}
+type requestArrivalContextKey struct{ connctx.MessageKey }
 
 // WithRequestArrival returns ctx, that of a request or of the final
 // notification that ends the observation the request registered, with the
@@ -34,7 +35,7 @@ func RequestArrival(ctx context.Context) uint64 {
 	return arrival
 }
 
-type firstPayloadContextKey struct{}
+type firstPayloadContextKey struct{ connctx.MessageKey }
 
 // WithFirstPayload returns ctx, that of the request that completed a Q-Block1
 // body, for a request or response with the token of the first payload of the
@@ -55,7 +56,7 @@ func FirstPayload(ctx context.Context) context.Context {
 	return first
 }
 
-type repeatedAnswerContextKey struct{}
+type repeatedAnswerContextKey struct{ connctx.MessageKey }
 
 // WithRepeatedAnswer returns ctx, that of a payload of a Q-Block1 body that
 // was answered already, for the same answer sent again to that payload, whose
@@ -116,7 +117,7 @@ type Recipient struct {
 	token string
 }
 
-type recipientContextKey struct{}
+type recipientContextKey struct{ connctx.MessageKey }
 
 // WithRecipient returns ctx, that of a response with token being written on
 // conn, with its recipient.

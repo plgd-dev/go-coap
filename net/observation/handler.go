@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -67,7 +68,7 @@ type Handler[C Client] struct {
 	beforeFinalCleanUp func()
 }
 
-type authenticatedSequenceNumberKey struct{}
+type authenticatedSequenceNumberKey struct{ connctx.MessageKey }
 
 // SetAuthenticatedSequenceNumber marks a notification with its authenticated,
 // non-wrapping sequence number for ordering by the observation handler.

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dsnet/golib/memfile"
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
@@ -1514,7 +1515,7 @@ func newResponseFailure() *responseFailure {
 	return &responseFailure{failed: make(chan struct{})}
 }
 
-type responseFailureKey struct{}
+type responseFailureKey struct{ connctx.MessageKey }
 
 // withResponseFailure returns ctx, or the background context when it is nil,
 // with failure as the value of responseFailureKey.
@@ -1575,7 +1576,7 @@ func ResponseWait(ctx context.Context) interface{ Returned() bool } {
 
 // continuationOfKey is the key of the context of a received response in the
 // context of a request that block-wise transfer sends in reply to it.
-type continuationOfKey struct{}
+type continuationOfKey struct{ connctx.MessageKey }
 
 // continuationContext returns the context of base, or the background context
 // when it has none, marked as the context of a request that continues the
@@ -1605,7 +1606,7 @@ func ContinuationOf(ctx context.Context) (context.Context, bool) {
 
 // continuationTransferKey is the key of the transfer that a request continues,
 // in the context of a request for the next Block2 block.
-type continuationTransferKey struct{}
+type continuationTransferKey struct{ connctx.MessageKey }
 
 // ContinuationReplaced reports whether a request with ctx fetches the next
 // Block2 block of the final response to the registration of an observation

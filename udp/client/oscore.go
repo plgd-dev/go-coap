@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
@@ -58,7 +59,7 @@ type udpOSCORERegistration struct{ _ byte }
 
 // oscoreRegistrationContextKey is the key of the *udpOSCORERegistration that a
 // response answers, in the context of the response.
-type oscoreRegistrationContextKey struct{}
+type oscoreRegistrationContextKey struct{ connctx.MessageKey }
 
 // errOSCOREContinuationSuperseded is returned for a block-wise continuation of
 // a response to an Observe registration that is not sent, as a later request
@@ -126,11 +127,11 @@ const (
 	maxOSCOREExchangeRecordsPerToken = 64
 )
 
-type udpOSCORERequestContextKey struct{}
+type udpOSCORERequestContextKey struct{ connctx.MessageKey }
 
 // udpPlaintextRequestContextKey is the key of a plaintext request in its context:
 // a udpOSCORERequestContext without context and exchange.
-type udpPlaintextRequestContextKey struct{}
+type udpPlaintextRequestContextKey struct{ connctx.MessageKey }
 
 type udpOSCORERequestContext struct {
 	context  *oscore.Context
@@ -209,9 +210,9 @@ func setMessagePreservingControlMessage(msg *pool.Message, replacement message.M
 	msg.SetMatchedByMessageID(matched)
 }
 
-type oscoreOuterBlockwiseContextKey struct{}
+type oscoreOuterBlockwiseContextKey struct{ connctx.MessageKey }
 
-type oscoreResponseAlreadyProcessedContextKey struct{}
+type oscoreResponseAlreadyProcessedContextKey struct{ connctx.MessageKey }
 
 func isOSCOREResponseAlreadyProcessed(resp *pool.Message) bool {
 	if resp.Context() == nil {
@@ -658,7 +659,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 // plaintextResponseContextKey is the key of the responseprotection.State, in the
 // context of a response that was accepted without OSCORE protection although
 // it answers no protected request.
-type plaintextResponseContextKey struct{}
+type plaintextResponseContextKey struct{ connctx.MessageKey }
 
 // plaintextResponseOf returns how resp was accepted without protection, or
 // responseprotection.Undecided for any other response. Such a response is given
@@ -2248,7 +2249,7 @@ func (cc *Conn) protectedTokensLocked() *protectedtokens.Records[udpPendingOSCOR
 // handlerResponseContextKey marks the context of a response that a handler set
 // for the request it handled, not of one with the token of another exchange,
 // such as a notification.
-type handlerResponseContextKey struct{}
+type handlerResponseContextKey struct{ connctx.MessageKey }
 
 // answersHandled reports whether resp, which the handler of req set, has the
 // token of req, or that of the first payload when req completed a Q-Block1 body

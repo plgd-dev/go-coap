@@ -3,9 +3,11 @@ package writecontext
 import (
 	"context"
 	"sync"
+
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 )
 
-type heldCancelKey struct{}
+type heldCancelKey struct{ connctx.MessageKey }
 
 // heldCancel is a cancellation that waits for the writes that hold it.
 type heldCancel struct {

@@ -23,13 +23,14 @@ type Context struct {
 	cur    atomic.Pointer[context.Context]
 }
 
-// New returns a Context whose current context is parent. Values stored by Set
-// are layered on top of parent, which also provides cancellation and the
-// deadline.
+// New returns a Context whose current context is parent without its message
+// values (see WithoutMessageValues). Values stored by Set are layered on top of
+// it; parent still provides cancellation and the deadline.
 func New(parent context.Context) *Context {
 	if parent == nil {
 		panic("cannot create context from nil parent")
 	}
+	parent = WithoutMessageValues(parent)
 	c := &Context{}
 	c.cur.Store(&parent)
 	return c
@@ -141,6 +142,46 @@ func (c *valuesCtx) Value(key interface{}) interface{} {
 
 func (c *valuesCtx) String() string {
 	return contextName(c.parentCtx()) + ".WithConnValues"
+}
+
+// MessageKey marks a context key whose value belongs to one message or
+// exchange, such as the OSCORE identity of a request. The type of every such key
+// embeds it.
+type MessageKey struct{}
+
+func (MessageKey) messageKey() {
+	// The method only identifies the key (see withoutMessageValues.Value).
+}
+
+// WithoutMessageValues returns ctx without the values whose keys embed
+// MessageKey. A connection may be created with the context of a message, e.g.
+// when a handler dials with that of its request. The contexts of the messages of
+// the connection descend from the one of the connection, so they would take
+// what is known of the other message for their own. It returns nil for nil.
+func WithoutMessageValues(ctx context.Context) context.Context {
+	switch ctx.(type) {
+	case nil, *valuesCtx, *withoutMessageValues:
+		// New has already hidden the message values below a valuesCtx.
+		return ctx
+	}
+	c := &withoutMessageValues{}
+	c.parent.Store(&ctx)
+	return c
+}
+
+// withoutMessageValues is a valuesCtx without values of its own that hides the
+// message values of its parent.
+type withoutMessageValues struct{ valuesCtx }
+
+func (c *withoutMessageValues) Value(key any) any {
+	if _, ok := key.(interface{ messageKey() }); ok {
+		return nil
+	}
+	return c.valuesCtx.Value(key)
+}
+
+func (c *withoutMessageValues) String() string {
+	return contextName(c.parentCtx())
 }
 
 func contextName(c context.Context) string {
