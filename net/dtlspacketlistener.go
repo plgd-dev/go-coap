@@ -109,9 +109,10 @@ func unexportedField[T any](s reflect.Value, name string) (T, bool) {
 	return *(*T)(f.Addr().UnsafePointer()), true
 }
 
-// dtlsPacketListener is the packet listener of pion/dtls v3, except that a
-// datagram larger than the read buffer does not end it. Windows fails the read
-// of such a datagram, other systems truncate it.
+// dtlsPacketListener is the packet listener of pion/dtls v3, except that the
+// datagrams that wait for the reader of a connection are bounded (see
+// dtlsMaxQueuedSize), and that a datagram larger than the read buffer does not
+// end it. Windows fails the read of such a datagram, other systems truncate it.
 type dtlsPacketListener struct {
 	conn net.PacketConn
 	// cidSize is the size of the connection IDs that the server generates, or

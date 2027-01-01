@@ -183,6 +183,26 @@ refused stretch the wait to 1 s between the accepts of all peers of the
 listener. An unmarked refusal that matches `coapnet.ErrListenerIsClosed`, such
 as one that wraps `io.EOF`, still ends `Serve`.
 
+## Datagrams waiting for a connection
+
+All peers of a server share one UDP socket. The listener takes the datagrams
+from it and queues them for the connection of their peer. The queue is bounded,
+so a peer that sends faster than its datagrams are handled does not take more
+and more memory; further datagrams of that peer are lost, as when the buffer of a
+socket is full. With pion/dtls v3, a queue holds up to 1 MiB. With pion/dtls v4,
+it holds up to 64 datagrams. A connection keeps the memory of the whole queue
+until it closes, for each place that of the largest datagram it held. pion has a
+single setting for that,
+`PacketBufferRingbufferSize` of `github.com/pion/dtls/v4/pkg/net`, which applies
+to all pion/dtls v4 listeners of the process: go-coap sets it when its packages
+are initialized, unless it is set already. To use another value, set it in
+`main` before the first listener is created; zero removes the bound. A listener
+that another package creates with pion/dtls v4 while it is initialized may not
+have the bound. The setting covers only the UDP listener that pion/dtls v4
+creates itself: a listener made with its `NewListener` from another packet
+listener has the limits of that one. A listener made with pion/dtls v3
+directly, not with `coapnet.NewDTLSListener`, has no such bound.
+
 ## Server handshake limits
 
 DTLS servers allow at most 1,024 concurrent handshakes by default, with a

@@ -4,6 +4,7 @@ package net
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	dtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
+	dtlsv4net "github.com/pion/dtls/v4/pkg/net"
 	"github.com/stretchr/testify/require"
 )
 
@@ -454,11 +457,9 @@ func TestDTLSPacketBufferIsBounded(t *testing.T) {
 	require.Len(t, b.packets, 1)
 }
 
-// TestNewDTLSListenerSelectsPacketListener: NewDTLSListener uses the packet
-// listener that ownDTLSPacketListener selects, for both kinds of configuration.
-func TestNewDTLSListenerSelectsPacketListener(t *testing.T) {
-	selected := ownDTLSPacketListener
-	defer func() { ownDTLSPacketListener = selected }()
+// TestNewDTLSListenerUsesOwnPacketListener: NewDTLSListener uses the packet
+// listener with the bounded queues for both kinds of pion/dtls v3 configuration.
+func TestNewDTLSListenerUsesOwnPacketListener(t *testing.T) {
 	psk := func([]byte) ([]byte, error) { return []byte{1, 2, 3, 4}, nil }
 	for name, listen := range map[string]func() (*DTLSListener, error){
 		"config": func() (*DTLSListener, error) {
@@ -471,15 +472,53 @@ func TestNewDTLSListenerSelectsPacketListener(t *testing.T) {
 			return NewDTLSListener("udp4", "127.0.0.1:0", NewDTLSServerOptions(serverOptions(testPSKOptions())...))
 		},
 	} {
-		for _, own := range []bool{false, true} {
-			t.Run(name+map[bool]string{false: " of pion", true: " own"}[own], func(t *testing.T) {
-				ownDTLSPacketListener = own
-				l, err := listen()
-				require.NoError(t, err)
-				defer l.Close()
-				parent := reflect.ValueOf(l.listener).Elem().FieldByName("parent").Elem().Type()
-				require.Equal(t, own, parent == reflect.TypeFor[*dtlsPacketListener]())
-			})
-		}
+		t.Run(name, func(t *testing.T) {
+			l, err := listen()
+			require.NoError(t, err)
+			defer l.Close()
+			parent := reflect.ValueOf(l.listener).Elem().FieldByName("parent").Elem().Type()
+			require.Equal(t, reflect.TypeFor[*dtlsPacketListener](), parent)
+		})
 	}
+}
+
+// TestDTLSv4ListenerQueueIsBounded: datagrams that nobody reads from a
+// connection of a pion/dtls v4 listener are lost once its queue is full.
+func TestDTLSv4ListenerQueueIsBounded(t *testing.T) {
+	l, err := NewDTLSListener("udp4", "127.0.0.1:0", NewDTLSv4ServerOptions(
+		piondtlsv4.WithPSK(nil, func([][]byte) (*piondtlsv4.PSK, error) { return nil, errors.New("unknown identity") }),
+	))
+	require.NoError(t, err)
+	defer l.Close()
+	// The queue is read below pion/dtls, which would take datagrams from it.
+	parent, ok := unexportedField[dtlsv4net.PacketListener](reflect.ValueOf(l.listener).Elem(), "parent")
+	require.True(t, ok)
+	peer, err := net.Dial("udp4", l.Addr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+
+	// The header of an empty handshake record starts a connection.
+	datagram := []byte{22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	_, err = peer.Write(datagram)
+	require.NoError(t, err)
+	conn, _, err := parent.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	p := make([]byte, 100)
+	for range 4 * maxDTLSv4QueuedDatagrams {
+		_, err = peer.Write(datagram)
+		require.NoError(t, err)
+		// Let the listener take it from the socket.
+		time.Sleep(20 * time.Microsecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	queued := 0
+	for {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+		if _, _, err = conn.ReadFrom(p); err != nil {
+			break
+		}
+		queued++
+	}
+	require.Equal(t, maxDTLSv4QueuedDatagrams, queued)
 }
