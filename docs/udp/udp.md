@@ -548,6 +548,21 @@ repeat it once handlers have returned. Goroutines that a function set with
 `options.WithProcessReceivedMessageFunc` starts are not counted: it has to bound
 them itself.
 
+## Response bodies
+
+The body that a handler sets with `SetResponse` is read after the handler
+returned. When the response is sent in blocks, it is read again for each later
+block, so its content must not change: replace a file by renaming a new one over
+it instead of rewriting it. A handler that reuses the buffer or closes the file
+does so in a callback that it registers with `responsewriter.AfterWrite` before
+it returns.
+
+The body of a response or notification sent with `WriteMessage` may be reused or
+closed as soon as `WriteMessage` returned. When such a response is sent in
+blocks and the rest of it is kept for the client, one copy of the body is kept
+too, until the transfer expires, as for a handler that registered such a
+callback.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

@@ -27,6 +27,12 @@ type muxResponseWriter[C Conn] struct {
 }
 
 // SetResponse simplifies the setup of the response for the request. ETags must be set via options. For advanced setup, use Message().
+//
+// d is read after the handler returned, and again for each later block when the
+// response is sent in blocks, so its content must not change, e.g. replace a
+// file by renaming a new one over it instead of rewriting it. A handler that
+// reuses or closes d does so in a callback that it registers with
+// responsewriter.AfterWrite before it returns. TCP does not run such callbacks.
 func (w *muxResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.MediaType, d io.ReadSeeker, opts ...message.Option) error {
 	return w.w.SetResponse(code, contentFormat, d, opts...)
 }

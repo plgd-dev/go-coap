@@ -20,6 +20,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/postwrite"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
@@ -627,6 +628,9 @@ type sendingMatch struct {
 	// answered is the request that a response written with WriteMessage
 	// answers, as far as it is known; see sendingMessage.answered.
 	answered answeredRequest
+	// bodyReused marks a response whose body the application may reuse or
+	// close once its first block is written: its transfer keeps a copy.
+	bodyReused bool
 }
 
 // answeredRequest describes the request that a response written with WriteMessage
@@ -3343,7 +3347,9 @@ func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewri
 // responses are matched by token (RFC 7252 section 5.3.2, RFC 7641 section
 // 3.6). The body of request is read again for each block after WriteMessage
 // returns, so the caller must neither change, read nor close it until the
-// final response came or the context is done. With
+// final response came or the context is done. The body of a response is not
+// read after WriteMessage returns: when it is sent in blocks, a copy of it is
+// kept for the next ones until the transfer expires. With
 // block-wise, this package drives Block1: a 2.31 Continue that continues no
 // upload of it is not passed on, also to an application that set Block1
 // itself. A 2.xx response that acknowledges a block before the last one asks
@@ -3412,6 +3418,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	match.awaitAdmission = !isRequestCode(request.Code()) && responseadmission.Announced(request.Context())
 	if !isRequestCode(request.Code()) {
 		match.answered = answeredRequestOf(request, remoteAddr)
+		match.bodyReused = true
 	}
 	w := newWriteRequestResponse(b.cc, request)
 	withdraw, err := b.startSendingMessageWithdrawable(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
@@ -5231,7 +5238,9 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	}
 	ctx.requestKeys.ensure(received, ctx.remoteAddr)
 	receivedCode := received.code
-	order := b.qblock.RegistrationOrder(observationidentity.RequestArrival(r.Context()))
+	// Taken now: the handler may keep r or pass it on.
+	receivedCtx := r.Context()
+	order := b.qblock.RegistrationOrder(observationidentity.RequestArrival(receivedCtx))
 	matchedResponse := false
 	var assembledPayload fetchPayload
 	// handled reports that the handler got the request; it does not get an
@@ -5297,6 +5306,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	match.payload = received.payload.or(assembledPayload)
 	match.reserved = reservation.coversOwnResponse()
 	match.tokenless = len(received.token) == 0
+	match.bodyReused = postwrite.Registered(receivedCtx)
 	// The response to a FETCH registration is stored as a notification of
 	// the registration: only while it is current. A request replaces or ends
 	// an observation with its token (RFC 7641 section 4.1) only once the
@@ -6301,10 +6311,11 @@ func (b *BlockWise[C]) startSendingTransferWithdrawable(w *responsewriter.Respon
 		b.cc.ReleaseMessage(originalSendingMessage)
 		return false, nil, nil
 	}
-	expire, ok := sendingMessage.Context().Deadline()
-	if !ok {
-		expire = time.Now().Add(b.expiration)
+	if err = keepBodyOfTransfer(originalSendingMessage, match); err != nil {
+		b.cc.ReleaseMessage(originalSendingMessage)
+		return false, nil, err
 	}
+	expire := b.transferExpiration(sendingMessage.Context())
 	sending := newSendingMessage(originalSendingMessage)
 	sending.matchingKey.Store(match.key)
 	sending.payload = match.payload
@@ -6375,6 +6386,30 @@ func (b *BlockWise[C]) recordRequest(sending *sendingMessage, first *pool.Messag
 	if observe, err := sending.Observe(); err == nil && observe == 0 {
 		sending.failRegistration = b.registrationWaitFailer(sending.Token())
 	}
+}
+
+// transferExpiration returns when the transfer of a message with ctx expires.
+func (b *BlockWise[C]) transferExpiration(ctx context.Context) time.Time {
+	if expire, ok := ctx.Deadline(); ok {
+		return expire
+	}
+	return time.Now().Add(b.expiration)
+}
+
+// keepBodyOfTransfer gives msg, which is about to be stored for its next
+// blocks, a copy of its body when the application may reuse the body before
+// they are sent. Another body is not copied: many clients may each start the
+// transfer of a large one.
+func keepBodyOfTransfer(msg *pool.Message, match sendingMatch) error {
+	if !match.bodyReused {
+		return nil
+	}
+	body, err := msg.ReadBody()
+	if err != nil {
+		return fmt.Errorf("cannot copy body of response: %w", err)
+	}
+	msg.SetBody(bytes.NewReader(body))
+	return nil
 }
 
 // storeSendingTransfer stores sending under exchangeKey; see
