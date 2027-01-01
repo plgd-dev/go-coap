@@ -367,6 +367,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.QBlockwiseSecure = true
 	cfg.MTU = s.cfg.MTU
 	cfg.Handler = s.cfg.Handler
+	cfg.UnmatchedResponseHandler = s.cfg.UnmatchedResponseHandler
 	cfg.BlockwiseSZX = s.cfg.BlockwiseSZX
 	cfg.Errors = s.cfg.Errors
 	cfg.Debug = s.cfg.Debug

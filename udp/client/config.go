@@ -71,7 +71,7 @@ type Config struct {
 	// an Empty RST). While too many handlers of the connection run (see
 	// client.ReceivedMessageReader.HandlerLimitReached), it is not called and
 	// the message stays unmatched.
-	UnmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
+	UnmatchedResponseHandler UnmatchedResponseHandlerFunc
 	// AwaitsPlaintextResponse tells a connection with OSCORE which tokens
 	// belong to requests that were sent without protection outside the
 	// connection, such as a discovery of a server: a plaintext response with

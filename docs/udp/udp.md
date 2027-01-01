@@ -104,7 +104,9 @@ through `UDPConn.JoinGroup`, and answers otherwise, also to a broadcast it
 cannot tell apart. A Confirmable or Non-confirmable response to a multicast
 request of the server that is still in progress is the exception and still
 reaches a connection; at the limit, each response to a discovery sent to a
-large group may evict an idle connection.
+large group may evict an idle connection. With
+`options.WithUnmatchedResponseHandler`, every such response creates one, as the
+handler may claim it.
 
 This changes what a datagram from a new peer does: a CoAP ping, for example
 one a client sends to keep a NAT binding open, no longer creates a
@@ -671,7 +673,9 @@ debug logging off where that matters.
 Block2 responses without a matching tracked blockwise request are not passed to
 token-based or tokenless request handlers. They can be handled only by a
 peer-validated Observe registration or `UnmatchedResponseHandler`. Otherwise, a
-Confirmable response receives an Empty RST. Observe peer validation fails
+Confirmable response receives an Empty RST. Set the handler with
+`options.WithUnmatchedResponseHandler`, for example on a server that restores
+its observations after a restart. Observe peer validation fails
 closed: if the observation has no recorded peer endpoint, a notification from
 an unpaired Block2 response is not accepted.
 

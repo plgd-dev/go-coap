@@ -85,6 +85,10 @@ type Config struct {
 	TransmissionMaxRetransmit           uint32
 	HandshakeTimeout                    time.Duration
 	MTU                                 uint16
+	// UnmatchedResponseHandler can claim responses and notifications that no
+	// request or observation of their connection matches; see
+	// options.WithUnmatchedResponseHandler.
+	UnmatchedResponseHandler udpClient.UnmatchedResponseHandlerFunc
 	// MaxPendingHandshakes limits concurrent server-side handshakes.
 	// Zero disables the limit.
 	MaxPendingHandshakes uint32
