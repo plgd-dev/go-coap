@@ -126,6 +126,19 @@ callbacks and the report of its error have returned. A client that reconnects
 before that needs a second slot, so leave room for it. An IPv6 host can use many
 addresses of its network, and each has a limit of its own.
 
+## Response bodies
+
+The body that a handler sets with `SetResponse` is read after the handler
+returned. When the response is sent in blocks, it is read again for each later
+block, so its content must not change: replace a file by renaming a new one over
+it instead of rewriting it. `responsewriter.AfterWrite` registers nothing over
+TCP, so answer with `WriteMessage` from a buffer that is reused.
+
+The body of a response or notification sent with `WriteMessage` may be reused or
+closed as soon as `WriteMessage` returned. When such a response is sent in
+blocks and the rest of it is kept for the client, one copy of the body is kept
+too, until the transfer expires.
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with

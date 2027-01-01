@@ -18,6 +18,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
+	"github.com/plgd-dev/go-coap/v3/internal/postwrite"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
@@ -2030,6 +2031,9 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 // Its body is read again for each block, so do not change, read or close it
 // until the final response came or the context is done.
 //
+// The body of a response may be reused or closed once WriteMessage returned:
+// when it is sent in blocks, a copy of it is kept for the next ones.
+//
 // The error of a response, such as a notification, tells whether it was sent and
 // whether to write it again: see the table in docs/oscore/oscore.md. One wrapping
 // client.RequestNotSentError was not sent and may be written again, unless it
@@ -2767,6 +2771,8 @@ func (cc *Conn) separatingOtherExchanges(handler HandlerFunc) HandlerFunc {
 			return
 		}
 		protected, typ := hasOSCORERequestContext(r), r.Type()
+		// Taken now: the handler may keep r or pass it on.
+		ctx := r.Context()
 		exchange := otherexchange.Of(w, r, protected)
 		handler(w, r)
 		msg := otherexchange.Take(cc, w, exchange, func() bool { return cc.hasProtectedExchange(nil) })
@@ -2776,13 +2782,15 @@ func (cc *Conn) separatingOtherExchanges(handler HandlerFunc) HandlerFunc {
 			}
 			return
 		}
-		cc.writeOtherExchange(msg, typ)
+		cc.writeOtherExchange(msg, typ, postwrite.Registered(ctx))
 	}
 }
 
 // writeOtherExchange writes and releases msg, a message of another exchange
 // that the handler of a request of type typ set; see separatingOtherExchanges.
-func (cc *Conn) writeOtherExchange(msg *pool.Message, typ message.Type) {
+// bodyReused tells that the handler may reuse the body of msg once the request
+// is answered, which may be before msg is written.
+func (cc *Conn) writeOtherExchange(msg *pool.Message, typ message.Type, bodyReused bool) {
 	if err := otherexchange.Check(msg); err != nil {
 		cc.ReleaseMessage(msg)
 		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
@@ -2801,11 +2809,20 @@ func (cc *Conn) writeOtherExchange(msg *pool.Message, typ message.Type) {
 			cc.errors(fmt.Errorf(errFmtWriteResponse, err))
 		}
 	}
-	if msg.Type() == message.Confirmable {
-		go write()
+	if msg.Type() != message.Confirmable {
+		write()
 		return
 	}
-	write()
+	if bodyReused {
+		body, err := msg.ReadBody()
+		if err != nil {
+			cc.ReleaseMessage(msg)
+			cc.errors(fmt.Errorf(errFmtWriteResponse, fmt.Errorf("cannot copy body: %w", err)))
+			return
+		}
+		msg.SetBody(bytes.NewReader(body))
+	}
+	go write()
 }
 
 // replyProtectedContextKey is the key of an *atomic.Bool in the context of a

@@ -2151,6 +2151,9 @@ func findTCPOSCOREOption(options message.Options) []byte {
 // Its body is read again for each block, so do not change, read or close it
 // until the final response came or the context is done.
 //
+// The body of a response may be reused or closed once WriteMessage returned:
+// when it is sent in blocks, a copy of it is kept for the next ones.
+//
 // The error of a response, such as a notification, tells whether it was sent and
 // whether to write it again: see the table in docs/oscore/oscore.md. One wrapping
 // client.RequestNotSentError was not sent and may be written again, unless it

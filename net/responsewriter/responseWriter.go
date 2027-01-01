@@ -5,19 +5,25 @@ import (
 	"io"
 	"sync"
 
-	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+	"github.com/plgd-dev/go-coap/v3/internal/postwrite"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
-type postWriteCallbacksKey struct{ connctx.MessageKey }
-
 type postWriteCallbacks struct {
 	mutex     sync.Mutex
 	callbacks []func()
 	complete  bool
+}
+
+// Registered reports whether a callback that AfterWrite registered is still to
+// run.
+func (c *postWriteCallbacks) Registered() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return len(c.callbacks) > 0
 }
 
 // WithPostWriteCallbacks returns a context that supports callbacks after the
@@ -27,7 +33,7 @@ func WithPostWriteCallbacks(ctx context.Context) (context.Context, func()) {
 		ctx = context.Background()
 	}
 	callbacks := new(postWriteCallbacks)
-	ctx = context.WithValue(ctx, postWriteCallbacksKey{}, callbacks)
+	ctx = context.WithValue(ctx, postwrite.Key{}, callbacks)
 	return ctx, func() {
 		callbacks.mutex.Lock()
 		callbacks.complete = true
@@ -50,11 +56,15 @@ func WithPostWriteCallbacks(ctx context.Context) (context.Context, func()) {
 // calling goroutine; shutdown does not wait for one that AfterWrite calls so
 // from a goroutine the handler started, as for other work in such goroutines.
 // A callback registered after they were skipped never runs.
+//
+// A callback that the handler registered before it returned may reuse or close
+// the body of its response: the response is not read from it anymore. When
+// more blocks of it may be asked for, it is copied for them.
 func AfterWrite(ctx context.Context, callback func()) bool {
 	if ctx == nil {
 		return false
 	}
-	callbacks, ok := ctx.Value(postWriteCallbacksKey{}).(*postWriteCallbacks)
+	callbacks, ok := ctx.Value(postwrite.Key{}).(*postWriteCallbacks)
 	if !ok {
 		return false
 	}
@@ -111,6 +121,12 @@ func (r *ResponseWriter[C]) SetRequestOptions(requestOptions ...message.Option) 
 }
 
 // SetResponse simplifies the setup of the response for the request. ETags must be set via options. For advanced setup, use Message().
+//
+// d is read after the handler returned, and again for each later block when the
+// response is sent in blocks, so its content must not change, e.g. replace a
+// file by renaming a new one over it instead of rewriting it. A handler that
+// reuses or closes d does so in a callback that it registers with AfterWrite
+// before it returns. TCP does not run such callbacks.
 //
 // Over UDP and DTLS, code codes.Empty answers a Confirmable request with an
 // Empty Acknowledgement, which carries no token, options or payload (RFC 7252
