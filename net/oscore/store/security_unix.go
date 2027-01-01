@@ -27,6 +27,33 @@ func validateStoreDirectoryPath(path string, allowedSymlinks []string) (string, 
 	return resolved, err
 }
 
+// syncStorePathDirectory syncs one directory of the store path when a store is
+// opened. It is a package variable, so tests that replace it must not run in
+// parallel.
+var syncStorePathDirectory = syncDirectory
+
+// syncStoreDirectoryPath syncs every directory that the walk of path looks a
+// component up in, also those on the way to the targets of the allowed symlinks.
+// The store directory itself is synced with each update.
+//
+// An ancestor may belong to root and not be readable, and some file systems
+// cannot sync a directory. A store below such a directory is still usable, so
+// these errors are skipped.
+func syncStoreDirectoryPath(path string, allowedSymlinks []string) error {
+	w := storeSymlinkWalker{allowed: allowedSymlinks, validated: make(map[storeSymlinkID]validatedStoreSymlink)}
+	if _, _, err := w.walk(path, storePathAlias{}, 0, true); err != nil {
+		return err
+	}
+	for _, directory := range w.directories {
+		err := syncStorePathDirectory(directory)
+		if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, errors.ErrUnsupported) &&
+			!errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.EROFS) {
+			return fmt.Errorf("directory %q: %w", directory, err)
+		}
+	}
+	return nil
+}
+
 // storePathAlias is another spelling of the paths below base: a path below
 // base is also spelled as the same path below spelling. The zero value spells
 // no path.
@@ -61,10 +88,12 @@ type storeSymlinkID struct {
 // storeSymlinkWalker validates a store path and the targets of the allowed
 // symlinks it passes through. validated memoizes the allowed symlinks already
 // checked during one validation, so a configuration whose targets share
-// symlinks is not walked again for every path that reaches them.
+// symlinks is not walked again for every path that reaches them. directories
+// are the resolved directories in which the walk found a component.
 type storeSymlinkWalker struct {
-	allowed   []string
-	validated map[storeSymlinkID]validatedStoreSymlink
+	allowed     []string
+	validated   map[storeSymlinkID]validatedStoreSymlink
+	directories []string
 }
 
 // validatedStoreSymlink is an allowed symlink that was validated: its height,
@@ -103,6 +132,9 @@ func (w *storeSymlinkWalker) walk(path string, alias storePathAlias, depth int, 
 		}
 		if err != nil {
 			return 0, "", fmt.Errorf("lstat OSCORE store directory component %q: %w", current, err)
+		}
+		if !slices.Contains(w.directories, resolved) {
+			w.directories = append(w.directories, resolved)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			link, err := w.walkSymlink(current, resolved, alias, info, depth)

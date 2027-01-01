@@ -523,3 +523,8 @@ func replaceFileAtomicallyAt(root *os.Root, dir, source, destination string) err
 func checkCreatedStoreDirectoryInfo(string, os.FileInfo, bool) error {
 	return nil
 }
+
+// syncStoreDirectoryPath has nothing to do: directories cannot be synced here.
+func syncStoreDirectoryPath(string, []string) error {
+	return nil
+}

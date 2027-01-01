@@ -754,8 +754,13 @@ protect the entire store path and its ancestors against untrusted modification.
 On macOS, the system `/var` alias and sticky `/tmp` alias are
 accepted. On Unix-like systems, `WithAllowedSymlinks` can permit specific
 directory components when their resolved targets are owned by the current user
-or root and are not group- or world-writable. Windows rejects all reparse
-points. For Windows filesystem operations, each path ancestor is opened without
+or root and are not group- or world-writable. A listed symlink that is missing
+from the store path is an error; no directory is created in its place. In a
+Linux user namespace, all users and groups without a mapping share one overflow
+ID, so for a process that runs with that user or group these checks cannot tell
+it from other unmapped ones: map its IDs to others, or keep the store below
+directories that only root and the application can write. Windows rejects all
+reparse points. For Windows filesystem operations, each path ancestor is opened without
 delete sharing and its ACL is checked while state files, lock files, temporary
 files, and renames are accessed. This blocks path-component replacement by
 untrusted principals during an operation. Trusted administrators and the
@@ -788,7 +793,11 @@ ctx, err := oscore.NewContext(oscore.ContextConfig{
 Use the same stable store ID when recreating the same local OSCORE context and
 a different ID for each distinct context. The store creates files with
 restrictive permissions and atomically syncs updates. On Unix it coordinates
-multiple processes with file locks. Windows also uses an OS file lock.
+multiple processes with file locks, and opening a store syncs the directories
+that lead to it, also those of allowed symlinks. A directory that the process
+may not read, or whose file system cannot sync directories, is skipped, so
+whatever creates an entry in it must make the entry durable before the store is
+used. Windows also uses an OS file lock.
 On platforms without process locks, construction fails unless the caller
 explicitly passes `oscorestore.WithSingleProcessOnly()` and guarantees that no
 other process accesses the directory; those platforms cannot sync directory

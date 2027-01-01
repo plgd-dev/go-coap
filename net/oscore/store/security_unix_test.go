@@ -1583,3 +1583,124 @@ func TestNewHighWaterFileStoreRejectsAncestorMadeWritableBeforeOpening(t *testin
 		})
 	}
 }
+
+// setSyncStorePathDirectory replaces syncStorePathDirectory until the test ends.
+func setSyncStorePathDirectory(t *testing.T, syncDir func(path string) error) {
+	t.Helper()
+	original := syncStorePathDirectory
+	syncStorePathDirectory = syncDir
+	t.Cleanup(func() { syncStorePathDirectory = original })
+}
+
+func TestNewHighWaterFileStoreSyncsPath(t *testing.T) {
+	for _, existing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			root := resolvedPath(t, privateTempDir(t))
+			lib, data := filepath.Join(root, "lib"), filepath.Join(root, "data")
+			target := filepath.Join(data, "app")
+			link := filepath.Join(lib, "alias")
+			for _, dir := range []string{lib, target} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("directory symlinks are unavailable: %v", err)
+			}
+			if existing {
+				if err := os.MkdirAll(filepath.Join(target, "state", "oscore"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var synced []string
+			setSyncStorePathDirectory(t, func(path string) error {
+				synced = append(synced, path)
+				return syncDirectory(path)
+			})
+			if _, err := newTestStore(t,
+				filepath.Join(link, "state", "oscore"), "synced-path", WithAllowedSymlinks(link),
+			); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{filepath.Join(target, "state")}
+			for dir := target; ; dir = filepath.Dir(dir) {
+				want = append(want, dir)
+				if dir == filepath.Dir(dir) {
+					break
+				}
+			}
+			want = append(want, lib)
+			slices.Sort(want)
+			slices.Sort(synced)
+			if !slices.Equal(synced, want) {
+				t.Fatalf("synced %q, want %q", synced, want)
+			}
+		})
+	}
+}
+
+func TestNewHighWaterFileStorePathSyncErrors(t *testing.T) {
+	for _, tt := range []struct {
+		err     error
+		skipped bool
+	}{
+		{err: syscall.EACCES, skipped: true},
+		{err: syscall.EPERM, skipped: true},
+		{err: syscall.EINVAL, skipped: true},
+		{err: syscall.ENOTSUP, skipped: true},
+		{err: syscall.ENOSYS, skipped: true},
+		{err: syscall.EROFS, skipped: true},
+		{err: syscall.EIO},
+		{err: syscall.ENOSPC},
+	} {
+		t.Run(tt.err.Error(), func(t *testing.T) {
+			dir := resolvedPath(t, privateTempDir(t))
+			parent := filepath.Dir(dir)
+			parentSynced := false
+			setSyncStorePathDirectory(t, func(path string) error {
+				parentSynced = parentSynced || path == parent
+				if path == parent && !tt.skipped || path == filepath.Dir(parent) && tt.skipped {
+					return fmt.Errorf("sync: %w", tt.err)
+				}
+				return nil
+			})
+			_, err := newTestStore(t, dir, "path-sync-error")
+			if !parentSynced {
+				t.Error("the parent of the store directory was not synced")
+			}
+			if tt.skipped && err != nil {
+				t.Fatalf("error = %v, want nil", err)
+			}
+			if !tt.skipped && !errors.Is(err, tt.err) {
+				t.Fatalf("error = %v, want %v", err, tt.err)
+			}
+		})
+	}
+}
+
+func TestNewHighWaterFileStoreAllowsUnreadableAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	ancestor := filepath.Join(privateTempDir(t), "ancestor")
+	dir := filepath.Join(ancestor, "store")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ancestor, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ancestor, 0o700) })
+	if _, err := newTestStore(t, dir, "unreadable-ancestor"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewHighWaterFileStoreRejectsMissingAllowedSymlink(t *testing.T) {
+	link := filepath.Join(resolvedPath(t, privateTempDir(t)), "alias")
+	_, err := newTestStore(t, filepath.Join(link, "oscore"), "missing-symlink", WithAllowedSymlinks(link))
+	requireErrorContains(t, err, link, "does not exist")
+	if _, err = os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("status of the symlink path = %v, want not exist", err)
+	}
+}
