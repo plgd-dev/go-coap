@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"time"
@@ -16,7 +15,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
-	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
@@ -782,7 +780,8 @@ func (b *Engine[C]) respondQ1Incomplete(w *responsewriter.ResponseWriter[C], r *
 	}
 	transfer.continues[p.num] = confirmed
 	b.q1ReceiveMu.Unlock()
-	return respondQBlock1(w, codes.Continue, confirmed, nil)
+	respondQBlock1(w, codes.Continue, confirmed, nil)
+	return nil
 }
 
 // replayQ1Continue answers a copy of payload num of transfer with the
@@ -796,7 +795,8 @@ func (b *Engine[C]) replayQ1Continue(w *responsewriter.ResponseWriter[C], transf
 	if !exists {
 		return nil
 	}
-	return respondQBlock1(w, codes.Continue, reply, nil)
+	respondQBlock1(w, codes.Continue, reply, nil)
+	return nil
 }
 
 // respondQ1Missing answers payload num of a later set than the first
@@ -857,7 +857,8 @@ func (b *Engine[C]) respondQ1Missing(w *responsewriter.ResponseWriter[C], key st
 	if suppress {
 		return nil
 	}
-	return respondQBlock1(w, codes.RequestEntityIncomplete, value, report)
+	respondQBlock1(w, codes.RequestEntityIncomplete, value, report)
+	return nil
 }
 
 func (b *Engine[C]) encodeQ1MissingReport(missing []uint32, token message.Token, value uint32) ([]uint32, []byte, error) {
@@ -1649,29 +1650,26 @@ type q1UnscheduledReport struct {
 	sentGen    uint64
 }
 
+// respondQBlock1 answers the payload block with a 2.31 or 4.08 that controls
+// the transfer, with report as the missing blocks. It is no response to the
+// request, so No-Response (RFC 7967) does not suppress it: the client would
+// send payloads again that arrived, or wait for the report.
 func respondQBlock1[C responsewriter.Client](
 	w *responsewriter.ResponseWriter[C],
 	code codes.Code,
 	block uint32,
 	report []byte,
-) error {
-	format := message.TextPlain
-	var body io.ReadSeeker
-	if report != nil {
-		format = message.AppMissingBlocksCBORSeq
-		body = bytes.NewReader(report)
+) {
+	response := w.Message()
+	response.SetCode(code)
+	response.ResetOptionsTo(nil)
+	if report == nil {
+		response.SetBody(nil)
+	} else {
+		response.SetContentFormat(message.AppMissingBlocksCBORSeq)
+		response.SetBody(bytes.NewReader(report))
 	}
-	if err := w.SetResponse(code, format, body); err != nil {
-		if errors.Is(err, noresponse.ErrMessageNotInterested) {
-			// The client is not interested in the class of code (RFC 7967,
-			// Section 2.1), so the payload is answered with nothing instead
-			// of failing its body.
-			return nil
-		}
-		return fmt.Errorf("set Q-Block1 response: %w", err)
-	}
-	w.Message().SetOptionUint32(message.QBlock1, block)
-	return nil
+	response.SetOptionUint32(message.QBlock1, block)
 }
 
 func (b *Engine[C]) cacheQ1FinalError(r *pool.Message, remoteAddr net.Addr, response *pool.Message) {
