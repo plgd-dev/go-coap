@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -695,8 +696,8 @@ type Conn struct {
 	oscoreMu                                      sync.Mutex
 	oscoreExchanges                               oscore.ExchangeTracker[udpOSCOREExchange]
 	oscoreRequiredResponses                       oscore.ResponseRequirements
-	oscoreRequests                                map[int32]udpOSCORERequest
-	oscoreResponses                               map[int32]udpOSCOREResponse
+	oscoreRequests                                udpOSCOREMessages
+	oscoreResponses                               udpOSCOREMessages
 	oscoreResponseArrivals                        uint64
 	oscoreObservations                            map[string]udpOSCORERequestContext
 	// oscoreObservationGeneration is the generation of the observation
@@ -1026,8 +1027,8 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		oscoreOuterBlockwiseMaxReassembledPayloadSize: cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize,
 		oscoreExchanges:                               oscore.NewExchangeTracker[udpOSCOREExchange](),
 		oscoreRequiredResponses:                       oscore.NewResponseRequirements(),
-		oscoreRequests:                                make(map[int32]udpOSCORERequest),
-		oscoreResponses:                               make(map[int32]udpOSCOREResponse),
+		oscoreRequests:                                udpOSCOREMessages{maxEntries: cfg.ResponseMessageCacheMaxEntries},
+		oscoreResponses:                               udpOSCOREMessages{maxEntries: cfg.ResponseMessageCacheMaxEntries},
 		oscoreObservations:                            make(map[string]udpOSCORERequestContext),
 		oscoreProtectedTokens:                         protectedtokens.New[udpPendingOSCOREResponse](MaxOSCOREProtectedTokens, ExchangeLifetime),
 		errors:                                        cfg.Errors,
@@ -3090,7 +3091,7 @@ type receipt struct {
 	id int32
 	// arrival numbers a request that OSCORE verified (see
 	// udpOSCORERequestContext), or a confirmable response that it verified (see
-	// udpOSCOREResponse), and is zero for any other message.
+	// udpOSCOREMessage), and is zero for any other message.
 	arrival uint64
 	mark    duplicateMark
 }
@@ -3149,26 +3150,12 @@ func (cc *Conn) addResponseToCache(reqID int32, resp *pool.Message) error {
 // addVerifiedResponseToCache adds resp, the response to a request that OSCORE
 // verified, to the response message cache. requestContext is that of the
 // request. When the cache still holds the response to an earlier verified
-// request with the message ID mid, resp takes its place, and resp is not cached
-// when there is a later one: a copy of a request must not get the response to
-// another one.
+// request with the message ID mid, also of another sender, resp takes its place,
+// and resp is not cached when it holds that to a later one: a copy of a request
+// must not get the response to another one.
 func (cc *Conn) addVerifiedResponseToCache(requestContext context.Context, mid int32, resp *pool.Message) error {
 	request, _ := requestContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
 	return cc.addOrderedResponseToCache(verifiedMessageID(mid), request.arrival, resp)
-}
-
-// addProcessingErrorResponseToCache adds resp, the error response to a request
-// that is still being received, to the response message cache, under the number
-// id by which a copy of the request is recognized.
-func (cc *Conn) addProcessingErrorResponseToCache(id int32, resp *pool.Message) error {
-	var arrival uint64
-	if isVerifiedByOSCORE(id) {
-		// The record of the message ID is that of the request itself.
-		cc.oscoreMu.Lock()
-		arrival = cc.oscoreRequests[id-verifiedMessageID(0)].arrival
-		cc.oscoreMu.Unlock()
-	}
-	return cc.addOrderedResponseToCache(id, arrival, resp)
 }
 
 // addOrderedResponseToCache is addResponseToCache for the response to a message
@@ -3179,33 +3166,60 @@ func (cc *Conn) addOrderedResponseToCache(reqID int32, order uint64, resp *pool.
 		// Only a message that OSCORE verified is recorded. The response to any
 		// other must not be stored with oscoreMu held: that reads its body,
 		// which may be one of the application that blocks.
-		return cc.storeResponse(reqID, order, receivedAt, resp)
+		_, err := cc.storeResponse(reqID, order, receivedAt, resp)
+		return err
 	}
 	// The response is stored and recorded in one step, so that a copy of the
 	// message finds both or none (see beginOSCORERequest).
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
-	request, isRequest := cc.oscoreRequests[reqID-verifiedMessageID(0)]
-	response, isResponse := cc.oscoreResponses[reqID-verifiedResponseID(0)]
-	if isRequest && order < request.arrival || isResponse && order < response.arrival {
-		// A cache set by the application cannot compare the orders.
+	messages, mid := cc.oscoreMessagesOfLocked(reqID)
+	emptyAck := resp.Code() == codes.Empty && resp.Type() == message.Acknowledgement
+	if messages.repliedAfter(mid, order) {
+		// A cache set by the application cannot compare the orders. An Empty ACK
+		// is sent again also without the cache.
+		messages.recordReply(mid, order, emptyAck, false, oscoreReplyDigest{})
 		return nil
 	}
-	if err := cc.storeResponse(reqID, order, receivedAt, resp); err != nil {
+	reply, err := cc.replyDigest(resp)
+	if err != nil {
 		return err
 	}
-	// A protected message is recorded on receipt, before it is handled, so its
-	// record exists whenever its response is stored.
-	cc.recordOSCOREReplyLocked(reqID, order, resp.Code() == codes.Empty && resp.Type() == message.Acknowledgement)
+	// The cache may still hold the reply to a later message whose record was
+	// evicted, and then keeps it.
+	stored, err := cc.storeResponse(reqID, order, receivedAt, resp)
+	if err != nil {
+		return err
+	}
+	messages.recordReply(mid, order, emptyAck, stored, reply)
 	return nil
 }
 
-func (cc *Conn) storeResponse(reqID int32, order uint64, receivedAt time.Time, resp *pool.Message) error {
+// replyDigest returns the digest that tells reply from others with its key in a
+// cache set by the application, which may have kept an earlier one instead. The
+// default cache tells that (see responseTracker).
+func (cc *Conn) replyDigest(reply *pool.Message) (oscoreReplyDigest, error) {
+	if cc.tracksResponses() {
+		return oscoreReplyDigest{}, nil
+	}
+	body, err := reply.ReadBody()
+	if err != nil {
+		return oscoreReplyDigest{}, fmt.Errorf("read response to cache: %w", err)
+	}
+	data := binary.BigEndian.AppendUint16(nil, uint16(reply.Code()))
+	data = binary.AppendUvarint(data, uint64(len(reply.Token())))
+	data = append(data, reply.Token()...)
+	return sha256.Sum256(append(data, body...)), nil
+}
+
+// storeResponse reports false when the default cache keeps an earlier response
+// instead of resp. A cache set by the application cannot tell.
+func (cc *Conn) storeResponse(reqID int32, order uint64, receivedAt time.Time, resp *pool.Message) (bool, error) {
 	key := strconv.Itoa(int(reqID))
 	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
 		return tracker.storeReceived(key, resp, receivedAt, order)
 	}
-	return cc.responseMsgCache.Store(key, resp)
+	return true, cc.responseMsgCache.Store(key, resp)
 }
 
 // pendingReceivedAt returns when the message mid still being processed was
@@ -4991,13 +5005,28 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 			return true
 		}
 	}
-	if err := cc.unprotectIncomingResponse(req); err != nil {
+	var reused *udpOSCOREMessage
+	sender, err := cc.unprotectResponseOfSender(req, func(sender *oscore.Context) error {
+		if protectedConfirmable {
+			reused = cc.reusedByOSCOREResponseOf(req, sender)
+		}
+		if reused != nil {
+			return errOSCOREResponseMessageIDReused
+		}
+		return nil
+	})
+	if reused != nil {
+		cc.errors(cc.refuseReusedOSCOREResponse(req, *reused))
+		cc.ReleaseMessage(req)
+		return true
+	}
+	if err != nil {
 		cc.refuseIncomingOSCOREResponse(req, err)
 		cc.ReleaseMessage(req)
 		return true
 	}
 	if protectedConfirmable {
-		cc.recordIncomingOSCOREResponse(req, datagram)
+		cc.recordIncomingOSCOREResponse(req, sender, datagram)
 	}
 	return false
 }
@@ -5009,6 +5038,12 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 // before OSCORE refuses it does not get here, such as one with a Block option in
 // Outer Block-wise or an error that may come unprotected.
 func (cc *Conn) refuseIncomingOSCOREResponse(req *pool.Message, err error) {
+	if handled, ackErr := cc.acknowledgeEvictedOSCOREResponse(req, err); handled {
+		if ackErr != nil {
+			cc.errors(fmt.Errorf("cannot acknowledge duplicate OSCORE response: %w", ackErr))
+		}
+		return
+	}
 	if !req.HasOption(message.OSCORE) && req.Type() == message.Confirmable && cc.isAcknowledgedMessageID(req.MessageID()) {
 		// The Empty ACK of the accepted one was lost: it is sent again (RFC 7252
 		// section 4.2). A response with content is not repeated.
@@ -5022,6 +5057,24 @@ func (cc *Conn) refuseIncomingOSCOREResponse(req *pool.Message, err error) {
 		cc.errors(fmt.Errorf("cannot reject plaintext response: %w", resetErr))
 	}
 	cc.errors(fmt.Errorf("cannot unprotect OSCORE response: %w", err))
+}
+
+// acknowledgeEvictedOSCOREResponse sends the Empty ACK again to resp, a
+// protected response refused with err, if it is a copy of one that was
+// acknowledged but is no longer recorded, as too many followed it. OSCORE refuses
+// such a copy as a replay, or as its request has ended.
+func (cc *Conn) acknowledgeEvictedOSCOREResponse(resp *pool.Message, err error) (bool, error) {
+	if !resp.HasOption(message.OSCORE) || resp.Type() != message.Confirmable ||
+		!errors.Is(err, oscore.ErrReplay) && !errors.Is(err, oscore.ErrNoSecurityContext) {
+		return false, nil
+	}
+	cc.oscoreMu.Lock()
+	state := cc.oscoreResponses.evictedState(resp.MessageID(), time.Now())
+	cc.oscoreMu.Unlock()
+	if state != responseEvictedEmptyAck {
+		return false, nil
+	}
+	return true, cc.retransmitCachedOSCOREAcknowledgment(resp, true)
 }
 
 func (cc *Conn) processIncomingOSCORERequestMessage(req *pool.Message, datagram []byte) bool {
@@ -5040,25 +5093,69 @@ func (cc *Conn) processIncomingOSCORERequestMessage(req *pool.Message, datagram 
 
 func (cc *Conn) processIncomingOSCOREResponseRetransmission(req *pool.Message, datagram []byte) (bool, error) {
 	digest := sha256.Sum256(datagram)
+	now := time.Now()
 	cc.oscoreMu.Lock()
-	cached, exists := cc.oscoreResponses[req.MessageID()]
-	if exists && time.Now().After(cached.expires) {
-		delete(cc.oscoreResponses, req.MessageID())
-		exists = false
+	known := cc.oscoreResponses.copyOf(req.MessageID(), digest, now)
+	if known == nil {
+		known = cc.reusedByOSCOREResponseLocked(req, now)
 	}
-	cc.oscoreMu.Unlock()
-	if !exists {
+	if known == nil {
+		cc.oscoreMu.Unlock()
 		return false, nil
 	}
+	cached := *known
+	cc.oscoreMu.Unlock()
 	if cached.digest != digest {
-		ackErr := cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
-		protocolErr := fmt.Errorf("%w: Message ID reused for different protected response", oscore.ErrInvalidOSCOREMessage)
-		return true, errors.Join(protocolErr, ackErr)
+		return true, cc.refuseReusedOSCOREResponse(req, cached)
 	}
 	if cached.rejected {
 		return true, cc.repeatReset(req)
 	}
-	return true, cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
+	return true, cc.retransmitCachedOSCOREAcknowledgment(req, cached.replied)
+}
+
+// reusedByOSCOREResponseLocked returns the verified response whose message ID
+// resp, a different one, reuses, or nil. A response of another sender than the
+// one that the request with its token was sent to does not count. If the
+// observation with the token is canceled with another context than it was
+// registered with, only the verification of resp tells its sender (see
+// reusedByOSCOREResponseOf). Without such a request, resp may be a copy of an
+// evicted response that got an Empty ACK, which is then sent again once OSCORE
+// refuses resp (see acknowledgeEvictedOSCOREResponse). The caller holds oscoreMu.
+func (cc *Conn) reusedByOSCOREResponseLocked(resp *pool.Message, now time.Time) *udpOSCOREMessage {
+	if exchange, ok := cc.oscoreExchanges[oscore.ExchangeTrackerKey(resp.Token())]; ok {
+		if exchange.cancelContext != nil && exchange.cancelContext != exchange.context {
+			return nil
+		}
+		return cc.oscoreResponses.ofSender(resp.MessageID(), exchange.context, now)
+	}
+	if cc.oscoreResponses.evictedState(resp.MessageID(), now) == responseEvictedEmptyAck {
+		return nil
+	}
+	return cc.oscoreResponses.find(resp.MessageID(), now, func(*udpOSCOREMessage) bool { return true })
+}
+
+// reusedByOSCOREResponseOf returns a copy of the verified response of sender whose
+// message ID resp, another response that sender protected, reuses, or nil.
+func (cc *Conn) reusedByOSCOREResponseOf(resp *pool.Message, sender *oscore.Context) *udpOSCOREMessage {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	known := cc.oscoreResponses.ofSender(resp.MessageID(), sender, time.Now())
+	if known == nil {
+		return nil
+	}
+	reused := *known
+	return &reused
+}
+
+// errOSCOREResponseMessageIDReused refuses a response with the message ID of
+// another one of its sender.
+var errOSCOREResponseMessageIDReused = fmt.Errorf("%w: Message ID reused for different protected response", oscore.ErrInvalidOSCOREMessage)
+
+// refuseReusedOSCOREResponse acknowledges resp if reused, the response whose
+// message ID it reuses, was acknowledged, and returns the error to report.
+func (cc *Conn) refuseReusedOSCOREResponse(resp *pool.Message, reused udpOSCOREMessage) error {
+	return errors.Join(errOSCOREResponseMessageIDReused, cc.retransmitCachedOSCOREAcknowledgment(resp, reused.replied))
 }
 
 // repeatReset sends the Reset that rejected the confirmable message req again,
@@ -5113,42 +5210,32 @@ func (cc *Conn) upsertReplyControlInformation(msg *pool.Message, request *coapNe
 }
 
 // recordIncomingOSCOREResponse remembers resp, a confirmable response that
-// OSCORE verified, to recognize its copies, and tells resp its arrival.
-func (cc *Conn) recordIncomingOSCOREResponse(resp *pool.Message, datagram []byte) {
+// OSCORE verified with the context sender, to recognize its copies, and tells
+// resp its arrival.
+func (cc *Conn) recordIncomingOSCOREResponse(resp *pool.Message, sender *oscore.Context, datagram []byte) {
 	cc.oscoreMu.Lock()
 	cc.oscoreResponseArrivals++
 	arrival := cc.oscoreResponseArrivals
-	if cc.oscoreResponses == nil {
-		cc.oscoreResponses = make(map[int32]udpOSCOREResponse)
-	}
-	cc.oscoreResponses[resp.MessageID()] = udpOSCOREResponse{
+	received := &udpOSCOREMessage{
+		mid:     resp.MessageID(),
 		digest:  sha256.Sum256(datagram),
-		expires: time.Now().Add(ExchangeLifetime),
 		arrival: arrival,
+		sender:  sender,
 	}
+	cc.oscoreResponses.add(received)
+	cc.oscoreResponses.keep(received, time.Now())
 	cc.oscoreMu.Unlock()
 	resp.SetContext(context.WithValue(resp.Context(), udpOSCOREResponseArrivalContextKey{}, arrival))
 }
 
-// recordOSCOREReplyLocked records that a reply to the message id, a number that
-// receivedMessageID returned, was cached, if OSCORE verified the message and it
-// is still tracked. A copy of a request then gets that reply, or, once the cache
-// evicted it, another Empty ACK if it was one (emptyAck). A copy of a response
-// gets another Empty ACK in any case. The reply to another message
-// with its message ID, also that to an earlier verified request, which has
-// another arrival, is not the reply to it. The caller holds oscoreMu.
-func (cc *Conn) recordOSCOREReplyLocked(id int32, arrival uint64, emptyAck bool) {
-	mid := id - verifiedResponseID(0)
-	if response, ok := cc.oscoreResponses[mid]; ok && response.arrival == arrival {
-		response.acknowledged = true
-		cc.oscoreResponses[mid] = response
+// oscoreMessagesOfLocked returns the records to which the message id, a number
+// that receivedMessageID returned for a message that OSCORE verified, belongs,
+// and its message ID. The caller holds oscoreMu.
+func (cc *Conn) oscoreMessagesOfLocked(id int32) (*udpOSCOREMessages, int32) {
+	if id >= verifiedResponseID(0) {
+		return &cc.oscoreResponses, id - verifiedResponseID(0)
 	}
-	mid = id - verifiedMessageID(0)
-	if request, ok := cc.oscoreRequests[mid]; ok && request.arrival == arrival {
-		request.replied = true
-		request.acknowledged = emptyAck
-		cc.oscoreRequests[mid] = request
-	}
+	return &cc.oscoreRequests, id - verifiedMessageID(0)
 }
 
 // isReset reports whether the reply m is a Reset to be sent.
@@ -5156,7 +5243,7 @@ func isReset(m *pool.Message) bool {
 	return m.IsModified() && m.Type() == message.Reset && m.Code() == codes.Empty
 }
 
-// recordOSCOREReset records, as recordOSCOREReplyLocked does for a reply,
+// recordOSCOREReset records, as addOrderedResponseToCache does for a reply,
 // whether the confirmable message id is rejected with a Reset. The Reset is not
 // cached: it is built anew for a copy of the message. A later message with that
 // message ID, which has another arrival, is not rejected with it.
@@ -5166,15 +5253,9 @@ func (cc *Conn) recordOSCOREReset(id int32, arrival uint64, rejected bool) {
 	}
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
-	mid := id - verifiedResponseID(0)
-	if response, ok := cc.oscoreResponses[mid]; ok && response.arrival == arrival {
-		response.rejected = rejected
-		cc.oscoreResponses[mid] = response
-	}
-	mid = id - verifiedMessageID(0)
-	if request, ok := cc.oscoreRequests[mid]; ok && request.arrival == arrival {
-		request.rejected = rejected
-		cc.oscoreRequests[mid] = request
+	messages, mid := cc.oscoreMessagesOfLocked(id)
+	if received := messages.ofArrival(mid, arrival); received != nil {
+		received.rejected = rejected
 	}
 }
 

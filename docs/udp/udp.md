@@ -400,6 +400,22 @@ a limit of 196608 or more never evicts. A block of an Outer Block-wise transfer
 is verified only as part of the whole message, so it counts as any other
 message: it is a duplicate of a plaintext message with its message ID.
 
+A connection may serve several OSCORE senders, each with message IDs of its own.
+Requests of two of them with the same message ID are both handled. The cache
+holds only the response to the later one. A duplicate of the earlier one gets an
+Empty Acknowledgement again if that was its answer, and is ignored otherwise.
+A second, different request of the same sender with a message ID that is still
+known is refused.
+
+To recognize duplicates, a connection also records each protected request and
+each protected confirmable response for the exchange lifetime, in about 150
+bytes. The limit of the cache applies to the recorded requests and, separately,
+to the recorded responses, also when a custom cache is set. When a record is
+evicted, its message ID is remembered as described below for responses, in up to
+80 KiB for requests and 80 KiB for responses. A late duplicate is then refused
+by OSCORE as a replay, but without an error response, and gets an Empty
+Acknowledgement again if that was the answer.
+
 When the cache is full, it evicts the oldest response, the one that expires
 first; expired responses are always removed before a live one is evicted. An
 evicted response cannot be sent again, but its message ID is remembered for

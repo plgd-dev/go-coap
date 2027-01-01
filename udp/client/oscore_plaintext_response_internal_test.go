@@ -455,10 +455,10 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			protected := newPlaintextResponse(cc, codes.Content, token)
 			defer cc.ReleaseMessage(protected)
 			protected.SetMessageID(mid)
-			cc.recordIncomingOSCOREResponse(protected, []byte("protected"))
+			cc.recordIncomingOSCOREResponse(protected, nil, []byte("protected"))
 		}},
 		{name: "Message ID of a protected request", setup: func(cc *Conn, _ *pool.Message) {
-			cc.oscoreRequests = map[int32]udpOSCORERequest{mid: {expires: time.Now().Add(time.Minute)}}
+			cc.oscoreRequests.add(&udpOSCOREMessage{mid: mid, expires: time.Now().Add(time.Minute)})
 		}},
 		{name: "Message ID of a message being handled", setup: func(cc *Conn, _ *pool.Message) {
 			_, err := cc.addPendingMessage(mid, 1, time.Now())

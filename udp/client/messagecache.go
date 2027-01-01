@@ -53,8 +53,9 @@ type responseTracker interface {
 	// storeReceived stores msg as Store does, but it expires ExchangeLifetime
 	// after receivedAt, the time the request was received; zero means now. It
 	// takes the place of a response stored earlier with the same or a lower
-	// order, unless order is zero.
-	storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) error
+	// order, unless order is zero. It reports whether msg was stored: not when
+	// it keeps the earlier response, or when msg has expired already.
+	storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) (bool, error)
 }
 
 type messageCacheEntry struct {
@@ -129,13 +130,14 @@ func (m *messageCache) Load(key string, msg *pool.Message) (bool, error) {
 // Store stores a message in the cache. The first response stored for a key
 // is kept until it expires.
 func (m *messageCache) Store(key string, msg *pool.Message) error {
-	return m.storeReceived(key, msg, time.Time{}, 0)
+	_, err := m.storeReceived(key, msg, time.Time{}, 0)
+	return err
 }
 
-func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) error {
+func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) (bool, error) {
 	marshaledResp, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
-		return err
+		return false, err
 	}
 	emptyAck := msg.Code() == codes.Empty && msg.Type() == message.Acknowledgement
 	m.mu.Lock()
@@ -148,11 +150,11 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 	if isExpired(expires, now) {
 		// Handling took longer than the exchange lifetime: a duplicate can
 		// no longer arrive.
-		return nil
+		return false, nil
 	}
 	if entry, ok := m.entries[key]; ok {
 		if !isExpired(entry.expires, now) && (order == 0 || order < entry.order) {
-			return nil
+			return false, nil
 		}
 		m.remove(entry)
 	}
@@ -167,7 +169,7 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 		m.remove(evicted)
 		m.addTombstone(evicted, now)
 	}
-	return nil
+	return true, nil
 }
 
 // insert links entry into the queue by its expiration. It requires mu to be
@@ -331,8 +333,9 @@ func (t *messageIDTombstones) generation(at time.Time) int64 {
 }
 
 // add records mid until the start of the generation of expires. Callers pass
-// expires in [now, now+ExchangeLifetime], the lifetime of a cached response.
-func (t *messageIDTombstones) add(mid uint16, expires, now time.Time, emptyAck bool) {
+// expires in [now, now+ExchangeLifetime], the lifetime of a cached response. It
+// returns the index of the bitmap that holds mid, or false if none does.
+func (t *messageIDTombstones) add(mid uint16, expires, now time.Time, emptyAck bool) (int, bool) {
 	if expires.After(now.Add(ExchangeLifetime)) {
 		// A later expiration could share a bitmap with a live generation.
 		expires = now.Add(ExchangeLifetime)
@@ -340,9 +343,10 @@ func (t *messageIDTombstones) add(mid uint16, expires, now time.Time, emptyAck b
 	g := t.generation(expires)
 	if g <= t.generation(now) {
 		// The tombstone would already have ended.
-		return
+		return 0, false
 	}
-	b := &t.generations[g%tombstoneGenerations]
+	index := int(g % tombstoneGenerations)
+	b := &t.generations[index]
 	if !b.used || b.generation != g {
 		// The generation that used this bitmap has ended: g is at most
 		// tombstoneGenerations ahead of now, so g-tombstoneGenerations is not.
@@ -352,6 +356,7 @@ func (t *messageIDTombstones) add(mid uint16, expires, now time.Time, emptyAck b
 	}
 	b.mids.set(mid, true)
 	t.emptyAck.set(mid, emptyAck)
+	return index, true
 }
 
 func (t *messageIDTombstones) state(mid uint16, now time.Time) responseState {

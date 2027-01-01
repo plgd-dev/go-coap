@@ -298,10 +298,6 @@ func testOSCOREResponseOfEarlierRequestIsNotCachedForLaterOne(t *testing.T, s *m
 	store := func(arrival uint64, body string) {
 		resp := pool.NewMessage(context.Background())
 		resp.SetMessage(message.Message{Code: codes.Content, Type: message.Acknowledgement, MessageID: mid, Payload: []byte(body)})
-		if arrival == 0 {
-			require.NoError(t, s.cc.addProcessingErrorResponseToCache(verifiedMessageID(mid), resp))
-			return
-		}
 		ctx := context.WithValue(context.Background(), udpOSCORERequestContextKey{}, udpOSCORERequestContext{arrival: arrival})
 		require.NoError(t, s.cc.addVerifiedResponseToCache(ctx, mid, resp))
 	}
@@ -314,18 +310,29 @@ func testOSCOREResponseOfEarlierRequestIsNotCachedForLaterOne(t *testing.T, s *m
 		require.NoError(t, err)
 		return string(body)
 	}
-	s.cc.oscoreRequests[mid] = udpOSCORERequest{arrival: 2}
+	receive := func(arrival uint64) *udpOSCOREMessage {
+		s.cc.oscoreMu.Lock()
+		defer s.cc.oscoreMu.Unlock()
+		request := &udpOSCOREMessage{mid: mid, arrival: arrival}
+		s.cc.oscoreRequests.add(request)
+		s.cc.oscoreRequests.keep(request, time.Now())
+		return request
+	}
+	second := receive(2)
 	store(1, "first")
-	require.False(t, s.cc.oscoreRequests[mid].replied)
+	require.False(t, second.replied)
 	store(2, "second")
-	require.True(t, s.cc.oscoreRequests[mid].replied)
+	require.True(t, second.replied)
 	store(1, "first")
 	require.Equal(t, "second", cached())
 	store(3, "third")
 	require.Equal(t, "third", cached())
-	s.cc.oscoreRequests[mid] = udpOSCORERequest{arrival: 4}
-	store(0, "error found on receipt")
-	require.Equal(t, "error found on receipt", cached())
+	fourth := receive(4)
+	store(4, "fourth")
+	require.Equal(t, "fourth", cached())
+	require.True(t, fourth.cached)
+	require.True(t, second.replied)
+	require.False(t, second.cached, "a copy of the second request would get the reply to the fourth")
 	if cache, ok := s.cc.responseMsgCache.(*messageCache); ok {
 		require.Equal(t, 1, cache.length())
 	}
@@ -705,9 +712,10 @@ func TestOSCOREReceiptOfResponseWithContextOfRequest(t *testing.T) {
 		resp.SetMessageID(mid)
 		require.Equal(t, receipt{id: mid}, s.cc.receiptOf(resp), "no connection verified the response")
 		s.cc.setResponseProtection(resp, responseprotection.Verified)
-		s.cc.recordIncomingOSCOREResponse(resp, []byte("response"))
+		s.cc.recordIncomingOSCOREResponse(resp, nil, []byte("response"))
 		s.cc.oscoreMu.Lock()
-		arrival := s.cc.oscoreResponses[mid].arrival
+		received := s.cc.oscoreResponses.byMessageID[mid]
+		arrival := received[len(received)-1].arrival
 		s.cc.oscoreMu.Unlock()
 		require.Equal(t, receipt{id: verifiedResponseID(mid), arrival: arrival}, s.cc.receiptOf(resp))
 	}
@@ -1118,9 +1126,7 @@ func TestOSCOREResetIsNotOfLaterResponse(t *testing.T) {
 	<-handled
 	written := s.session.writtenCount()
 	s.cc.oscoreMu.Lock()
-	first := s.cc.oscoreResponses[mid]
-	first.expires = time.Now().Add(-time.Second)
-	s.cc.oscoreResponses[mid] = first
+	s.cc.oscoreResponses.byMessageID[mid][0].expires = time.Now().Add(-time.Second)
 	s.cc.oscoreMu.Unlock()
 	s.cc.pendingMessagesMutex.Lock()
 	clear(s.cc.pendingMessages)
@@ -1147,7 +1153,7 @@ func TestOSCOREEmptyAckIsNotOfLaterResponse(t *testing.T) {
 		defer s.cc.ReleaseMessage(resp)
 		resp.SetMessageID(mid)
 		s.cc.setResponseProtection(resp, responseprotection.Verified)
-		s.cc.recordIncomingOSCOREResponse(resp, []byte(datagram))
+		s.cc.recordIncomingOSCOREResponse(resp, nil, []byte(datagram))
 		return s.cc.receiptOf(resp)
 	}
 	acknowledged := func(arrival uint64) bool {
@@ -1157,7 +1163,8 @@ func TestOSCOREEmptyAckIsNotOfLaterResponse(t *testing.T) {
 		require.NoError(t, s.cc.addOrderedResponseToCache(verifiedResponseID(mid), arrival, ack))
 		s.cc.oscoreMu.Lock()
 		defer s.cc.oscoreMu.Unlock()
-		return s.cc.oscoreResponses[mid].acknowledged
+		newest := s.cc.oscoreResponses.byMessageID[mid]
+		return newest[len(newest)-1].acknowledged
 	}
 	// repeat receives the later response again and returns how many replies it
 	// got.
@@ -1187,12 +1194,12 @@ func TestOSCOREEmptyAckInCacheIsNotOfLaterResponse(t *testing.T) {
 	defer s.cc.ReleaseMessage(resp)
 	resp.SetMessageID(mid)
 	s.cc.setResponseProtection(resp, responseprotection.Verified)
-	s.cc.recordIncomingOSCOREResponse(resp, []byte("first"))
+	s.cc.recordIncomingOSCOREResponse(resp, nil, []byte("first"))
 	ack := s.cc.AcquireMessage(s.cc.Context())
 	defer s.cc.ReleaseMessage(ack)
 	setEmptyAcknowledgementMessage(ack, mid)
 	require.NoError(t, s.cc.addOrderedResponseToCache(verifiedResponseID(mid), s.cc.receiptOf(resp).arrival, ack))
-	s.cc.recordIncomingOSCOREResponse(resp, []byte("later"))
+	s.cc.recordIncomingOSCOREResponse(resp, nil, []byte("later"))
 
 	written := s.session.writtenCount()
 	handled, err := s.cc.processIncomingOSCOREResponseRetransmission(resp, []byte("later"))
