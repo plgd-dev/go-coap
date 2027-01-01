@@ -55,6 +55,8 @@ type Message struct {
 	matchedByMessageID bool
 	responseProtection responseprotection.State
 	receivedCtx        context.Context
+	// answersRegistration is set and cleared as matchedByMessageID is.
+	answersRegistration bool
 
 	// local vars
 	bufferUnmarshal []byte
@@ -257,6 +259,7 @@ func (r *Message) Reset() {
 	r.matchedByMessageID = false
 	r.responseProtection = responseprotection.Undecided
 	r.receivedCtx = nil
+	r.answersRegistration = false
 	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = nil
@@ -700,6 +703,25 @@ func (r *Message) SetReceivedContext(ctx context.Context) {
 // SetContext and SetMessage keep it, Clone copies it and Reset clears it.
 func (r *Message) ReceivedContext() context.Context {
 	return r.receivedCtx
+}
+
+// SetAnswersRegistration stores transient transport state for a message that
+// answers an Observe registration (see AnswersRegistration).
+func (r *Message) SetAnswersRegistration(answers bool) {
+	r.answersRegistration = answers
+}
+
+// AnswersRegistration reports whether the request that the transport matched
+// this message to by message ID registers an observation or refreshes its
+// registration (RFC 7641 section 3.3.1), or asks for the next block of the
+// response to such a request: the message then does not answer a
+// later deregistration with the same token. With OSCORE it also reports that
+// for a response that refuses such a request and that was verified with the
+// exchange of it, e.g. a separate response. Without OSCORE a separate response
+// cannot be told so. Like MatchedByMessageID, it is set on receipt, and Reset
+// clears it.
+func (r *Message) AnswersRegistration() bool {
+	return r.answersRegistration
 }
 
 // Hijack takes ownership of a received message from the transport, which then

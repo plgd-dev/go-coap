@@ -13,11 +13,27 @@
 // block-wise transfer is matched if its first block is. A separate response,
 // sent after an empty acknowledgement, and any response over TCP cannot be
 // told from a late notification.
+//
+// A client may also refresh its registration while it observes, by sending it
+// again with the same token (RFC 7641 section 3.3.1). The piggybacked response
+// to the refresh is matched by message ID too, but to the refresh: it does not
+// answer a deregistration sent since, with or without Observe, and is handled
+// as a late notification (see pool.Message.AnswersRegistration). Only the
+// first such acknowledgement is matched. Without Observe, as when the server
+// refused the refresh, a duplicate of it, or a separate response to the
+// refresh, cannot be told from the response to the deregistration, unless
+// OSCORE protects it: it is verified with the exchange of the refresh, and
+// marked too, also over TCP. A response without Observe that follows an accepted
+// registration ends the observation, and completes a deregistration. The rest of
+// a response in blocks counts as matched to the refresh when it is piggybacked
+// on the acknowledgement of a request for it. Once the first block of another
+// response comes, it takes the place of an unfinished response to the refresh.
 package deregistration
 
 import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 )
@@ -35,8 +51,18 @@ func IsLateNotification(request, response *pool.Message) bool {
 	return IsRequest(request) && isNotification(response)
 }
 
+// IsRegistration reports whether msg, a message of this endpoint, is a request
+// that registers an observation or refreshes its registration. A notification
+// with Observe 0 is none.
+func IsRegistration(msg *pool.Message) bool {
+	observe, err := msg.Observe()
+	return err == nil && observe == 0 && codes.IsRequestClassCode(msg.Code())
+}
+
+// isNotification reports whether response, received on the token of a
+// deregistration, does not answer it.
 func isNotification(response *pool.Message) bool {
-	return response.HasOption(message.Observe) && !response.MatchedByMessageID()
+	return response.AnswersRegistration() || response.HasOption(message.Observe) && !response.MatchedByMessageID()
 }
 
 // Tracker records the deregistrations in flight on a connection.

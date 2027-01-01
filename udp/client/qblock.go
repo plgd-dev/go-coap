@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -220,6 +221,9 @@ type qBlockRoute struct {
 	// and empty for the responses of a request exchange. It is set before the
 	// route is published.
 	observationToken string
+	// deregisters is set, under mu, once a deregistration is sent over the
+	// route: a response to the registration does not answer it.
+	deregisters bool
 }
 
 // qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
@@ -353,6 +357,11 @@ func (r *qBlockRoute) Send(msg *pool.Message) error {
 	r.cc.qRoutesMu.Unlock()
 	if !bound {
 		return errors.New("Q-Block request token is not bound to this body")
+	}
+	if deregistration.IsRequest(msg) {
+		r.mu.Lock()
+		r.deregisters = true
+		r.mu.Unlock()
 	}
 	return r.cc.SendQBlock(msg)
 }
@@ -619,9 +628,10 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 		// (see qBlockNotificationFresher).
 		copyMsg.SetContext(context.WithValue(copyMsg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
 	}
-	// A piggybacked response to a deregistration is told by it (see
+	// A piggybacked response to a deregistration is told by them (see
 	// deregistration.IsLateNotification).
 	copyMsg.SetMatchedByMessageID(msg.MatchedByMessageID())
+	copyMsg.SetAnswersRegistration(msg.AnswersRegistration())
 	return r.enqueueLocked(copyMsg)
 }
 
@@ -639,8 +649,10 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 // notification, such as a missing-blocks report (RFC 9177 §5), an error, the
 // final response or any response piggybacked on an ACK, such as the one to a
 // deregistration, is given up only for lack of anything else; a separate
-// payload of such a response counts as a Q-Block2 payload. The responses kept
-// stay in the order they came.
+// payload of such a response counts as a Q-Block2 payload. On the route of a
+// deregistration, a response that answers the registration or its refresh goes
+// with the superseded notifications. The responses kept stay in the order they
+// came.
 // It returns an error when it gave up a response, for the caller to report
 // with reportQBlockRouteError once it has released r.mu;
 // errQBlockRouteUnprotectedErrorGivenUp for an unprotected OSCORE error.
@@ -655,7 +667,7 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 		victim := qBlockRouteUnprotectedError(r.messages)
 		unprotected := victim >= 0
 		if !unprotected {
-			victim = qBlockRouteVictim(r.messages)
+			victim = qBlockRouteVictim(r.messages, r.deregisters)
 		}
 		given := r.messages[victim].msg
 		r.messages = slices.Delete(r.messages, victim, victim+1)
@@ -686,20 +698,23 @@ func qBlockRouteUnprotectedError(queued []qBlockQueuedResponse) int {
 	return -1
 }
 
-// isQBlockRouteNotification tells a notification from a response to the
+// isQBlockRouteNotification tells a notification, also one piggybacked on the
+// ACK of a registration or of its refresh, from a response to the
 // deregistration, which may carry Observe too (see
 // deregistration.IsLateNotification), and from any other response: only a
 // success (2.xx) response is a notification (RFC 7641 §4.2), and a 2.31
 // (Continue) is a step of a Q-Block1 transfer (RFC 9177 §3.3).
 func isQBlockRouteNotification(msg *pool.Message) bool {
 	code := msg.Code()
-	return msg.HasOption(message.Observe) && !msg.MatchedByMessageID() &&
+	return msg.HasOption(message.Observe) &&
+		(!msg.MatchedByMessageID() || msg.AnswersRegistration()) &&
 		code>>5 == 2 && code != codes.Continue
 }
 
 // qBlockRouteVictim returns the index of the response to give up: the stalest
 // superseded notification, or else the newest of the least needed responses.
-func qBlockRouteVictim(queued []qBlockQueuedResponse) int {
+// deregisters tells that the route is that of a deregistration.
+func qBlockRouteVictim(queued []qBlockQueuedResponse, deregisters bool) int {
 	freshest := -1
 	for i, q := range queued {
 		if isQBlockRouteNotification(q.msg) && (freshest < 0 || qBlockNotificationFresher(q, queued[freshest])) {
@@ -708,6 +723,10 @@ func qBlockRouteVictim(queued []qBlockQueuedResponse) int {
 	}
 	duplicates := qBlockRouteDuplicates(queued)
 	keep := func(i int) int {
+		if deregisters && queued[i].msg.AnswersRegistration() {
+			// The receiver skips it (see deregistration.IsLateNotification).
+			return 0
+		}
 		return qBlockRouteKeep(queued, freshest, duplicates[i], queued[i])
 	}
 	victim := len(queued) - 1

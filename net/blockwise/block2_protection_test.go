@@ -2238,8 +2238,9 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 					defer cc.ReleaseMessage(incoming)
 					incoming.SetCode(test.code)
 					incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
-					guard, locked, err := bw.getOrCreateReceivedMessageGuard(
-						incoming, exchangeKey, blockwiseKey{}, keyCase.sendingKey, bw.sendingMessagesCache.Load(cachedKey), time.Now().Add(-time.Second), nil)
+					guard, locked, err := bw.getOrCreateReceivedMessageGuard(incoming, receivedBlock{
+						exchangeKey: exchangeKey, sendingKey: keyCase.sendingKey, sending: bw.sendingMessagesCache.Load(cachedKey),
+					}, time.Now().Add(-time.Second))
 					require.NoError(t, err)
 					require.True(t, locked)
 					guard.Release(1)

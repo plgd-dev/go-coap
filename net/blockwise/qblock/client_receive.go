@@ -528,12 +528,8 @@ func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (boo
 	if !terminal && s.skipAbandoned(response, etag, sequence, sequenceErr) {
 		return true, nil
 	}
-	if changed && s.observePresent {
-		newer := s.isNewerSequence(response, sequence, sequenceErr)
-		if !newer && !terminal {
-			return true, nil
-		}
-		s.dropBody()
+	if changed && s.skipOtherBody(response, sequence, sequenceErr, terminal) {
+		return true, nil
 	}
 	if s.assembly == nil {
 		s.terminal = terminal
@@ -552,6 +548,49 @@ func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (boo
 		}
 	}
 	return false, nil
+}
+
+// skipOtherBody reports whether response, a payload of another body than the
+// one being received, is skipped. Otherwise the body being received is
+// released when response may take its place.
+func (s *q2BodyReceiver[C]) skipOtherBody(response *pool.Message, sequence uint32, sequenceErr error, terminal bool) bool {
+	switch {
+	case deregistration.IsRequest(s.req):
+		if !s.replaceableByDeregistration() {
+			// A payload on the token of a request for blocks of this body
+			// (see bodyTokens) is no rest of another response: the body
+			// changed at the server and cannot be completed.
+			_, current := s.bodyTokens[string(response.Token())]
+			return !current
+		}
+		if !q2StartsRepresentation(response) {
+			return true
+		}
+	case s.observePresent:
+		if !s.isNewerSequence(response, sequence, sequenceErr) && !terminal {
+			return true
+		}
+	default:
+		return false
+	}
+	s.dropBody()
+	return false
+}
+
+// replaceableByDeregistration reports whether the body being received for a
+// deregistration may be the rest of the response to a refresh of the
+// registration, whose payloads after the first are not matched by message ID:
+// its first payload has not come. The first payload of another body, or a
+// response in one message, then takes its place, and once the first payload
+// of a body came, the payloads of another one are skipped. A body of the same
+// representation is not told apart, and one of which nothing else comes is
+// completed: without Observe, both tell that the observation ended.
+func (s *q2BodyReceiver[C]) replaceableByDeregistration() bool {
+	if s.assembly == nil || !deregistration.IsRequest(s.req) {
+		return false
+	}
+	next, _ := s.assembly.FirstMissing()
+	return next == 0
 }
 
 // skipAbandoned reports whether a payload received after a notification was
@@ -912,11 +951,15 @@ func (s *q2BodyReceiver[C]) ignored() (*pool.Message, bool, error) {
 // RFC 9177 and fail the transfer as before, and responses on the request
 // token are handled by requestTokenResponse.
 func (s *q2BodyReceiver[C]) handleUnblockedResponse(response *pool.Message) (*pool.Message, bool, error) {
+	onRequestToken := bytes.Equal(response.Token(), s.req.Token())
+	if onRequestToken && s.replaceableByDeregistration() {
+		s.dropBody()
+	}
 	if s.assembly == nil && !s.abandoned {
 		result, err := s.unblocked(response)
 		return result, true, err
 	}
-	if bytes.Equal(response.Token(), s.req.Token()) {
+	if onRequestToken {
 		return s.requestTokenResponse(response)
 	}
 	if _, current := s.bodyTokens[string(response.Token())]; !current {

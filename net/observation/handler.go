@@ -1053,6 +1053,7 @@ func (o *Observation[C]) enqueue(r *pool.Message, final bool) (bool, error) {
 	}
 	o.releasePending()
 	kept.SetMatchedByMessageID(r.MatchedByMessageID())
+	kept.SetAnswersRegistration(r.AnswersRegistration())
 	o.callbacks.pending = kept
 	o.callbacks.pendingGeneration = kept.Generation()
 	o.callbacks.pendingFinal = final

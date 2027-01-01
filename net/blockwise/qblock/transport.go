@@ -130,10 +130,14 @@ func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline 
 }
 
 // isLateNotificationTo returns the late notification test for request (see
-// package deregistration).
+// package deregistration), sent in Q-Block1 payloads. The body of a response
+// to a deregistration starts with its first payload: another one before it may
+// belong to the response to a refresh of the registration, so it does not end
+// the upload. When it is one of the response, it is requested again.
 func isLateNotificationTo(request *pool.Message) func(*pool.Message) bool {
 	return func(response *pool.Message) bool {
-		return deregistration.IsLateNotification(request, response)
+		return deregistration.IsLateNotification(request, response) ||
+			deregistration.IsRequest(request) && !q2StartsRepresentation(response)
 	}
 }
 

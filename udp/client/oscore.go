@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
@@ -53,9 +54,22 @@ type udpOSCOREExchange struct {
 	registration *udpOSCORERegistration
 }
 
-// udpOSCORERegistration identifies an Observe registration by its address, so
-// it must not be of size zero.
-type udpOSCORERegistration struct{ _ byte }
+// udpOSCORERegistration identifies an Observe registration, or a refresh of it,
+// by its address.
+type udpOSCORERegistration struct {
+	// accepted is set once a response with Observe answered it. A response
+	// without Observe refuses it before that, and ends the observation after.
+	accepted atomic.Bool
+}
+
+// markRefusal records on resp, verified with the exchange of r or of a
+// continuation of a response to it, whether it refuses r. The message keeps
+// that also when a processor or a Q-Block route replaces its context.
+func (r *udpOSCORERegistration) markRefusal(resp *pool.Message, hasObserve bool) {
+	if !hasObserve && !r.accepted.Load() {
+		resp.SetAnswersRegistration(true)
+	}
+}
 
 // oscoreRegistrationContextKey is the key of the *udpOSCORERegistration that a
 // response answers, in the context of the response.
@@ -204,10 +218,11 @@ func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 // message was matched to a request by message ID.
 func setMessagePreservingControlMessage(msg *pool.Message, replacement message.Message) {
 	controlMessage := msg.ControlMessage()
-	matched := msg.MatchedByMessageID()
+	matched, answersRegistration := msg.MatchedByMessageID(), msg.AnswersRegistration()
 	msg.SetMessage(replacement)
 	msg.SetControlMessage(controlMessage)
 	msg.SetMatchedByMessageID(matched)
+	msg.SetAnswersRegistration(answersRegistration)
 }
 
 type oscoreOuterBlockwiseContextKey struct{ connctx.MessageKey }
@@ -639,6 +654,12 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 		return fmt.Errorf("decode OSCORE response option: %w", err)
 	}
 	hasObserve := plaintext.Options.HasOption(message.Observe)
+	if hasObserve && exchange.registration != nil && !usedCancelExchange {
+		// Before the exchange is updated, so that a final response handled
+		// concurrently, which ends that exchange, finds the registration
+		// accepted.
+		exchange.registration.accepted.Store(true)
+	}
 	if err := cc.updateOSCOREExchangeResponse(key, exchange, usedCancelExchange, hasObserve, plaintext.Options); err != nil {
 		return err
 	}
@@ -647,6 +668,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	}
 	setMessagePreservingControlMessage(resp, plaintext)
 	if exchange.registration != nil && !usedCancelExchange {
+		exchange.registration.markRefusal(resp, hasObserve)
 		resp.SetContext(context.WithValue(
 			observationinstance.WithRegistrationAnswer(resp.Context()),
 			oscoreRegistrationContextKey{}, exchange.registration,
