@@ -909,6 +909,30 @@ func TestSeparateResponseKeepsTheReservationItTookUntilItIsStored(t *testing.T) 
 	require.False(t, ok)
 }
 
+// The expiration pass releases the map of the reservations of running handlers
+// once it is empty, and keeps the reservation of a handler that still runs.
+func TestCheckExpirationsReleasesEmptyHandlerReservations(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 5683}
+	reservation := bw.newSendingReservation(remote, message.Token{0x0a}, blockProtectionIdentity{})
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	require.True(t, reservation.acquire(req))
+
+	bw.CheckExpirations(time.Now())
+	require.Len(t, bw.handlerReservations.held, 1)
+
+	reservation.done()
+	bw.CheckExpirations(time.Now())
+	require.Nil(t, bw.handlerReservations.held)
+
+	reservation = bw.newSendingReservation(remote, message.Token{0x0a}, blockProtectionIdentity{})
+	require.True(t, reservation.acquire(req))
+	require.Len(t, bw.handlerReservations.held, 1)
+	reservation.done()
+}
+
 func TestSendingStoreLimitIsRecomputedAfterReclaim(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
 	fillSendingMessagesCache(t, bw, testKey(1))

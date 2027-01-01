@@ -265,6 +265,17 @@ func (h *handlerReservations) add(exchange exchangeIdentity, release func()) (*h
 	}
 }
 
+// releaseEmpty drops the map when it holds nothing, as deleting its entries
+// does not free it, about 1 KB. Doing so after each request would allocate the
+// map again for the next one.
+func (h *handlerReservations) releaseEmpty() {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	if len(h.held) == 0 {
+		h.held = nil
+	}
+}
+
 // take takes a reservation of a request of exchange whose handler runs for a
 // response the handler writes, once, and returns the function that releases
 // it once the transfer of the response is stored, or not. It reports false
@@ -1198,6 +1209,7 @@ func (b *BlockWise[C]) CheckExpirations(now time.Time) {
 	b.receivingMessagesCache.CheckExpirations(now)
 	b.sendingMessagesCache.CheckExpirations(now)
 	b.qblock.CheckExpirations(now)
+	b.handlerReservations.releaseEmpty()
 }
 
 // storeSendingMessage stores a transfer that onExpire unindexes, within the
