@@ -583,10 +583,10 @@ type Conn struct {
 	qDatagramLimit       uint32
 	qRateMu              sync.Mutex
 	qRateWake            chan struct{}
-	qPeerActivity        time.Time
-	qLastControl         time.Time
+	qPeerProgress        uint64
+	qControlProgress     uint64
 	qControlNotBefore    time.Time
-	qLastBody            time.Time
+	qBodyProgress        uint64
 	qBodyNotBefore       time.Time
 	qRoutesMu            sync.Mutex
 	qRoutes              map[string]*qBlockRoute

@@ -100,10 +100,12 @@ func TestQBlockRecoveryNotSentAfterRequest(t *testing.T) {
 			if code == codes.FETCH {
 				body = []byte("query")
 				session.writeHook = func(sent *pool.Message) {
-					// The requests for blocks have used up the rate.
+					// The requests for blocks have used up the rate since
+					// the payload below, which counts as progress of the
+					// peer twice: when received and when routed.
 					cc.qRateMu.Lock()
-					cc.qLastControl = time.Now().Add(time.Hour)
-					cc.qControlNotBefore = cc.qLastControl
+					cc.qControlProgress = cc.qPeerProgress + 2
+					cc.qControlNotBefore = time.Now().Add(time.Hour)
 					cc.qRateMu.Unlock()
 					receiveQFirstPayload(t, cc, sent)
 				}

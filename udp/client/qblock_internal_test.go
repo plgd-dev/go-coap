@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -78,6 +79,42 @@ func TestQBlockProbingRateAndPeerProgress(t *testing.T) {
 	msg.SetToken([]byte("body-b"))
 	msg.SetContext(canceled)
 	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled)
+}
+
+// A response may be handled at the same clock reading as the request it
+// answers was charged: the clock of some systems advances in steps longer than
+// a round trip. It still removes the unresponsive-peer gate, or a request for
+// the missing payloads is held for one second per byte of it. The clock of a
+// synctest bubble stands still while the test runs.
+func TestQBlockPeerProgressAtTheTimeOfTheCharge(t *testing.T) {
+	control := qControlMessage()
+	body := qControlMessage()
+	body.SetCode(codes.PUT)
+	body.Remove(message.QBlock2)
+	body.SetOptionUint32(message.QBlock1, 8)
+	body.SetOptionUint32(message.Size1, 1024)
+	require.NoError(t, body.SetRequestTag([]byte("body")))
+	for _, tt := range []struct {
+		name string
+		msg  *pool.Message
+	}{
+		{"control", control},
+		{"body", body},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cc := &Conn{session: qContextSession{ctx: context.Background()}}
+				start := time.Now()
+				require.NoError(t, cc.qBlockProbeRate(tt.msg))
+				cc.qBlockPeerProgress()
+				require.NoError(t, cc.qBlockProbeRate(tt.msg))
+				require.Zero(t, time.Since(start), "the peer responded, so the next message is not held")
+
+				require.NoError(t, cc.qBlockProbeRate(tt.msg))
+				require.Greater(t, time.Since(start), time.Second, "without a response since, the message is held")
+			})
+		})
+	}
 }
 
 func TestQBlockFetchBodyPayloadIsNotChargedAsControl(t *testing.T) {
@@ -2167,7 +2204,7 @@ func TestQBlockObservationRouteLegacyBlock2(t *testing.T) {
 			}
 			require.Equal(t, !tc.legacy, cc.routeQBlockResponse(msg))
 			cc.qRateMu.Lock()
-			progressed := !cc.qPeerActivity.IsZero()
+			progressed := cc.qPeerProgress > 0
 			cc.qRateMu.Unlock()
 			require.True(t, progressed, "a response is progress of the peer")
 		})
