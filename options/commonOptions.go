@@ -207,12 +207,13 @@ func WithOSCOREOuterBlockwiseMaxReassembledPayloadSize(size uint32) OSCOREOuterB
 	return OSCOREOuterBlockwiseMaxReassembledPayloadSizeOpt{size: size}
 }
 
-// OSCOREProxyOpt enables opaque OSCORE option forwarding on UDP and DTLS server endpoints.
+// OSCOREProxyOpt enables opaque OSCORE option forwarding on UDP, DTLS and TCP server endpoints.
 // The configured handler must validate and forward protected messages.
 type OSCOREProxyOpt struct{}
 
 func (OSCOREProxyOpt) UDPServerApply(cfg *udpServer.Config)   { cfg.OSCOREProxy = true }
 func (OSCOREProxyOpt) DTLSServerApply(cfg *dtlsServer.Config) { cfg.OSCOREProxy = true }
+func (OSCOREProxyOpt) TCPServerApply(cfg *tcpServer.Config)   { cfg.OSCOREProxy = true }
 
 // WithOSCOREProxy allows OSCORE to reach the application handler without
 // decryption. Use only with a handler that validates and forwards OSCORE
