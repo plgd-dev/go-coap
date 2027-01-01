@@ -875,6 +875,20 @@ finishing: a callback that `responsewriter.AfterWrite` registers with that
 context runs once a response to the message is written, at once if it already
 was, and never if none is written.
 
+A handler may leave the response to a FETCH registration empty and answer later.
+Until its first notification, the connection remembers such a registration as
+pending: at most 1024 of them, and after each periodic check for expirations at
+most 32 that are older than 247 s (EXCHANGE_LIFETIME, RFC 7252 §4.8.2), not
+counting those whose first notification is being sent, which are also the last
+ones to be forgotten for a new registration. A notification of a forgotten one
+is still sent, but its blocks after the first cannot be requested. Its first
+notification that is sent makes a pending registration an answered one. Of those
+a connection remembers 4096; when notifications make it more, the one used least
+recently may be forgotten for the next registration, also a pending one. A
+response that No-Response suppresses, without the Observe option, registers
+nothing. A handler that will not answer at all calls `ResponseWriter.Discard`, a
+handler of a router through `mux.Discarder`.
+
 A confirmable notification whose callback runs while it is dispatched is
 acknowledged once that callback returns, without waiting for the callbacks of
 notifications that arrived meanwhile. A confirmable notification that the

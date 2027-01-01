@@ -395,6 +395,54 @@ func TestOuterBlockwiseOSCOREUnchangedHandlerResponseRemainsUnmodified(t *testin
 		"request-only options must not be copied into the empty ACK")
 }
 
+func TestOuterBlockwiseOSCORERejectedRequestIsDiscarded(t *testing.T) {
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("outer blockwise rejected request"),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+	require.NoError(t, err)
+	forged, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: []byte("client"), SenderIDSet: true}).MarshalBinary()
+	require.NoError(t, err)
+
+	for name, option := range map[string][]byte{"plaintext": nil, "not authenticated": forged} {
+		t.Run(name, func(t *testing.T) {
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.FETCH)
+			request.SetType(message.NonConfirmable)
+			request.SetMessageID(0x1234)
+			request.SetToken(message.Token{0x48})
+			request.SetObserve(0)
+			request.SetOptionUint32(message.Block2, uint32(blockwise.SZX1024))
+			if option != nil {
+				request.SetOptionBytes(message.OSCORE, option)
+				request.SetBody(bytes.NewReader(make([]byte, 16)))
+			}
+			writer := responsewriter.New[*Conn](pool.NewMessage(context.Background()), nil)
+			var reported error
+			cc := &Conn{
+				oscoreProcessor:      processor,
+				oscoreRequests:       make(map[int32]udpOSCORERequest),
+				oscoreOuterBlockwise: true,
+				errors:               func(err error) { reported = err },
+			}
+
+			cc.outerBlockwiseRequestHandler(request, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+				t.Error("the handler must not get a request that was rejected")
+			})(writer, request)
+			require.Error(t, reported)
+			code, _, discarded := writer.Discarded()
+			require.True(t, discarded, "a rejected request gets no separate response")
+			require.Equal(t, codes.Empty, code)
+			require.False(t, writer.Message().IsModified())
+		})
+	}
+}
+
 func TestOSCOREOuterBlockwiseRejectsOutgoingPayloadOverLimit(t *testing.T) {
 	for _, test := range []struct {
 		name string

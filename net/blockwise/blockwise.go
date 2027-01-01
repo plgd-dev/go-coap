@@ -11,7 +11,6 @@ import (
 	"net"
 	"runtime"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -71,6 +70,14 @@ const (
 	// maxFetchObservations bounds the FETCH Observe registrations remembered
 	// per connection to resume their notifications.
 	maxFetchObservations = 4096
+	// maxPendingFetchObservations bounds the pending registrations, which
+	// are counted apart from those: see sendingMatch.pendingUntil. All but
+	// keptPendingFetchObservations of them are forgotten once they are older
+	// than pendingFetchObservationLifetime, which is EXCHANGE_LIFETIME (RFC
+	// 7252 section 4.8.2), so a few first notifications may take longer.
+	maxPendingFetchObservations     = 1024
+	keptPendingFetchObservations    = 32
+	pendingFetchObservationLifetime = 247 * time.Second
 )
 
 // ErrSendingMessagesCacheFull reports that an outgoing block-wise transfer
@@ -202,6 +209,10 @@ type BlockWise[C Client] struct {
 	// being written, ended; see settleEndingFetchObservation. It is guarded by
 	// fetchObservationsMutex.
 	endingFetchObservations map[fetchObservation]*endingFetchObservation
+	// pendingFetchObservations is the number of pending registrations in
+	// fetchObservations; see fetchObservationEntry.pending. It is guarded by
+	// fetchObservationsMutex.
+	pendingFetchObservations int
 	// fetchObservationTransfers holds the keys of the stored transfers of each
 	// FETCH observation, so dropping them takes no scan of the cache. It is
 	// guarded by fetchObservationsMutex.
@@ -231,6 +242,16 @@ type handlerReservation struct {
 	// release: the response releases it once its transfer is stored, or
 	// not. It is set under handlerReservations.mutex.
 	used atomic.Bool
+	// written tells which response with the token of the request was written
+	// last with WriteMessage; see handlerReservations.writing.
+	written atomic.Int32
+	// notifications is the number of notifications that were written with it,
+	// without those that were not sent, and sent tells that one was sent.
+	notifications atomic.Int32
+	sent          atomic.Bool
+	// acceptance is that of the registration of the request, which was accepted
+	// for such a notification; see settleAcceptedReservation.
+	acceptance atomic.Pointer[fetchObservationAcceptance]
 }
 
 // handlerReservations holds the reservations of the requests whose handlers
@@ -295,11 +316,92 @@ func (h *handlerReservations) take(exchange exchangeIdentity) (func(), bool) {
 	return nil, false
 }
 
+// The responses of handlerReservation.written; 0 is none.
+const (
+	writtenNotification int32 = iota + 1
+	writtenFinalResponse
+)
+
+// writingNotification records, on the reservations of the requests of exchange
+// whose handlers run now, that a notification is written with WriteMessage,
+// and returns the function to call once it was written, or not: it calls settle
+// with each of them.
+func (h *handlerReservations) writingNotification(exchange exchangeIdentity, settle func(*handlerReservation)) (written func(notSent bool)) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	reservations := slices.Clone(h.held[exchange])
+	for _, reservation := range reservations {
+		reservation.notifications.Add(1)
+		reservation.written.Store(writtenNotification)
+	}
+	return func(notSent bool) {
+		for _, reservation := range reservations {
+			if notSent {
+				reservation.notifications.Add(-1)
+			} else {
+				reservation.sent.Store(true)
+			}
+			settle(reservation)
+		}
+	}
+}
+
+// writing returns a function that records, on the reservations of the requests
+// of exchange whose handlers run now, that response was written with
+// WriteMessage. A FETCH Observe registration is remembered only after its
+// handler returned, so a response written before that does not find it.
+func (h *handlerReservations) writing(exchange exchangeIdentity) (written func(response int32)) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	reservations := slices.Clone(h.held[exchange])
+	return func(response int32) {
+		for _, reservation := range reservations {
+			reservation.written.Store(response)
+		}
+	}
+}
+
 // fetchObservationEntry is the match of a FETCH Observe registration and when
 // it was last used, to evict the least recently used registration.
 type fetchObservationEntry struct {
 	match sendingMatch
 	used  uint64
+	// acceptance is set while the registration is accepted only for
+	// notifications that are still being written.
+	acceptance *fetchObservationAcceptance
+}
+
+// pending reports whether the registration counts as a pending one: no
+// notification was sent for it yet, though one may be being written.
+func (e fetchObservationEntry) pending() bool {
+	return !e.match.pendingUntil.IsZero() || e.acceptance != nil
+}
+
+// settle makes the registration accepted once one of the notifications that it
+// was accepted for was sent, and pending again with the deadline it had once
+// none was.
+func (e *fetchObservationEntry) settle() {
+	acceptance := e.acceptance
+	if acceptance == nil || !acceptance.sent && acceptance.writing > 0 {
+		return
+	}
+	e.acceptance = nil
+	if !acceptance.sent {
+		e.match.pendingUntil = acceptance.pendingUntil
+	}
+}
+
+// fetchObservationAcceptance tells that notifications being written made the
+// pending registration of observation an accepted one: writing is their number,
+// and pendingUntil is the deadline that the registration had. It is used under
+// fetchObservationsMutex.
+type fetchObservationAcceptance struct {
+	observation  fetchObservation
+	pendingUntil time.Time
+	writing      int
+	// sent tells that one of them was sent, also while a final response that
+	// ends the registration is being written.
+	sent bool
 }
 
 // endingFetchObservation is a FETCH Observe registration that a final response
@@ -603,12 +705,19 @@ type sendingMatch struct {
 	// ending is the registration that the final response of a FETCH
 	// observation ended.
 	ending *endingFetchObservation
+	// acceptance, unless nil, tells that the notification accepted a pending
+	// registration; see settleAcceptedFetchObservation.
+	acceptance *fetchObservationAcceptance
 	// generation identifies the registration a notification is sent for; a
 	// notification is stored only while that registration is remembered.
 	generation uint64
 	// requestTag is the Request-Tag of a FETCH Observe registration, as
 	// requestTagOf returns it.
 	requestTag string
+	// pendingUntil, unless it is zero, marks a FETCH Observe registration
+	// that no response with Observe answered yet, so the application may hold
+	// no observer for it, and tells when the registration expires.
+	pendingUntil time.Time
 	// payloadOptions are the options that describe the payload of the
 	// request, see requestPayloadOptions.
 	payloadOptions requestPayloadOptions
@@ -1391,6 +1500,7 @@ func fitsInOneBlock(msg *pool.Message, payloadSize int64, szx SZX, maxMessageSiz
 func (b *BlockWise[C]) CheckExpirations(now time.Time) {
 	b.receivingMessagesCache.CheckExpirations(now)
 	b.sendingMessagesCache.CheckExpirations(now)
+	b.expirePendingFetchObservations(now)
 	b.qblock.CheckExpirations(now)
 	b.handlerReservations.releaseEmpty()
 }
@@ -2526,8 +2636,7 @@ func isRequestPayloadOption(id message.OptionID) bool {
 // requestPayloadOptions holds the options that describe the payload of a
 // request of a method with a body other than FETCH, see
 // stripsRequestPayloadOptions: for Content-Format and for
-// OCF-Content-Format-Version, the values of that option encoded with their
-// lengths in order, or "" when it has none.
+// OCF-Content-Format-Version, what optionValuesDigest returns for that option.
 type requestPayloadOptions struct {
 	contentFormat string
 	version       string
@@ -2538,27 +2647,29 @@ func requestPayloadOptionsOf(code codes.Code, options message.Options) requestPa
 		return requestPayloadOptions{}
 	}
 	return requestPayloadOptions{
-		contentFormat: encodedOptionValues(options, message.ContentFormat),
-		version:       encodedOptionValues(options, message.OCFContentFormatVersion),
+		contentFormat: optionValuesDigest(options, message.ContentFormat),
+		version:       optionValuesDigest(options, message.OCFContentFormatVersion),
 	}
 }
 
-// encodedOptionValues returns the values of the option id in options, each
-// with its length, in order, or "" when there is none. A present option with
-// an empty value differs from none.
-func encodedOptionValues(options message.Options, id message.OptionID) string {
+// optionValuesDigest returns the digest of the values of the option id in
+// options, each with its length, in order, or "" when there is none. A present
+// option with an empty value differs from none. The result is stored with
+// transfers and registrations and is only ever compared, so its size is fixed
+// and not chosen by the peer, which may repeat the option.
+func optionValuesDigest(options message.Options, id message.OptionID) string {
 	if !options.HasOption(id) {
 		return ""
 	}
-	encoded := []byte{1}
+	var stack [keyBufferSize]byte
+	buf := stack[:0]
 	for _, option := range options {
-		if option.ID != id {
-			continue
+		if option.ID == id {
+			buf = appendKeyPart(buf, option.Value)
 		}
-		encoded = binary.BigEndian.AppendUint64(encoded, uint64(len(option.Value)))
-		encoded = append(encoded, option.Value...)
 	}
-	return string(encoded)
+	digest := sha256.Sum256(buf)
+	return string(digest[:])
 }
 
 // admitsContinuation reports whether a continuation whose options that
@@ -2938,24 +3049,12 @@ func newBlock2Lookup(r *pool.Message, keys *requestKeys, payload fetchPayload) *
 	return l
 }
 
-// requestTagOf returns the list of Request-Tag options in options, in
-// order, or "" when there is none. Request-Tag is repeatable, and two requests
-// are matchable only with the same list (RFC 9175 sections 3.2 and 3.3), so
-// every value is encoded with its length. An empty list differs from none, so
-// a present one is returned with a prefix.
+// requestTagOf returns the digest of the list of Request-Tag options in
+// options, or "" when there is none. Request-Tag is repeatable, and two
+// requests are matchable only with the same list (RFC 9175 sections 3.2 and
+// 3.3).
 func requestTagOf(options message.Options) string {
-	if !options.HasOption(message.RequestTag) {
-		return ""
-	}
-	tag := []byte{1}
-	for _, option := range options {
-		if option.ID != message.RequestTag {
-			continue
-		}
-		tag = binary.BigEndian.AppendUint64(tag, uint64(len(option.Value)))
-		tag = append(tag, option.Value...)
-	}
-	return string(tag)
+	return optionValuesDigest(options, message.RequestTag)
 }
 
 // accepts reports, without taking the transfer's lock, whether the
@@ -3434,14 +3533,22 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	release := func() {
 		// Nothing is reserved.
 	}
+	// refused is notSent, also when what the response ended is not put back.
+	notSent, refused := true, true
+	// Recorded before the registration is looked up: the notification then
+	// either finds it, or is seen once it is remembered.
+	notificationWritten := b.writingNotification(request, remoteAddr, identity)
+	defer func() {
+		b.settleEndingFetchObservation(match, notSent)
+		b.settleAcceptedFetchObservation(match, refused)
+		notificationWritten(refused)
+	}()
 	if remoteAddr != nil && !isRequestCode(request.Code()) {
 		match, release, err = b.writtenResponseMatch(request, remoteAddr.String(), identity, exchangeKey, needsSendingTransfer(request, maxSZX, maxMessageSize))
 		if err != nil {
 			return errStartWriting(request, err)
 		}
 	}
-	notSent := true
-	defer func() { b.settleEndingFetchObservation(match, notSent) }()
 	match.awaitAdmission = !isRequestCode(request.Code()) && responseadmission.Announced(request.Context())
 	if !isRequestCode(request.Code()) {
 		match.answered = answeredRequestOf(request, remoteAddr)
@@ -3458,12 +3565,14 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		return errStartWriting(request, err)
 	}
 	first := w.Message().Context()
-	notSent = false
+	finalResponseWritten := b.writingFinalResponse(request, remoteAddr, identity)
+	notSent, refused = false, false
 	err = writeFirstBlock(w.Message(), writeMessage, withdraw)
 	var errNotSent *requestnotsent.Error
 	if !isRequestCode(request.Code()) && errors.As(err, &errNotSent) {
 		// With OSCORE, the connection may not have put back what the response
 		// ended: later notifications would then be refused.
+		refused = true
 		notSent = !errors.Is(err, oscore.ErrOSCORERequired)
 		if withdraw != nil {
 			// The first block of the response was not sent, e.g. as OSCORE
@@ -3472,6 +3581,9 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		}
 		return err
 	}
+	// Not before this point: a final response that was not sent ends nothing. A
+	// registration whose handler returned in the meantime stays pending.
+	finalResponseWritten()
 	replaceQBlockObservation()
 	// The first block may have been sent, also when the transport did not
 	// admit it itself: its continuations are served.
@@ -3502,6 +3614,49 @@ func errStartWriting(msg *pool.Message, err error) error {
 	return &requestnotsent.Error{Err: err}
 }
 
+// writingNotification records that msg is written with WriteMessage, when it
+// is a notification, and returns the function to call once it was written, or
+// not; see handlerReservations.writingNotification.
+func (b *BlockWise[C]) writingNotification(msg *pool.Message, remoteAddr net.Addr, identity blockProtectionIdentity) (written func(notSent bool)) {
+	if remoteAddr == nil || !isObserveResponse(msg) {
+		return func(bool) {
+			// Nothing is recorded.
+		}
+	}
+	return b.handlerReservations.writingNotification(newFetchObservation(remoteAddr.String(), msg.Token(), identity), b.settleAcceptedReservation)
+}
+
+// answersNoRegistration reports whether the response with ctx answers a request
+// for something else than the observation with its token that is no FETCH
+// Observe registration. responseadmission.AnswersOther alone does not tell: it
+// also holds for a registration that replaces an observation with its token.
+func answersNoRegistration(ctx context.Context) bool {
+	if !responseadmission.AnswersOther(ctx) {
+		return false
+	}
+	request, known := observationidentity.AnsweredRequest(ctx)
+	if !known || request.Code != codes.FETCH {
+		return true
+	}
+	observe, err := request.Options.Observe()
+	return err != nil || observe != 0
+}
+
+// writingFinalResponse returns a function that records that msg was written
+// with WriteMessage, when it is a response that ends an observation; see
+// handlerReservations.writing. One that answers a request for something else
+// than the observation with its token ends none (see
+// trackWrittenResponseReserving), and no registration whose handler runs.
+func (b *BlockWise[C]) writingFinalResponse(msg *pool.Message, remoteAddr net.Addr, identity blockProtectionIdentity) (written func()) {
+	if remoteAddr == nil || !codes.IsResponseClassCode(msg.Code()) || isObserveResponse(msg) || answersNoRegistration(msg.Context()) {
+		return func() {
+			// Nothing is recorded.
+		}
+	}
+	record := b.handlerReservations.writing(newFetchObservation(remoteAddr.String(), msg.Token(), identity))
+	return func() { record(writtenFinalResponse) }
+}
+
 // writtenResponseMatch returns the match to store the transfer of response,
 // written with WriteMessage to endpoint, under exchangeKey; see
 // trackWrittenResponseReserving. A separate response of a handler that runs
@@ -3509,6 +3664,7 @@ func errStartWriting(msg *pool.Message, err error) error {
 // response to the request is not refused once it was applied. The caller
 // calls release once the transfer is stored, or not.
 func (b *BlockWise[C]) writtenResponseMatch(response *pool.Message, endpoint string, identity blockProtectionIdentity, exchangeKey blockwiseKey, needsEntry bool) (match sendingMatch, release func(), err error) {
+	exchange := newFetchObservation(endpoint, response.Token(), identity)
 	var needsEntryUnder *blockwiseKey
 	if needsEntry {
 		needsEntryUnder = &exchangeKey
@@ -3517,7 +3673,7 @@ func (b *BlockWise[C]) writtenResponseMatch(response *pool.Message, endpoint str
 	if err != nil || match.reserved {
 		return match, release, err
 	}
-	handlerRelease, ok := b.handlerReservations.take(newFetchObservation(endpoint, response.Token(), identity))
+	handlerRelease, ok := b.handlerReservations.take(exchange)
 	if !ok {
 		return match, release, nil
 	}
@@ -3842,7 +3998,9 @@ func disableFetchObservationTransfers(dropped map[blockwiseKey]*cache.Element[*s
 // registration used least recently, which may be one that the client cancelled
 // without telling the server (RFC 7641 section 3.6). The registrations that a
 // final response being written ended do not count (see
-// settleEndingFetchObservation).
+// settleEndingFetchObservation). Pending registrations are limited on their
+// own, so requests that the application may never accept do not evict a
+// registration that it did accept.
 //
 // The caller holds fetchNotificationsMutex, so no notification is stored while
 // the registration changes: see replaceFetchObservation.
@@ -3853,14 +4011,11 @@ func (b *BlockWise[C]) rememberFetchObservationLocked(observation fetchObservati
 		b.fetchObservations = make(map[fetchObservation]fetchObservationEntry)
 	}
 	delete(b.endingFetchObservations, observation)
-	if _, ok := b.fetchObservations[observation]; !ok {
-		// A registration that a final response being written ended does not
-		// count, so that no other one is evicted for it. When it is put back,
-		// the limit may be exceeded until the next registration, by no more
-		// than responses were being written.
-		for len(b.fetchObservations) >= maxFetchObservations {
-			b.evictLeastRecentlyUsedFetchObservation()
-		}
+	b.removeFetchObservation(observation)
+	pending := !match.pendingUntil.IsZero()
+	b.makeRoomForFetchObservation(pending)
+	if pending {
+		b.pendingFetchObservations++
 	}
 	b.fetchObservationsClock++
 	match.generation = b.fetchObservationsClock
@@ -3869,6 +4024,35 @@ func (b *BlockWise[C]) rememberFetchObservationLocked(observation fetchObservati
 	match.reserved = false
 	b.fetchObservations[observation] = fetchObservationEntry{match: match, used: b.fetchObservationsClock}
 	return match.generation
+}
+
+// makeRoomForFetchObservation evicts registrations when a new one, pending or
+// not, finds the limit of its kind reached. Accepted registrations that were
+// put back (see settleEndingFetchObservation) may have exceeded it, and pending
+// ones that were accepted in the meantime may take the accepted ones over
+// maxFetchObservations; a pending one evicts only that excess, and only once
+// both limits together are reached. There are never more pending ones than
+// maxPendingFetchObservations, so an accepted one is then left to evict. The
+// caller holds fetchObservationsMutex.
+func (b *BlockWise[C]) makeRoomForFetchObservation(pending bool) {
+	for pending && b.pendingFetchObservations >= maxPendingFetchObservations {
+		b.evictLeastRecentlyUsedFetchObservation(true)
+	}
+	for len(b.fetchObservations) >= maxFetchObservations+maxPendingFetchObservations ||
+		(!pending && len(b.fetchObservations)-b.pendingFetchObservations >= maxFetchObservations) {
+		b.evictLeastRecentlyUsedFetchObservation(false)
+	}
+}
+
+// removeFetchObservation removes the registration of observation, and returns
+// its match if it was remembered. The caller holds fetchObservationsMutex.
+func (b *BlockWise[C]) removeFetchObservation(observation fetchObservation) (sendingMatch, bool) {
+	entry, ok := b.fetchObservations[observation]
+	if entry.pending() {
+		b.pendingFetchObservations--
+	}
+	delete(b.fetchObservations, observation)
+	return entry.match, ok
 }
 
 // isCurrentFetchObservationTransfer reports whether the registration that
@@ -3908,20 +4092,46 @@ func (b *BlockWise[C]) admitTransfer(sending *sendingMessage) error {
 }
 
 // evictLeastRecentlyUsedFetchObservation drops the registration used least
-// recently. The caller holds fetchObservationsMutex, and fetchNotificationsMutex
-// too: it scans all registrations, at most maxFetchObservations, which happens
-// only when a new registration finds the limit reached.
-func (b *BlockWise[C]) evictLeastRecentlyUsedFetchObservation() {
+// recently among the pending ones, or among the accepted ones. A pending one
+// whose first notification is being written is dropped only when there is no
+// other: the peer may have that notification already, as the write of a
+// confirmable one lasts until its acknowledgement comes. The caller holds
+// fetchObservationsMutex, and fetchNotificationsMutex too: it scans all
+// registrations, which happens only when a new registration finds a limit
+// reached.
+func (b *BlockWise[C]) evictLeastRecentlyUsedFetchObservation(pending bool) {
 	var oldest fetchObservation
 	oldestUsed := uint64(0)
+	oldestNotified := false
 	found := false
 	for observation, entry := range b.fetchObservations {
-		if !found || entry.used < oldestUsed {
-			oldest, oldestUsed, found = observation, entry.used, true
+		if entry.pending() != pending {
+			continue
+		}
+		notified := entry.acceptance != nil
+		if !found || oldestNotified && !notified || oldestNotified == notified && entry.used < oldestUsed {
+			oldest, oldestUsed, oldestNotified, found = observation, entry.used, notified, true
 		}
 	}
 	if found {
-		delete(b.fetchObservations, oldest)
+		b.removeFetchObservation(oldest)
+	}
+}
+
+// expirePendingFetchObservations drops the pending registrations that expired,
+// for as long as more than keptPendingFetchObservations of them remain.
+func (b *BlockWise[C]) expirePendingFetchObservations(now time.Time) {
+	b.fetchNotificationsMutex.Lock()
+	defer b.fetchNotificationsMutex.Unlock()
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	for observation, entry := range b.fetchObservations {
+		if b.pendingFetchObservations <= keptPendingFetchObservations {
+			return
+		}
+		if !entry.match.pendingUntil.IsZero() && now.After(entry.match.pendingUntil) {
+			b.removeFetchObservation(observation)
+		}
 	}
 }
 
@@ -3931,10 +4141,8 @@ func (b *BlockWise[C]) evictLeastRecentlyUsedFetchObservation() {
 func (b *BlockWise[C]) forgetFetchObservationLocked(observation fetchObservation) (sendingMatch, bool) {
 	b.fetchObservationsMutex.Lock()
 	defer b.fetchObservationsMutex.Unlock()
-	entry, ok := b.fetchObservations[observation]
-	delete(b.fetchObservations, observation)
 	delete(b.endingFetchObservations, observation)
-	return entry.match, ok
+	return b.removeFetchObservation(observation)
 }
 
 // endFetchObservationLocked is forgetFetchObservationLocked for a final
@@ -3947,7 +4155,7 @@ func (b *BlockWise[C]) endFetchObservationLocked(observation fetchObservation) (
 	if !ok {
 		return sendingMatch{}, false
 	}
-	delete(b.fetchObservations, observation)
+	b.removeFetchObservation(observation)
 	if b.endingFetchObservations == nil {
 		b.endingFetchObservations = make(map[fetchObservation]*endingFetchObservation)
 	}
@@ -3962,8 +4170,10 @@ func (b *BlockWise[C]) endFetchObservationLocked(observation fetchObservation) (
 // for which the registration in match.ending, if any, ended, was written, or
 // not. When it was not sent, the observation goes on: its registration is put
 // back, so that the blocks of later notifications can be retrieved, unless a
-// request with the token came meanwhile (see RequestAccepted). That
-// evicts no other registration (see rememberFetchObservationLocked).
+// request with the token came meanwhile (see RequestAccepted). When
+// others took its place among the pending ones meanwhile, the one used least
+// recently is dropped, which may be the one put back; an accepted one evicts no
+// other registration (see rememberFetchObservationLocked).
 //
 // The transfer of the last notification before is not put back: as with a
 // notification that was not sent, a client still retrieving it gets 4.08
@@ -3982,7 +4192,15 @@ func (b *BlockWise[C]) settleEndingFetchObservation(match sendingMatch, notSent 
 	}
 	delete(b.endingFetchObservations, ending.observation)
 	if notSent {
+		// Its notifications may have been written meanwhile.
+		ending.entry.settle()
 		b.fetchObservations[ending.observation] = ending.entry
+		if ending.entry.pending() {
+			b.pendingFetchObservations++
+			if b.pendingFetchObservations > maxPendingFetchObservations {
+				b.evictLeastRecentlyUsedFetchObservation(true)
+			}
+		}
 	}
 }
 
@@ -4124,8 +4342,8 @@ func (b *BlockWise[C]) endFetchObservation(observation fetchObservation) (sendin
 	return match, ok
 }
 
-// fetchObservationMatch returns the match of a FETCH Observe registration and
-// marks the registration as used.
+// fetchObservationMatch returns the match of a FETCH Observe registration for
+// a notification, and marks the registration as used and as accepted.
 func (b *BlockWise[C]) fetchObservationMatch(observation fetchObservation) (sendingMatch, bool) {
 	match, ok, _ := b.fetchObservationMatchOrEnding(observation)
 	return match, ok
@@ -4142,8 +4360,64 @@ func (b *BlockWise[C]) fetchObservationMatchOrEnding(observation fetchObservatio
 	}
 	b.fetchObservationsClock++
 	entry.used = b.fetchObservationsClock
+	if pendingUntil := entry.match.pendingUntil; !pendingUntil.IsZero() {
+		entry.match.pendingUntil = time.Time{}
+		entry.acceptance = &fetchObservationAcceptance{observation: observation, pendingUntil: pendingUntil}
+	}
 	b.fetchObservations[observation] = entry
-	return entry.match, true, false
+	match = entry.match
+	if entry.acceptance != nil {
+		entry.acceptance.writing++
+		match.acceptance = entry.acceptance
+	}
+	return match, true, false
+}
+
+// settleAcceptedFetchObservation is called once the notification with match was
+// written, or not, when its registration was accepted only for notifications
+// being written; see fetchObservationAcceptance. Once one was sent, the
+// registration stays accepted. When none was, it is pending again with the
+// deadline it had. It counts as a pending one until then, so a notification
+// that is not sent takes no room of the accepted ones.
+func (b *BlockWise[C]) settleAcceptedFetchObservation(match sendingMatch, notSent bool) {
+	acceptance := match.acceptance
+	if acceptance == nil {
+		return
+	}
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	acceptance.writing--
+	acceptance.sent = acceptance.sent || !notSent
+	entry, ok := b.fetchObservations[acceptance.observation]
+	if !ok || entry.acceptance != acceptance {
+		return
+	}
+	entry.settle()
+	b.fetchObservations[acceptance.observation] = entry
+	if !entry.pending() {
+		b.pendingFetchObservations--
+	}
+}
+
+// settleAcceptedReservation settles the registration of reservation, if it was
+// accepted for notifications that were still being written when its handler
+// returned: once one of them was sent, or none was (see
+// settleAcceptedFetchObservation).
+func (b *BlockWise[C]) settleAcceptedReservation(reservation *handlerReservation) {
+	for reservation.sent.Load() || reservation.notifications.Load() == 0 {
+		acceptance := reservation.acceptance.Swap(nil)
+		if acceptance == nil {
+			return
+		}
+		// Another notification may have been recorded before the acceptance
+		// was, so it is checked again.
+		sent := reservation.sent.Load()
+		if sent || reservation.notifications.Load() == 0 {
+			b.settleAcceptedFetchObservation(sendingMatch{acceptance: acceptance}, !sent)
+			return
+		}
+		reservation.acceptance.Store(acceptance)
+	}
 }
 
 // errFetchObservationEnding reports that a notification or final response was
@@ -4185,7 +4459,11 @@ func (b *BlockWise[C]) fetchObservationMatchOrDrop(ctx context.Context, observat
 	// are matched without fetchNotificationsMutex.
 	match, ok, ending := b.fetchObservationMatchOrEnding(observation)
 	if ok {
-		return match, true, false, responseadmission.Check(ctx)
+		err := responseadmission.Check(ctx)
+		if err != nil {
+			b.settleAcceptedFetchObservation(match, true)
+		}
+		return match, true, false, err
 	}
 	if afterFetchObservationMiss != nil {
 		afterFetchObservationMiss()
@@ -5331,7 +5609,6 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	}
 	match := getSendingMatch(&ctx.requestKeys, w.Message(), ctx.identity)
 	match.payload = received.payload.or(assembledPayload)
-	match.reserved = reservation.coversOwnResponse()
 	match.tokenless = len(received.token) == 0
 	match.bodyReused = postwrite.Registered(receivedCtx)
 	// The response to a FETCH registration is stored as a notification of
@@ -5340,9 +5617,12 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	// handler got it: not on an interim 2.31 Continue of its Block1 transfer
 	// (RFC 7959 section 2.3).
 	if handled {
-		match.generation = b.trackObservationRegistration(received, w.Message(), match, ctx)
-		b.endReplacedQBlockObservation(received, w.Message(), ctx, order)
+		match.generation = b.trackObservationRegistration(received, w, reservation.held, match, ctx)
+		b.endReplacedQBlockObservation(received, w, ctx, order)
 	}
+	// Not earlier: until the registration is remembered, the reservation
+	// records the responses that the handler writes.
+	match.reserved = reservation.coversOwnResponse()
 	if err = b.startSendingResponse(w, ctx, startSendingMessageBlock, match, receivedCode); err != nil {
 		return matchedResponse, err
 	}
@@ -5407,13 +5687,20 @@ func (b *BlockWise[C]) startSendingResponse(w *responsewriter.ResponseWriter[C],
 // notifications. A request with the token of a FETCH observation replaces it
 // (RFC 7641 section 4.1), including a transfer of its earlier response; a
 // response without Observe ends it. A registration that the handler answers
-// later, in a separate response (RFC 7252 section 5.2.2), is remembered too.
-// It returns the generation of a remembered FETCH registration when response
-// carries its token, and 0 otherwise.
-func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnapshot, response *pool.Message, match sendingMatch, ctx incomingMessageContext[C]) uint64 {
-	if match.endpoint == "" {
+// later, in a separate response (RFC 7252 section 5.2.2), is remembered too,
+// but as pending until a notification is written for it. The same holds for
+// one whose response with Observe was discarded, e.g. by No-Response: the
+// handler may have added the observer, or not. A discarded response without
+// Observe ends the observation just as if it had been sent, and a request
+// that was discarded without any response changes nothing. reservation is the
+// one the handler ran with, if any. It returns the generation of a remembered
+// FETCH registration when the response carries its token, and 0 otherwise.
+func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnapshot, w *responsewriter.ResponseWriter[C], reservation *handlerReservation, match sendingMatch, ctx incomingMessageContext[C]) uint64 {
+	discardedCode, _, discarded := w.Discarded()
+	if match.endpoint == "" || (discarded && discardedCode == codes.Empty) {
 		return 0
 	}
+	response := w.Message()
 	observe := isObserveResponse(response)
 	observation := newFetchObservation(match.endpoint, received.token, ctx.identity)
 	switch received.code {
@@ -5431,33 +5718,80 @@ func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnap
 			b.invalidateObservationTransfers(match.endpoint, &matchingKey, ctx.identity)
 		}
 	case codes.FETCH:
-		registration, err := received.options.Observe()
-		separate := response.Code() == codes.Empty && err == nil && registration == 0
-		switch {
-		case observe || separate:
-			// Notifications are keyed without Observe, as their continuations
-			// carry none.
-			match.key = ctx.requestKeys.fetchObservationKey()
-			match.requestTag = requestTagOf(received.options)
-			generation := b.replaceFetchObservation(observation, match)
-			if !bytes.Equal(response.Token(), received.token) {
-				return 0
-			}
-			return generation
-		default:
+		pending := awaitsNotification(received, w, reservation)
+		if !observe && !pending {
 			b.endFetchObservation(observation)
+			return 0
+		}
+		// Notifications are keyed without Observe, as their continuations
+		// carry none.
+		match.key = ctx.requestKeys.fetchObservationKey()
+		match.requestTag = requestTagOf(received.options)
+		generation := b.registerFetchObservation(observation, match, pending, reservation)
+		if bytes.Equal(response.Token(), received.token) {
+			return generation
 		}
 	}
 	return 0
 }
 
+// registerFetchObservation remembers the registration of observation, whose
+// handler ran with reservation, if any, and returns its generation. A pending
+// one is accepted at once if the handler wrote a notification for it.
+func (b *BlockWise[C]) registerFetchObservation(observation fetchObservation, match sendingMatch, pending bool, reservation *handlerReservation) uint64 {
+	if pending {
+		match.pendingUntil = time.Now().Add(pendingFetchObservationLifetime)
+	}
+	generation := b.replaceFetchObservation(observation, match)
+	if pending && reservation != nil && reservation.written.Load() == writtenNotification && reservation.notifications.Load() > 0 {
+		b.acceptNotifiedFetchObservation(observation, generation, reservation)
+	}
+	return generation
+}
+
+// acceptNotifiedFetchObservation accepts the registration of observation with
+// generation for the notifications that its handler wrote with reservation.
+func (b *BlockWise[C]) acceptNotifiedFetchObservation(observation fetchObservation, generation uint64, reservation *handlerReservation) {
+	accepted, _ := b.fetchObservationMatch(observation)
+	if accepted.generation != generation {
+		// A later request registered the observation again meanwhile: the
+		// notifications were not written for that registration.
+		b.settleAcceptedFetchObservation(accepted, true)
+		return
+	}
+	reservation.acceptance.Store(accepted.acceptance)
+	// They may have been written meanwhile.
+	b.settleAcceptedReservation(reservation)
+}
+
+// awaitsNotification reports whether the handler of received left w empty, and
+// may have added an observer that is notified later: see
+// trackObservationRegistration.
+func awaitsNotification[C Client](received receivedMessageSnapshot, w *responsewriter.ResponseWriter[C], reservation *handlerReservation) bool {
+	registration, err := received.options.Observe()
+	if err != nil || registration != 0 {
+		return false
+	}
+	response := w.Message()
+	if response.Code() != codes.Empty || response.Type() == message.Reset {
+		return false
+	}
+	if _, observe, discarded := w.Discarded(); discarded && !observe {
+		return false
+	}
+	return reservation == nil || reservation.written.Load() != writtenFinalResponse
+}
+
 // endReplacedQBlockObservation ends the Q-Block observation that received, a
 // request without Q-Block, replaced when response registered it. A registration
-// that the handler answers later, in a separate response, replaces it then.
-func (b *BlockWise[C]) endReplacedQBlockObservation(received receivedMessageSnapshot, response *pool.Message, ctx incomingMessageContext[C], order qblock.RegistrationOrder) {
+// that the handler answers later, in a separate response, replaces it then. One
+// whose response without Observe was discarded replaces nothing.
+func (b *BlockWise[C]) endReplacedQBlockObservation(received receivedMessageSnapshot, w *responsewriter.ResponseWriter[C], ctx incomingMessageContext[C], order qblock.RegistrationOrder) {
 	observe, err := received.options.Observe()
+	_, discardedObserve, discarded := w.Discarded()
+	response := w.Message()
 	switch {
-	case err != nil || observe != 0:
+	case err != nil || observe != 0 || (discarded && !discardedObserve):
 	case response.Code() == codes.Empty:
 		b.qblock.AwaitReplacement(received.token, ctx.remoteAddr, order)
 	case registersObservation(response) && bytes.Equal(response.Token(), received.token):
@@ -7480,18 +7814,19 @@ func blockProtectionIdentityFor(r *pool.Message) blockProtectionIdentity {
 		start, end, err := options.Find(message.OSCORE)
 		if err != nil {
 			return blockProtectionIdentity{
-				protected: true, identityKnown: true, rawOption: rawOSCOREOptions(options),
+				protected: true, identityKnown: true, rawOption: optionValuesDigest(options, message.OSCORE),
 			}
 		}
 		if end-start != 1 {
 			return blockProtectionIdentity{
-				protected: true, identityKnown: true, rawOption: rawOSCOREOptions(options[start:end]),
+				protected: true, identityKnown: true, rawOption: optionValuesDigest(options, message.OSCORE),
 			}
 		}
-		value := options[start].Value
-		option, err := oscore.UnmarshalOption(value)
+		option, err := oscore.UnmarshalOption(options[start].Value)
 		if err != nil {
-			return blockProtectionIdentity{protected: true, identityKnown: true, rawOption: string(value)}
+			return blockProtectionIdentity{
+				protected: true, identityKnown: true, rawOption: optionValuesDigest(options, message.OSCORE),
+			}
 		}
 		return blockProtectionIdentity{
 			protected:     true,
@@ -7518,19 +7853,6 @@ func blockProtectionIdentityFromRequestInfo(info oscore.RequestInfo) blockProtec
 		idContextSet:  info.IDContextSet,
 		verified:      true,
 	}
-}
-
-func rawOSCOREOptions(options message.Options) string {
-	var raw []byte
-	for _, option := range options {
-		if option.ID != message.OSCORE {
-			continue
-		}
-		raw = strconv.AppendInt(raw, int64(len(option.Value)), 10)
-		raw = append(raw, ':')
-		raw = append(raw, option.Value...)
-	}
-	return string(raw)
 }
 
 // sendingOfBlock returns the entry of the sending cache that the transfer of

@@ -51,3 +51,9 @@ func (w *muxResponseWriter[C]) Message() *pool.Message {
 func (w *muxResponseWriter[C]) SetMessage(msg *pool.Message) {
 	w.w.SetMessage(msg)
 }
+
+// Discard throws away the response set so far, so that none is sent; see
+// Discarder.
+func (w *muxResponseWriter[C]) Discard() {
+	w.w.Discard()
+}

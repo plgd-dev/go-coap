@@ -2550,7 +2550,7 @@ func TestRequestWithTheTokenOfAFetchObservationDropsItsTransfer(t *testing.T) {
 			response.SetToken(token)
 			identity := blockProtectionIdentityFor(request)
 			ctx := incomingMessageContext[*testClient]{remoteAddr: remote, identity: identity}
-			bw.trackObservationRegistration(snapshotReceivedMessage(request), response,
+			bw.trackObservationRegistration(snapshotReceivedMessage(request), responsewriter.New(response, cc), nil,
 				sendingMatch{endpoint: remote.String(), identity: identity}, ctx)
 			require.Nil(t, bw.sendingMessagesCache.Load(key))
 		})
