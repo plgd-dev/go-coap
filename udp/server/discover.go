@@ -11,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
@@ -118,6 +119,16 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 		return fmt.Errorf("cannot resolve address: %w", err)
 	}
 
+	if s.cfg.BlockwiseEnable {
+		// The continuations of a Block2 response take their options from req
+		// for as long as it is in multicastRequests, so the tag is set before
+		// req is marshaled and removed only after it has been deleted there.
+		cleanupRequestTag, errT := blockwise.AddBlock2RequestTagIfRequired(req)
+		if errT != nil {
+			return errT
+		}
+		defer cleanupRequestTag()
+	}
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return fmt.Errorf("cannot marshal req: %w", err)

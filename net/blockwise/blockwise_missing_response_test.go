@@ -118,3 +118,61 @@ func TestBlock2BodyMethodContinuationRequiresStoredResponse(t *testing.T) {
 		})
 	}
 }
+
+// A request sent with Do whose stored response has expired gets 4.08 for its
+// next continuation, and not a block of the response to another request that
+// differs from it only in the payload.
+func TestExpiredBlock2ContinuationDoesNotReadAnotherResponse(t *testing.T) {
+	for _, method := range []codes.Code{codes.FETCH, codes.POST, codes.PUT, codes.PATCH, codes.IPATCH} {
+		t.Run(method.String(), func(t *testing.T) {
+			server := newBlock1Receiver(t, time.Minute)
+			client := New(newTestClient(), time.Minute, func(error) {}, nil)
+			serve := func(req *pool.Message) *pool.Message {
+				w := responsewriter.New(pool.NewMessage(t.Context()), server.cc)
+				w.Message().SetToken(req.Token())
+				server.bw.Handle(w, req, SZX1024, 64*1024, server.remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+					user, err := r.ReadBody()
+					require.NoError(t, err)
+					require.NoError(t, w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader(bytes.Repeat(user, 3*testBlock1Size))))
+				})
+				return w.Message()
+			}
+			do := func(token byte, user string, exchange func(*pool.Message) (*pool.Message, error)) *pool.Message {
+				req := pool.NewMessage(t.Context())
+				req.SetCode(method)
+				req.SetToken(message.Token{token})
+				req.MustSetPath("/statement")
+				req.SetBody(bytes.NewReader([]byte(user)))
+				resp, err := client.Do(req, SZX1024, 64*1024, server.remote, exchange)
+				require.NoError(t, err)
+				require.False(t, req.HasOption(message.RequestTag))
+				return resp
+			}
+			continueAfter := func(block *pool.Message) *pool.Message {
+				continuation := responsewriter.New(pool.NewMessage(t.Context()), client.cc)
+				client.Handle(continuation, block, SZX1024, 64*1024, server.remote, nil)
+				return serve(continuation.Message())
+			}
+
+			resp := do(1, "b", func(req *pool.Message) (*pool.Message, error) {
+				block0 := serve(req)
+				// While the response is stored, the continuation reads its own
+				// next block.
+				block1 := continueAfter(block0)
+				body, err := block1.ReadBody()
+				require.NoError(t, err)
+				require.Equal(t, bytes.Repeat([]byte("b"), testBlock1Size), body)
+
+				server.bw.sendingMessagesCache.Range(func(_ blockwiseKey, el *cache.Element[*sendingMessage]) bool {
+					el.ValidUntil.Store(time.Now().Add(-time.Second))
+					return true
+				})
+				// The other request stops after block 0, which leaves its
+				// response stored on the server.
+				do(2, "a", func(req *pool.Message) (*pool.Message, error) { return serve(req), nil })
+				return continueAfter(block1), nil
+			})
+			require.Equal(t, codes.RequestEntityIncomplete, resp.Code())
+		})
+	}
+}

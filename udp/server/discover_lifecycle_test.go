@@ -459,6 +459,45 @@ func TestDiscoveryTransfersBlock2Response(t *testing.T) {
 	require.NoError(t, requireReturned(t, done))
 }
 
+// A discovery request of a method with a body goes out with a Request-Tag, the
+// continuation of a Block2 response to it repeats that tag, and the caller's
+// request has no tag once the discovery has returned.
+func TestDiscoveryTagsRequestWithBody(t *testing.T) {
+	s := serveForDiscovery(t)
+	peer := newDiscoveryPeer(t)
+	req, end := newEndableDiscoveryRequest(t, message.Token("post"))
+	req.SetCode(codes.POST)
+	req.SetBody(bytes.NewReader([]byte("query")))
+	done := make(chan error, 1)
+	go func() {
+		done <- s.DiscoveryRequest(req, peer.addr(), func(*client.Conn, *pool.Message) {})
+	}()
+	readRequest := func() (message.Message, *net.UDPAddr) {
+		for {
+			data, from := peer.read()
+			msg := message.Message{Options: make(message.Options, 0, 16)}
+			_, err := coder.DefaultCoder.Decode(data, &msg)
+			require.NoError(t, err)
+			if msg.Code == codes.POST {
+				return msg, from
+			}
+		}
+	}
+	request, server := readRequest()
+	tag, err := request.Options.GetBytes(message.RequestTag)
+	require.NoError(t, err)
+	_, err = peer.conn.WriteToUDP(block2Response(0x700, request.Token, 0, true, bytes.Repeat([]byte{'a'}, 64)), server)
+	require.NoError(t, err)
+	continuation, _ := readRequest()
+	continuationTag, err := continuation.Options.GetBytes(message.RequestTag)
+	require.NoError(t, err)
+	require.Equal(t, tag, continuationTag)
+
+	end()
+	require.NoError(t, requireReturned(t, done))
+	require.False(t, req.HasOption(message.RequestTag))
+}
+
 // A discovery on a stopped server fails with an error that wraps
 // ErrServerClosed, so the caller can tell it from the end of its own context.
 func TestDiscoveryOnStoppedServerReportsServerClosed(t *testing.T) {

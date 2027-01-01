@@ -1162,6 +1162,53 @@ func TestAddBlock1RequestTagIfRequired(t *testing.T) {
 	})
 }
 
+func TestAddBlock2RequestTagIfRequired(t *testing.T) {
+	block2 := func(num int64) message.Option {
+		block, err := EncodeBlockOption(SZX16, num, false)
+		require.NoError(t, err)
+		return message.Option{ID: message.Block2, Value: []byte{byte(block)}}
+	}
+	tests := []struct {
+		name    string
+		code    codes.Code
+		options message.Options
+		wantTag bool
+	}{
+		{name: "GET request", code: codes.GET},
+		{name: "DELETE", code: codes.DELETE},
+		{name: "response code", code: codes.Changed},
+		{name: "body method", code: codes.POST, wantTag: true},
+		{name: "body method FETCH", code: codes.FETCH, wantTag: true},
+		{name: "Block2 size negotiation", code: codes.POST, options: message.Options{block2(0)}, wantTag: true},
+		{name: "Block2 continuation", code: codes.POST, options: message.Options{block2(1)}},
+		{name: "OSCORE envelope", code: codes.POST, options: message.Options{{ID: message.OSCORE, Value: []byte{0x09, 0x01, 0x01}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := pool.NewMessage(context.Background())
+			req.SetCode(tt.code)
+			req.ResetOptionsTo(tt.options)
+			cleanup, err := AddBlock2RequestTagIfRequired(req)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantTag, req.HasOption(message.RequestTag))
+			cleanup()
+			require.False(t, req.HasOption(message.RequestTag))
+		})
+	}
+
+	t.Run("existing tag is kept", func(t *testing.T) {
+		req := pool.NewMessage(context.Background())
+		req.SetCode(codes.POST)
+		require.NoError(t, req.SetRequestTag([]byte("app")))
+		cleanup, err := AddBlock2RequestTagIfRequired(req)
+		require.NoError(t, err)
+		cleanup()
+		tag, err := req.RequestTag()
+		require.NoError(t, err)
+		require.Equal(t, []byte("app"), tag)
+	})
+}
+
 func TestBlockWiseRequestTagBodySizeError(t *testing.T) {
 	bw := New(newTestClient(), time.Hour, func(err error) { t.Log(err) }, nil)
 	newReq := func() *pool.Message {

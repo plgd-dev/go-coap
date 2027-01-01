@@ -199,14 +199,15 @@ func TestBlock2OutgoingResponseETag(t *testing.T) {
 	derived, err := message.GetETag(bytes.NewReader(body))
 	require.NoError(t, err)
 	tests := []struct {
-		name   string
-		code   codes.Code
-		etag   []byte
-		repeat bool
-		oscore bool
-		block  int64
-		size   int
-		want   []byte
+		name      string
+		code      codes.Code
+		etag      []byte
+		repeat    bool
+		protected bool
+		oscore    bool
+		block     int64
+		size      int
+		want      []byte
 	}{
 		{name: "derived", code: codes.Content, want: derived},
 		{name: "empty replaced", code: codes.Content, etag: []byte{}, want: derived},
@@ -217,6 +218,10 @@ func TestBlock2OutgoingResponseETag(t *testing.T) {
 		{name: "last block asked for", code: codes.Content, block: 2, want: derived},
 		{name: "one block", code: codes.Content, size: 16},
 		{name: "not added to 2.04", code: codes.Changed},
+		{name: "protected 2.04", code: codes.Changed, protected: true, want: derived},
+		{name: "protected error", code: codes.Forbidden, protected: true, want: derived},
+		{name: "protected 2.04 kept", code: codes.Changed, protected: true, etag: []byte("app"), want: []byte("app")},
+		{name: "protected 2.04 in one block", code: codes.Changed, protected: true, size: 16},
 		{name: "not added to OSCORE outer message", code: codes.Content, oscore: true},
 	}
 	for _, tt := range tests {
@@ -242,7 +247,7 @@ func TestBlock2OutgoingResponseETag(t *testing.T) {
 			}
 			block, err := EncodeBlockOption(SZX16, tt.block, false)
 			require.NoError(t, err)
-			first, _, err := bw.createFirstSendingMessage(msg, SZX16, 1152, block)
+			first, _, err := bw.createFirstSendingMessage(msg, SZX16, 1152, block, tt.protected)
 			require.NoError(t, err)
 			require.NotNil(t, first)
 			defer cc.ReleaseMessage(first)

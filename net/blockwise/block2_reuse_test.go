@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 
@@ -28,6 +29,8 @@ type block2ReuseRequest struct {
 	block   *int64
 	body    []byte
 	info    *oscore.RequestInfo
+
+	requestTag []byte
 }
 
 type block2ReuseResponse struct {
@@ -56,6 +59,9 @@ func (r *block1Receiver) handleBlock2(req block2ReuseRequest, handler func(*resp
 		block, err := EncodeBlockOption(SZX1024, *req.block, false)
 		require.NoError(t, err)
 		msg.SetOptionUint32(message.Block2, block)
+	}
+	if req.requestTag != nil {
+		require.NoError(t, msg.SetRequestTag(req.requestTag))
 	}
 	if req.body != nil {
 		msg.SetBody(bytes.NewReader(req.body))
@@ -252,20 +258,29 @@ func TestBlock2ObserveContinuationDoesNotResumeEarlierWriteMessage(t *testing.T)
 	require.Equal(t, 2, calls)
 }
 
-// A continuation with a changed token resumes the transfer of its request even
-// when WriteMessage has since stored a response under the continuation's token.
-func TestBlock2ChangedTokenContinuationPrefersMatchingTransfer(t *testing.T) {
-	r := newBlock1Receiver(t, time.Minute)
-	body := bytes.Repeat([]byte{8}, reuseResponseSize)
-	calls := 0
-	handler := largeHandler(t, &calls, body, nil)
-	r.handleBlock2(block2ReuseRequest{code: codes.GET, token: message.Token{0x56}, path: reusePath}, handler)
+// A continuation with a changed token and the Request-Tag of its request
+// resumes the transfer of that request even when WriteMessage has since stored
+// a response with the token of the continuation.
+func TestBlock2ChangedTokenContinuationPrefersRequestTag(t *testing.T) {
+	for _, method := range []codes.Code{codes.GET, codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH} {
+		t.Run(method.String(), func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			body := bytes.Repeat([]byte{8}, reuseResponseSize)
+			calls := 0
+			handler := largeHandler(t, &calls, body, nil)
+			request := block2ReuseRequest{code: method, token: message.Token{0x56}, path: reusePath, requestTag: []byte("tag")}
+			if method != codes.GET {
+				request.body = []byte("request")
+			}
+			r.handleBlock2(request, handler)
 
-	next := message.Token{0x57}
-	r.writeLargeMessage(codes.Content, next, nil, bytes.Repeat([]byte{7}, reuseResponseSize))
-	resp := r.handleBlock2(block2ReuseRequest{code: codes.GET, token: next, path: reusePath, block: blockNum(1)}, handler)
-	require.True(t, bytes.Equal(body[testBlock1Size:2*testBlock1Size], resp.body), "unexpected block")
-	require.Equal(t, 1, calls)
+			next := message.Token{0x57}
+			r.writeLargeMessage(codes.Content, next, nil, bytes.Repeat([]byte{7}, reuseResponseSize))
+			resp := r.handleBlock2(block2ReuseRequest{code: method, token: next, path: reusePath, block: blockNum(1), requestTag: []byte("tag")}, handler)
+			require.True(t, bytes.Equal(body[testBlock1Size:2*testBlock1Size], resp.body), "unexpected block")
+			require.Equal(t, 1, calls)
+		})
+	}
 }
 
 // A client that stops after block 0 has ended the exchange, so it may reuse
@@ -504,4 +519,57 @@ func TestBlock2ReplacedNotificationContinuationHasAnotherETag(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, secondETag, resp.etag, "the block of the newer notification carries its ETag")
 	require.NotEqual(t, firstETag, resp.etag)
+}
+
+// A continuation with the token of a response stored by WriteMessage reads that
+// response, and not that of another request with the same options.
+func TestWriteMessageBlock2ContinuationPrefersItsToken(t *testing.T) {
+	for _, method := range []codes.Code{codes.GET, codes.POST, codes.PUT, codes.PATCH, codes.IPATCH} {
+		t.Run(method.String(), func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			other := bytes.Repeat([]byte("a"), reuseResponseSize)
+			own := bytes.Repeat([]byte("m"), reuseResponseSize)
+			handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+				require.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, bytes.NewReader(other)))
+			}
+			r.handleBlock2(block2ReuseRequest{code: method, token: message.Token{1}, path: reusePath, body: []byte("first")}, handler)
+			r.writeLargeMessage(codes.Changed, message.Token{2}, nil, own)
+
+			resp := r.handleBlock2(block2ReuseRequest{code: method, token: message.Token{2}, path: reusePath, block: blockNum(1)}, handler)
+			require.Equal(t, codes.Changed, resp.code)
+			require.True(t, bytes.Equal(own[testBlock1Size:2*testBlock1Size], resp.body), "a block of another response was served")
+
+			// The other transfer goes on with its own token.
+			resp = r.handleBlock2(block2ReuseRequest{code: method, token: message.Token{1}, path: reusePath, block: blockNum(1)}, handler)
+			require.True(t, bytes.Equal(other[testBlock1Size:2*testBlock1Size], resp.body))
+		})
+	}
+}
+
+// A continuation reads the transfer of its own request also when WriteMessage
+// stored another response with the same token, before or after it.
+func TestWriteMessageKeepsBlock2TransferOfSameToken(t *testing.T) {
+	for _, method := range []codes.Code{codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH} {
+		for _, writeFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%v write first %v", method, writeFirst), func(t *testing.T) {
+				r := newBlock1Receiver(t, time.Minute)
+				own := bytes.Repeat([]byte("a"), reuseResponseSize)
+				written := bytes.Repeat([]byte("m"), reuseResponseSize)
+				token := message.Token{1}
+				handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+					require.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, bytes.NewReader(own)))
+				}
+				if writeFirst {
+					r.writeLargeMessage(codes.Changed, token, nil, written)
+				}
+				r.handleBlock2(block2ReuseRequest{code: method, token: token, path: reusePath, body: []byte("request")}, handler)
+				if !writeFirst {
+					r.writeLargeMessage(codes.Changed, token, nil, written)
+				}
+				resp := r.handleBlock2(block2ReuseRequest{code: method, token: token, path: reusePath, block: blockNum(1)}, handler)
+				require.Equal(t, codes.Changed, resp.code)
+				require.True(t, bytes.Equal(own[testBlock1Size:2*testBlock1Size], resp.body))
+			})
+		}
+	}
 }

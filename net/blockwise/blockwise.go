@@ -1204,6 +1204,52 @@ func bufferSize(szx SZX, maxMessageSize uint32) int64 {
 	return (int64(maxMessageSize) / szx.Size()) * szx.Size()
 }
 
+const (
+	// messageHeaderOverhead is the most that the header of a message over a
+	// reliable transport takes without the token, with an extended length (RFC
+	// 8323 section 3.2), and the payload marker.
+	messageHeaderOverhead = 6 + 1
+	// addedBlockOverhead is the most that sending a message in blocks over a
+	// reliable transport adds to its token and options: the header, the payload
+	// marker, and a Block and a Size option.
+	addedBlockOverhead = messageHeaderOverhead + 6 + 7
+	// addedProtectionOverhead is left for OSCORE, which protects a block only
+	// after it was made: the OSCORE option, with an ID Context of up to 28
+	// bytes, the inner code and payload marker, and the tag.
+	addedProtectionOverhead = 64
+)
+
+// blockBufferSize returns how many of the remaining bytes of the body of msg
+// a block of the size szx takes at most. A BERT block takes as many units of
+// 1024 bytes as fit in maxMessageSize, less the ones that would leave no room
+// for the header, the token, the options and the protection of msg; it takes at
+// least one.
+func blockBufferSize(msg *pool.Message, szx SZX, maxMessageSize uint32, remaining int64) (int64, error) {
+	size := bufferSize(szx, maxMessageSize)
+	if szx < SZXBERT {
+		return size, nil
+	}
+	optionsSize, err := msg.Options().Marshal(nil)
+	if err != nil && !errors.Is(err, message.ErrTooSmall) {
+		return 0, fmt.Errorf("cannot get size of options: %w", err)
+	}
+	room := int64(maxMessageSize) - addedBlockOverhead - addedProtectionOverhead - int64(len(msg.Token())) - int64(optionsSize)
+	if min(size, remaining) <= room {
+		return size, nil
+	}
+	return max(room/szx.Size(), 1) * szx.Size(), nil
+}
+
+// fitsInOneBlock reports whether the whole body of msg, of payloadSize bytes,
+// is sent in one block of the size szx.
+func fitsInOneBlock(msg *pool.Message, payloadSize int64, szx SZX, maxMessageSize uint32) (bool, error) {
+	if payloadSize <= szx.Size() {
+		return true, nil
+	}
+	size, err := blockBufferSize(msg, szx, maxMessageSize, payloadSize)
+	return payloadSize <= size, err
+}
+
 // CheckExpirations iterates over caches and remove expired items.
 func (b *BlockWise[C]) CheckExpirations(now time.Time) {
 	b.receivingMessagesCache.CheckExpirations(now)
@@ -1414,12 +1460,69 @@ func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX, maxMessageSize u
 	if err != nil {
 		return nil, payloadSizeError(err)
 	}
-	if payloadSize <= maxSZX.Size() || payloadSize <= bufferSize(maxSZX, maxMessageSize) {
+	fits, err := fitsInOneBlock(r, payloadSize, maxSZX, maxMessageSize)
+	if err != nil {
+		return nil, err
+	}
+	if fits {
 		return func() {
 			// Nothing to clean up: single-block requests, also those in one
 			// BERT block, do not get a Request-Tag.
 		}, nil
 	}
+	return addRequestTag(r)
+}
+
+// AddBlock2RequestTagIfRequired sets a unique Request-Tag in r when r is a
+// request of a method with a body that has none yet, and returns the function
+// that removes the tag again. The Block2 response to such a request is
+// continued with the options of r and without its payload (RFC 7959 section
+// 3.3). Without the tag, a continuation also matches the response to another
+// request that differs only in its payload, and the server serves that one
+// once the response of r itself is gone (RFC 7959 section 2.4, RFC 9175
+// section 3.5.2). A continuation that the application sends itself is left
+// alone, as it has to repeat the options of the request it continues. A
+// request with the OSCORE option is left alone as well: the server discards
+// its outer options when it removes the protection, and OSCORE verifies the
+// reassembled response.
+func AddBlock2RequestTagIfRequired(r *pool.Message) (func(), error) {
+	if r.HasOption(message.RequestTag) || !isBodyMethod(r.Code()) || isBlock2Continuation(r) || r.HasOption(message.OSCORE) {
+		return func() {
+			// Nothing to clean up: no Request-Tag was added by this function.
+		}, nil
+	}
+	return addRequestTag(r)
+}
+
+// addBlock2RequestTagWithin is AddBlock2RequestTagIfRequired, but leaves the
+// Request-Tag out of a request in one block that is larger than maxMessageSize
+// with it and with the protection that OSCORE may add: a peer with that limit
+// would refuse the request.
+func addBlock2RequestTagWithin(r *pool.Message, maxSZX SZX, maxMessageSize uint32) (func(), error) {
+	cleanup, err := AddBlock2RequestTagIfRequired(r)
+	if err != nil {
+		return nil, err
+	}
+	payloadSize, err := r.BodySize()
+	if err != nil {
+		cleanup()
+		return nil, payloadSizeError(err)
+	}
+	optionsSize, err := r.Options().Marshal(nil)
+	if err != nil && !errors.Is(err, message.ErrTooSmall) {
+		cleanup()
+		return nil, fmt.Errorf("cannot get size of options: %w", err)
+	}
+	size := messageHeaderOverhead + addedProtectionOverhead + int64(len(r.Token())) + int64(optionsSize) + payloadSize
+	if payloadSize <= maxSZX.Size() && size > int64(maxMessageSize) {
+		cleanup()
+	}
+	return cleanup, nil
+}
+
+// addRequestTag sets a random Request-Tag in r and returns the function that
+// removes it from r.
+func addRequestTag(r *pool.Message) (func(), error) {
 	tag, err := message.GetToken()
 	if err != nil {
 		return nil, fmt.Errorf("cannot generate Request-Tag: %w", err)
@@ -1435,6 +1538,11 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	if maxSzx > SZXBERT {
 		return nil, errors.New("invalid szx")
 	}
+	cleanupBlock2RequestTag, err := addBlock2RequestTagWithin(r, maxSzx, maxMessageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupBlock2RequestTag()
 	cleanupRequestTag, err := addBlock1RequestTagIfRequired(r, maxSzx, maxMessageSize)
 	if err != nil {
 		return nil, err
@@ -2675,9 +2783,14 @@ func (l *block2Lookup) matches(sending *sendingMessage) bool {
 // is still that one. payload is the fetchPayloadOf the request and keys its
 // requestKeys, which it does not compute again.
 //
+// A continuation with a changed token and one whose own transfer has expired
+// look the same here. It is therefore the client that keeps its concurrent
+// requests apart, with Request-Tag (see AddBlock2RequestTagIfRequired).
+//
 // A response stored by WriteMessage is resumed by a continuation with its
 // token only when no transfer of the request matches: it carries no request to
-// match against (see writeMessageBlock2ExchangeKey).
+// match against (see writeMessageBlock2ExchangeKey). Without OSCORE, a
+// transfer that answers a request with another token does not match then.
 func (b *BlockWise[C]) resolveBlock2ExchangeKeyWithPayload(r *pool.Message, remoteAddr net.Addr, exchangeKey blockwiseKey, keys *requestKeys, payload fetchPayload) (blockwiseKey, *block2Lookup, error) {
 	key, lookup, resolved, err := b.resolveIndexedBlock2ExchangeKey(r, remoteAddr, exchangeKey, keys, payload)
 	if resolved || err != nil {
@@ -2712,6 +2825,14 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 		return exchangeKey, nil, true, nil
 	}
 	lookup := newBlock2Lookup(r, keys, payload)
+	if !payload.valid && !lookup.identity.protected && !r.HasOption(message.RequestTag) {
+		// A response that WriteMessage stored with the token of the
+		// continuation is the one it continues, not that of another request
+		// with the same options. A Request-Tag tells the requests apart
+		// without the token. OSCORE does not protect the token, so with it a
+		// transfer of the same request goes first.
+		_, _, lookup.sameToken = b.findWriteMessageTransfer(r.Token(), remoteAddr, exchangeKey, lookup.identity)
+	}
 	// Storing a FETCH notification and dropping the older transfer of its
 	// observation is one step for this lookup.
 	b.fetchNotificationsMutex.RLock()
@@ -2927,7 +3048,10 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 		return nil, fmt.Errorf("cannot set payload size: %w", err)
 	}
 	req.SetOptionUint32(message.Size1, payloadSizeUint32)
-	newBufLen := bufferSize(maxSzx, maxMessageSize)
+	newBufLen, err := blockBufferSize(r, maxSzx, maxMessageSize, payloadSize)
+	if err != nil {
+		return nil, err
+	}
 	buf := make([]byte, newBufLen)
 	newOff, err := r.Body().Seek(0, io.SeekStart)
 	if err != nil {
@@ -3152,7 +3276,9 @@ func needsSendingTransfer(msg *pool.Message, maxSZX SZX, maxMessageSize uint32) 
 		// startSendingTransfer fails on it.
 		return false
 	}
-	return payloadSize >= maxSZX.Size() && payloadSize > bufferSize(maxSZX, maxMessageSize)
+	fits, err := fitsInOneBlock(msg, payloadSize, maxSZX, maxMessageSize)
+	// startSendingTransfer fails on an error.
+	return err == nil && !fits
 }
 
 // trackWrittenResponse is trackWrittenResponseReserving for a response whose
@@ -5116,7 +5242,15 @@ func (b *BlockWise[C]) createSendingMessage(sendingMessage *pool.Message, maxSZX
 	off := num * szx.Size()
 	if blockType == message.Block1 {
 		// For block1, we need to skip the already sent bytes.
-		off += bufferSize(szx, maxMessageSize)
+		payloadSize, err := sendingMessage.BodySize()
+		if err != nil {
+			return nil, false, payloadSizeError(err)
+		}
+		sent, err := blockBufferSize(sendingMessage, szx, maxMessageSize, payloadSize-off)
+		if err != nil {
+			return nil, false, err
+		}
+		off += sent
 	}
 	return b.createBlockMessage(sendingMessage, szx, off, maxMessageSize)
 }
@@ -5137,7 +5271,11 @@ func (b *BlockWise[C]) createBlockMessage(sendingMessage *pool.Message, szx SZX,
 		b.cc.ReleaseMessage(sendMessage)
 		return nil, false, err
 	}
-	newBufLen := bufferSize(szx, maxMessageSize)
+	newBufLen, err := blockBufferSize(sendingMessage, szx, maxMessageSize, payloadSize-off)
+	if err != nil {
+		b.cc.ReleaseMessage(sendMessage)
+		return nil, false, err
+	}
 	offSeek, err := body.Seek(off, io.SeekStart)
 	if err != nil {
 		b.cc.ReleaseMessage(sendMessage)
@@ -5771,11 +5909,12 @@ var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a 
 
 // createFirstSendingMessage returns the first block of msg, and whether more
 // blocks follow, or nil when msg fits in one block and is sent as it is. For a
-// response, block is the Block2 option of the request. A request with a body
+// response, block is the Block2 option of the request, and protected tells
+// whether OSCORE protects the exchange. A request with a body
 // starts with its Block1 block 0 (RFC 7959 section 2.3): createSendingMessage
 // gives the block after the one a 2.31 Continue acknowledged, so it is used
 // only for the later blocks.
-func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32) (*pool.Message, bool, error) {
+func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32, protected bool) (*pool.Message, bool, error) {
 	payloadSize, err := msg.BodySize()
 	if err != nil {
 		return nil, false, payloadSizeError(err)
@@ -5789,7 +5928,7 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 		return nil, false, errW
 	}
 	if !isRequestCode(msg.Code()) {
-		return b.createFirstResponseBlock(msg, maxSZX, maxMessageSize, block)
+		return b.createFirstResponseBlock(msg, maxSZX, maxMessageSize, block, protected)
 	}
 	first, err := b.prepareSendingRequest(msg, maxSZX, maxMessageSize)
 	if err != nil {
@@ -5814,9 +5953,10 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 
 // createFirstResponseBlock returns the block of the response msg that block
 // asks for, and whether more blocks follow. A 2.05 response that is sent in
-// more than one block gets an ETag (see ensureBlock2ETag); one that fits in the
-// block asked for is sent without one, as it is not a transfer.
-func (b *BlockWise[C]) createFirstResponseBlock(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32) (*pool.Message, bool, error) {
+// more than one block, and with OSCORE any response, gets an ETag (see
+// ensureBlock2ETag); one that fits in the block asked for is sent without one,
+// as it is not a transfer.
+func (b *BlockWise[C]) createFirstResponseBlock(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32, protected bool) (*pool.Message, bool, error) {
 	first, more, err := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
 	if err != nil {
 		return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
@@ -5826,7 +5966,7 @@ func (b *BlockWise[C]) createFirstResponseBlock(msg *pool.Message, maxSZX SZX, m
 			return first, more, nil
 		}
 	}
-	added, err := ensureBlock2ETag(msg)
+	added, err := ensureBlock2ETag(msg, protected)
 	if err != nil || !added {
 		if err != nil {
 			b.cc.ReleaseMessage(first)
@@ -5854,7 +5994,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 // unless nil, the function that removes the transfer it stored, while it is
 // still stored: a newer transfer stored under its key meanwhile stays.
 func (b *BlockWise[C]) startSendingTransferWithdrawable(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey blockwiseKey, match sendingMatch) (bool, func(), error) {
-	sendingMessage, more, err := b.createFirstSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
+	sendingMessage, more, err := b.createFirstSendingMessage(w.Message(), maxSZX, maxMessageSize, block, match.identity.protected)
 	if err != nil || sendingMessage == nil {
 		return false, nil, err
 	}
@@ -7999,8 +8139,13 @@ func block2ETag(msg *pool.Message) ([]byte, bool) {
 // continuations of a transfer. A response with the OSCORE option is the outer
 // message: its ETag is protected inside it (RFC 8613 section 4.1.1), and its
 // integrity covers all blocks.
-func ensureBlock2ETag(response *pool.Message) (bool, error) {
-	if !isTaggedRepresentation(response.Code()) || response.HasOption(message.OSCORE) {
+//
+// With OSCORE (protected), a response with any other code gets an ETag too.
+// OSCORE protects each block but not the token that ties a continuation to its
+// response, so only the ETag tells the receiver that a block belongs to
+// another response (RFC 9175 section 3.8).
+func ensureBlock2ETag(response *pool.Message, protected bool) (bool, error) {
+	if (!protected && !isTaggedRepresentation(response.Code())) || response.HasOption(message.OSCORE) {
 		return false, nil
 	}
 	etag, ok := block2ETag(response)
