@@ -293,11 +293,29 @@ func canonicalProxyURI(value []byte) []byte {
 	if port != "" {
 		host += ":" + port
 	}
-	path := upperPercentEncoding(u.EscapedPath())
+	path := upperPercentEncoding(escapedPath(u))
 	if path == "" {
 		path = "/"
 	}
 	return []byte(scheme + "://" + host + path)
+}
+
+// escapedPath returns the path of u as received, with the characters that a
+// URI does not allow percent-encoded. With such a character u.EscapedPath
+// encodes the decoded path again, and a %2F becomes a separator.
+func escapedPath(u *url.URL) string {
+	if u.RawPath == "" {
+		return u.EscapedPath()
+	}
+	path := make([]byte, 0, len(u.RawPath))
+	for _, c := range []byte(u.RawPath) {
+		if c >= 0x80 || strings.IndexByte(" \"<>[\\]^`{|}", c) >= 0 {
+			path = fmt.Appendf(path, "%%%02X", c)
+		} else {
+			path = append(path, c)
+		}
+	}
+	return string(path)
 }
 
 // upperPercentEncoding returns path with the hexadecimal digits of its

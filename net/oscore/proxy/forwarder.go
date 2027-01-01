@@ -62,7 +62,9 @@ type TargetPolicy func(context.Context, oscore.ProxyTarget) bool
 
 // AllowPublicIPLiteralTarget accepts only literal public IP destinations.
 // It rejects hostnames as well as loopback, private, link-local, multicast,
-// and unspecified addresses. Only ports 5683 and 5684 are permitted.
+// and unspecified addresses, special-use ranges, and any IPv6 address that
+// is not in the global unicast block 2000::/3. Only ports 5683 and 5684 are
+// permitted.
 // Applications with DNS targets should instead resolve and pin addresses in
 // their policy and RoundTripper.
 func AllowPublicIPLiteralTarget(ctx context.Context, target oscore.ProxyTarget) bool {
@@ -107,7 +109,20 @@ func isPublicTargetIP(ip netip.Addr) bool {
 		ip.IsMulticast() || ip.IsUnspecified() {
 		return false
 	}
+	if ip.Is6() && !globalUnicastIPv6Prefix.Contains(ip) {
+		return false
+	}
 	return !isDeniedTargetPrefix(ip)
+}
+
+// globalUnicastIPv6Prefix is the only block with public IPv6 unicast addresses.
+// netip.Addr.IsGlobalUnicast is also true for the reserved space outside it.
+var globalUnicastIPv6Prefix = ipv6Prefix(0x20, 0x00, 3) // 2000::/3
+
+// ipv6Prefix returns the prefix of an IPv6 address that starts with the bytes
+// first and second, followed by zeros.
+func ipv6Prefix(first, second byte, bits int) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom16([16]byte{first, second}), bits)
 }
 
 func isDeniedTargetPrefix(ip netip.Addr) bool {
@@ -136,10 +151,10 @@ var deniedPublicTargetPrefixes = [...]netip.Prefix{
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("5f00::/16"),
 	netip.MustParsePrefix("fec0::/10"),
-	netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2001:2::/48"),
+	ipv6Prefix(0x20, 0x01, 23), // 2001::/23, IETF protocol assignments
 	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("2002::/16"),
+	ipv6Prefix(0x3f, 0xfe, 16), // 3ffe::/16, the former 6bone
 	netip.MustParsePrefix("3fff::/20"),
 }
 
@@ -381,7 +396,9 @@ func nextHopLimit(options message.Options, initial uint8) (uint8, error) {
 	return initial - 1, nil
 }
 
-// ServeCOAP adapts the forwarder to a mux.Handler.
+// ServeCOAP adapts the forwarder to a mux.Handler. An error response has no
+// payload, so that it is not larger than a request whose source address may be
+// forged (RFC 7252 section 11.3); only 5.08 names the proxy.
 func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
 	proxyID := f.proxyIdentifier()
 	if proxyID == "" {
@@ -391,9 +408,7 @@ func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
 		err := fmt.Errorf("%w: configure ProxyID when no valid local identifier can be derived",
 			ErrInvalidForwarderConfig)
 		f.report(err)
-		if responseErr := w.SetResponse(
-			errorCode(err), message.TextPlain, bytes.NewReader([]byte(errorCode(err).String())),
-		); responseErr != nil {
+		if responseErr := w.SetResponse(errorCode(err), 0, nil); responseErr != nil {
 			f.report(fmt.Errorf("write OSCORE proxy error response: %w", responseErr))
 		}
 		return
@@ -427,7 +442,7 @@ func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
 		setHopLimitErrorResponse(w.Message(), proxyID)
 		return
 	}
-	if responseErr := w.SetResponse(code, message.TextPlain, bytes.NewReader([]byte(code.String()))); responseErr != nil {
+	if responseErr := w.SetResponse(code, 0, nil); responseErr != nil {
 		f.report(fmt.Errorf("write OSCORE proxy error response: %w", responseErr))
 	}
 }
@@ -500,8 +515,9 @@ func (f *Forwarder) prepareHopLimitResponse(
 }
 
 func diagnosticContainsProxyID(payload []byte, proxyID string) bool {
-	for _, field := range bytes.Split(payload, []byte{' '}) {
-		if bytes.Equal(field, []byte(proxyID)) {
+	// Without collecting the fields, as the payload may hold many.
+	for field := range bytes.SplitSeq(payload, []byte{' '}) {
+		if string(field) == proxyID {
 			return true
 		}
 	}

@@ -835,8 +835,9 @@ DNS rebinding. `AllowPublicIPLiteralTarget` accepts only literal public IP
 addresses on ports 5683 and 5684. Use
 `AllowPublicIPLiteralTargetWithPorts` to configure the port allowlist. Both
 helpers reject private/special-use ranges, including IPv4-mapped forms,
-well-known and local-use NAT64 prefixes, documentation prefixes, and
-IPv4/IPv6 benchmarking ranges. This helper is not a substitute for an
+well-known and local-use NAT64 prefixes, documentation prefixes,
+IPv4/IPv6 benchmarking ranges, IETF protocol assignments, and IPv6 addresses
+outside `2000::/3`. This helper is not a substitute for an
 application-specific allowlist. An optional `RateLimit` hook can reject
 authorized requests before the round trip; rejection maps to 4.29 Too Many
 Requests. The forwarder invokes `Forwarder.OnError` for errors; when it is nil,
@@ -846,7 +847,8 @@ The round tripper receives the context, parsed target, and a copied
 CoAP message whose OSCORE option and ciphertext are unchanged. It should use a
 fresh connection per request unless it safely handles token collisions.
 Register `Forwarder.ServeCOAP` as a mux handler, for example as the router's
-default handler.
+default handler. The errors of the forwarder have no payload, except for the proxy
+identifier in 5.08 Hop Limit Reached.
 
 This minimal path does not implement caching, Observe subscriptions, blockwise
 session management, proxy authentication, or cross-protocol HTTP forwarding.
