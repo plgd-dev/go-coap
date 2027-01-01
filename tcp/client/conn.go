@@ -79,6 +79,7 @@ type Conn struct {
 	receivedMessageReader *client.ReceivedMessageReader[*Conn]
 
 	oscoreProcessor       *oscore.Processor
+	oscoreProxy           bool
 	oscoreErrorResponses  bool
 	oscoreExchangeTimeout time.Duration
 	oscoreNow             func() time.Time
@@ -526,6 +527,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		blockwiseSZX:                    cfg.BlockwiseSZX,
 		disablePeerTCPSignalMessageCSMs: cfg.DisablePeerTCPSignalMessageCSMs,
 		oscoreProcessor:                 cfg.OSCORE,
+		oscoreProxy:                     cfg.OSCOREProxy,
 		oscoreErrorResponses:            cfg.OSCOREErrorResponses,
 		oscoreExchangeTimeout:           cfg.OSCOREExchangeTimeout,
 		oscoreExchanges:                 oscore.NewExchangeTracker[tcpOSCOREExchange](),

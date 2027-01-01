@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
@@ -406,6 +407,10 @@ func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int
 		return false, nil
 	}
 	unknownCriticalOpts := netClient.GetUnknownCriticalOptions(req.Options())
+	if cc.oscoreProxy {
+		// The handler processes the OSCORE option.
+		unknownCriticalOpts = slices.DeleteFunc(unknownCriticalOpts, func(id message.OptionID) bool { return id == message.OSCORE })
+	}
 	if len(unknownCriticalOpts) == 0 {
 		return false, nil
 	}
