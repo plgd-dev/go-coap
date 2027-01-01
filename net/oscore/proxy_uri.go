@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -52,6 +53,9 @@ func parseProxyAuthority(uri *url.URL) (ProxyTarget, error) {
 	if host == "" {
 		return ProxyTarget{}, fmt.Errorf("%w: Proxy-Uri has an empty host", ErrInvalidOSCOREMessage)
 	}
+	if !validProxyHost(uri.Host, host) {
+		return ProxyTarget{}, fmt.Errorf("%w: invalid Proxy-Uri host", ErrInvalidOSCOREMessage)
+	}
 	port := uri.Port()
 	if port == "" && strings.HasSuffix(uri.Host, ":") {
 		return ProxyTarget{}, fmt.Errorf("%w: invalid Proxy-Uri port", ErrInvalidOSCOREMessage)
@@ -66,6 +70,30 @@ func parseProxyAuthority(uri *url.URL) (ProxyTarget, error) {
 		port = strconv.Itoa(portNumber)
 	}
 	return ProxyTarget{Scheme: scheme, Host: host, Port: port}, nil
+}
+
+// maxProxyHostLength is the maximum length of a Uri-Host option value (RFC
+// 7252, Section 5.10.1), which the host of a Proxy-Uri becomes when a proxy
+// forwards the request to the origin.
+const maxProxyHostLength = 255
+
+// validProxyHost reports whether host, the host of authority, is one an origin
+// can have: an IP-literal that holds an address without a zone identifier,
+// which names an interface of the sending node and must not be sent to another
+// one (RFC 6874, Section 1), or a reg-name (RFC 3986, Section 3.2.2). url.Parse
+// is lenient about both: it keeps "[", "]", "<", ">" and the quotation mark in
+// a reg-name and does not parse the address of an IP-literal, so "coap://]"
+// parses with the host "]", "coap://[zone]" with the host "zone" and
+// "coap://::1" with the host ":" and the port 1.
+func validProxyHost(authority, host string) bool {
+	if len(host) > maxProxyHostLength {
+		return false
+	}
+	if strings.HasPrefix(authority, "[") {
+		address, err := netip.ParseAddr(host)
+		return err == nil && address.Zone() == ""
+	}
+	return !strings.ContainsAny(host, ":[]<>\"")
 }
 
 func parseProxyPath(uri *url.URL) ([]string, []string, error) {
@@ -140,12 +168,13 @@ func parseProxyQuery(uri *url.URL) ([]string, error) {
 
 // AuthorityURI returns the Proxy-Uri authority form required by RFC 8613.
 func (t ProxyTarget) AuthorityURI() string {
-	host := t.Host
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
+	// Host is decoded, so a percent sign in it is encoded again (RFC 3986,
+	// Section 2.4).
+	host := strings.ReplaceAll(t.Host, "%", "%25")
 	if t.Port != defaultProxyPort(t.Scheme) {
-		host = net.JoinHostPort(t.Host, t.Port)
+		host = net.JoinHostPort(host, t.Port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
 	}
 	return t.Scheme + "://" + host
 }
