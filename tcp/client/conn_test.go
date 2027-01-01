@@ -221,6 +221,27 @@ func TestSetMessageWritesWithClientConnectionContext(t *testing.T) {
 	require.NoError(t, cc.Context().Err(), "a canceled source context must not close this connection")
 }
 
+func TestSetMessageWritesReceivedResponse(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	req := cc.AcquireMessage(cc.Context())
+	req.SetCode(codes.GET)
+	req.SetToken([]byte{1})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		received := pool.NewMessage(context.Background())
+		_, err := received.UnmarshalWithDecoder(coder.DefaultCoder, []byte{0x01, 0x40, 0x07}) // 2.00, token 07
+		require.NoError(t, err)
+		received.SetToken(r.Token())
+		w.SetMessage(received)
+	})
+
+	require.Equal(t, [][]byte{{0x01, 0x40, 0x01}}, transport.writes)
+}
+
 // expiredDeadlineContext stands for an exchange context whose deadline has
 // passed while its own timer has not canceled it yet.
 type expiredDeadlineContext struct {

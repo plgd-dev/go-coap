@@ -46,6 +46,40 @@ func TestSetMessageReleasesOnlyOverriddenMessage(t *testing.T) {
 	require.Same(t, replacement, w.Message())
 }
 
+func TestSetMessageMarksMessageModified(t *testing.T) {
+	received := pool.NewMessage(context.Background())
+	received.SetCode(codes.Content)
+	received.SetModified(false) // as decoding leaves a message
+	w := responsewriter.New(pool.NewMessage(context.Background()), testClient{})
+
+	w.SetMessage(received)
+	require.True(t, w.Message().IsModified())
+}
+
+func TestInstalledRequestIsNotReleasedByTransport(t *testing.T) {
+	for name, install := range map[string]func(*responsewriter.ResponseWriter[testClient], *pool.Message){
+		"SetMessage": func(w *responsewriter.ResponseWriter[testClient], m *pool.Message) { w.SetMessage(m) },
+		"Swap":       func(w *responsewriter.ResponseWriter[testClient], m *pool.Message) { w.Swap(m) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			messages := pool.New(4, 1024)
+			request := messages.AcquireMessage(context.Background())
+			generation := request.Generation()
+			w := responsewriter.New(messages.AcquireMessage(context.Background()), testClient{})
+
+			request.SetCode(codes.Content)
+			install(w, request)
+			// as the transport does after the handler returned
+			messages.ReleaseMessageIfNotHijacked(request, generation)
+			require.Equal(t, codes.Content, w.Message().Code())
+			require.NotSame(t, request, messages.AcquireMessage(context.Background()))
+
+			messages.ReleaseMessage(w.Message())
+			require.Same(t, request, messages.AcquireMessage(context.Background()))
+		})
+	}
+}
+
 func TestSetResponseSuppressedByNoResponse(t *testing.T) {
 	token := message.Token{1, 2, 3}
 	noResponse4xx := message.Option{ID: message.NoResponse, Value: []byte{8}}

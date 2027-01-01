@@ -73,8 +73,8 @@ func TestTake(t *testing.T) {
 				set.SetCode(test.code)
 				set.SetToken(message.Token(test.token))
 				set.SetControlMessage(&net.ControlMessage{IfIndex: 1})
-				set.SetModified(!test.unmodified)
 				w.SetMessage(set)
+				set.SetModified(!test.unmodified)
 				cancelMsg()
 			}
 
