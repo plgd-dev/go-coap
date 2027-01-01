@@ -398,6 +398,16 @@ DTLS sessions also report and discard DTLS records larger than the read
 buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;
 these conditions do not close the session.
 
+pion/dtls reads a datagram into a buffer of its own, 8192 bytes by default, and
+drops a larger one without a report. With pion/dtls v4, `dtls.Dial` enlarges
+that buffer when `options.WithMTU` needs it, unless the pion options set
+`piondtls.WithReceiveBufferSize`. A listener does not know the `MTU` of its
+server: for one above 5876 bytes, pass
+`piondtls.WithReceiveBufferSize(MTU + 2316)`, or 65535 if that is less, to
+`net.NewDTLSv4ServerOptions`,
+or to the options of a connection given to `dtls.ClientV4`. The buffer of
+pion/dtls v3 cannot be enlarged.
+
 ## Protocol diagnostics
 
 DTLS servers and clients emit protocol diagnostics when configured with

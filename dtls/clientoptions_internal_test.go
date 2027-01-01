@@ -3,6 +3,7 @@ package dtls
 import (
 	"crypto/x509"
 	"fmt"
+	"math"
 	"testing"
 
 	piondtls "github.com/pion/dtls/v3"
@@ -60,7 +61,7 @@ func TestDTLSClientOptionsNilVerifyCallback(t *testing.T) {
 	require.False(t, o.hasVerifyCallback())
 	require.ErrorIs(t, o.err, errNilVerifyPeerCertificate)
 	require.ErrorIs(t, clientConfigError(o), errNilVerifyPeerCertificate)
-	_, err := newClientConn(nil, o, "localhost")
+	_, err := newClientConn(nil, o, "localhost", 0)
 	require.ErrorIs(t, err, errNilVerifyPeerCertificate)
 
 	// The other kind keeps the delegation, but the error stays.
@@ -109,4 +110,12 @@ func TestNewDTLSv4ClientOptionsCopiesOptions(t *testing.T) {
 			require.Empty(t, o.serverName, "WithServerName must not change its receiver")
 		})
 	}
+}
+
+// A datagram may hold several DTLS records, so the buffer grows beyond the size of
+// the largest one.
+func TestReceiveBufferSize(t *testing.T) {
+	require.Equal(t, 1472+2316, receiveBufferSize(1472))
+	require.Equal(t, 20000+2316, receiveBufferSize(20000))
+	require.Equal(t, maxReceiveBufferSize, receiveBufferSize(math.MaxUint16))
 }

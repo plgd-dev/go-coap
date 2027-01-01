@@ -537,6 +537,40 @@ func TestDTLSv4OversizedMessageKeepsAssociation(t *testing.T) {
 	}
 }
 
+// TestDTLSv4ReceivesRecordUpToMTU exchanges requests larger than the default
+// receive buffer of pion/dtls/v4, which the MTU allows, in both directions. The
+// listener does not know the MTU, so its buffer is set by the application.
+func TestDTLSv4ReceivesRecordUpToMTU(t *testing.T) {
+	const mtu = 1 << 14
+	// About 8500 bytes, as macOS sends no datagram above 9216 bytes by default. Options
+	// are not split into blocks.
+	path := strings.Repeat("/"+strings.Repeat("a", 255), 33)
+	for _, version := range v4Versions {
+		t.Run(version.name, func(t *testing.T) {
+			opts := append([]piondtlsv4.Option{v4PSK()}, version.opts...)
+			serverOpts := append([]piondtlsv4.Option{piondtlsv4.WithReceiveBufferSize(mtu + 2316)}, opts...)
+			handler := options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+				assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+			})
+			accepted := make(chan *client.Conn, 1)
+			addr := serveDTLSv4(t, v4ServerOptions(serverOpts...), options.WithMTU(mtu), handler,
+				options.WithOnNewConn(func(cc *client.Conn) { accepted <- cc }))
+			cc, err := dtls.Dial(addr, v4ClientOptions(opts...), options.WithMTU(mtu), handler)
+			require.NoError(t, err)
+			defer closeClient(t, cc)
+
+			ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+			defer cancel()
+			resp, err := cc.Get(ctx, path)
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, resp.Code())
+			resp, err = (<-accepted).Get(ctx, path)
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, resp.Code())
+		})
+	}
+}
+
 // TestClientV4ReportsFailedHandshake mirrors TestClientReportsFailedHandshake
 // for pion/dtls/v4: a failed handshake ends the client connection, is
 // reported, and is not taken for a dropped DTLS record or a recoverable
