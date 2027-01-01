@@ -105,8 +105,9 @@ cannot tell apart. A Confirmable or Non-confirmable response to a multicast
 request of the server that is still in progress is the exception and still
 reaches a connection; at the limit, each response to a discovery sent to a
 large group may evict an idle connection. With
-`options.WithUnmatchedResponseHandler`, every such response creates one, as the
-handler may claim it.
+`options.WithUnmatchedResponseHandler`, any well-formed Confirmable or
+Non-confirmable response from a new peer creates a connection and takes a slot,
+also one that the handler then does not claim.
 
 This changes what a datagram from a new peer does: a CoAP ping, for example
 one a client sends to keep a NAT binding open, no longer creates a
