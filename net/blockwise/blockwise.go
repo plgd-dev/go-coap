@@ -1685,6 +1685,20 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		return nil, err
 	}
 	defer cleanupRequestTag()
+	return b.doPrepared(r, remoteAddr, func() (*pool.Message, error) {
+		return b.prepareSendingRequest(r, maxSzx, maxMessageSize)
+	}, do)
+}
+
+// DoUnsplit is Do for a peer that is not known to take a request in blocks: r
+// is sent in one message, whatever its size. Its response may come in blocks.
+func (b *BlockWise[C]) DoUnsplit(r *pool.Message, remoteAddr net.Addr, do func(req *pool.Message) (*pool.Message, error)) (*pool.Message, error) {
+	return b.doPrepared(r, remoteAddr, func() (*pool.Message, error) { return r, nil }, do)
+}
+
+// doPrepared tracks r while do sends the message that prepare makes of it,
+// and waits for the response.
+func (b *BlockWise[C]) doPrepared(r *pool.Message, remoteAddr net.Addr, prepare func() (*pool.Message, error), do func(req *pool.Message) (*pool.Message, error)) (*pool.Message, error) {
 	exchangeKey, err := getExchangeKey(r.Token(), remoteAddr)
 	if err != nil {
 		return nil, err
@@ -1743,7 +1757,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		// It is no longer counted, also when another entry replaced it.
 		b.uncountLocalSendingMessage(sending)
 	}()
-	req, err := b.prepareSendingRequest(r, maxSzx, maxMessageSize)
+	req, err := prepare()
 	if err == nil && req != r {
 		// Only a body sent in more than one block is uploaded in blocks.
 		sending.block1.recordFirst(req)
