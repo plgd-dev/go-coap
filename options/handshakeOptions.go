@@ -67,6 +67,7 @@ func (o MaxPendingHandshakesOpt) TCPServerApply(cfg *tcpServer.Config) {
 // WithMaxPendingHandshakes limits concurrent server-side TLS/DTLS handshakes
 // (default 1024). At the limit, the oldest handshake is cancelled to admit a
 // new one and reported as "handshake failed" through the error callback. A
+// failed handshake counts until that callback returns, so it should not block. A
 // sustained flood can still prevent slow handshakes from completing. Large
 // fleets may need a higher limit for simultaneous reconnects. Zero disables
 // the limit and allows unbounded resource consumption. Plain TCP connections

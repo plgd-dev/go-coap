@@ -86,7 +86,8 @@ type Config struct {
 	// CheckAcceptError returns what to do after an accept that returned err,
 	// which may be nil. It reports the error if it should be reported.
 	CheckAcceptError func(err error) Action
-	// Errors receives failed handshakes and refused connections.
+	// Errors receives failed handshakes and refused connections. A failed
+	// handshake counts for MaxPendingHandshakes until Errors returns.
 	Errors func(error)
 	// Serve serves a connection whose handshake, if any, has completed. It
 	// runs in its own goroutine and holds a connection slot until it returns.
@@ -246,8 +247,9 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 }
 
 func serve(rw net.Conn, attempt *handshake.Attempt, limit *connlimit.Limiter, cfg Config) {
-	if err := attempt.Run(cfg.HandshakeTimeout); err != nil {
+	if !attempt.Run(cfg.HandshakeTimeout, func(err error) {
 		cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
+	}) {
 		return
 	}
 	if !limit.Acquire(rw) {

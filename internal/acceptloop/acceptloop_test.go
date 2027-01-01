@@ -283,3 +283,60 @@ func TestRunReturnsAfterContextEndsWhileContinuing(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type failingHandshakeConn struct {
+	net.Conn
+}
+
+func (failingHandshakeConn) HandshakeContext(context.Context) error {
+	return errors.New("refused")
+}
+
+func (failingHandshakeConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
+func (failingHandshakeConn) Close() error { return nil }
+
+// Failed handshakes are reported within the limit of pending handshakes.
+func TestRunBoundsReportedHandshakes(t *testing.T) {
+	const limit, conns = 2, 6
+	reporting, report := make(chan error, conns), make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &scriptedListener{next: func(call int) (net.Conn, error) {
+		if call > conns {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return failingHandshakeConn{}, nil
+	}}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		Run(ctx, l, &wg, Config{
+			Limits: Limits{MaxPendingHandshakes: limit},
+			CheckAcceptError: func(err error) Action {
+				if err != nil {
+					return Stop
+				}
+				return Continue
+			},
+			Errors: func(err error) {
+				reporting <- err
+				<-report
+			},
+		})
+	})
+	defer wg.Wait()
+	defer cancel()
+	defer close(report)
+	for range limit {
+		require.ErrorContains(t, <-reporting, "refused")
+	}
+	select {
+	case err := <-reporting:
+		require.Fail(t, "more failed handshakes than the limit are reported at once", "%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	for range conns - limit {
+		report <- struct{}{}
+		require.ErrorContains(t, <-reporting, "refused")
+	}
+}
