@@ -162,7 +162,8 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 					checkCtx, cancel := context.WithCancel(context.Background())
 					cancel()
 					checkErr := conn.WriteWithContext(checkCtx, []byte("frame"))
-					if transport == dtlsTransport {
+					// The end of a request ends only its own write.
+					if transport == dtlsTransport && cause != requestCancel && cause != requestDeadline {
 						require.ErrorIs(t, checkErr, coapNet.ErrConnectionIsClosed)
 					} else {
 						require.ErrorIs(t, checkErr, context.Canceled)

@@ -306,8 +306,11 @@ that write returns. A write on the shared UDP socket may block indefinitely;
 the DTLS server write timeout does not bound its duration. A write that
 completes successfully despite an expired context returns no error.
 
-For server connections, a timeout or cancellation after the underlying write
-starts makes the connection unusable, even if the write reports zero bytes.
+For server connections, a write timeout after the underlying write starts makes
+the connection unusable, even if the write reports zero bytes. The end of the
+request context, by cancellation or by its deadline, ends only that write and
+keeps the connection: a DTLS record is one datagram, so later records do not
+depend on it.
 Other transport errors do not themselves close the connection, regardless of
 the reported byte count. Pion v3.1.15 may report the payload length when a
 datagram failed, so that count is not used to infer partial transmission. The
