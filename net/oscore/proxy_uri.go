@@ -168,12 +168,13 @@ func parseProxyQuery(uri *url.URL) ([]string, error) {
 
 // AuthorityURI returns the Proxy-Uri authority form required by RFC 8613.
 func (t ProxyTarget) AuthorityURI() string {
-	host := t.Host
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
+	// Host is decoded, so a percent sign in it is encoded again (RFC 3986,
+	// Section 2.4).
+	host := strings.ReplaceAll(t.Host, "%", "%25")
 	if t.Port != defaultProxyPort(t.Scheme) {
-		host = net.JoinHostPort(t.Host, t.Port)
+		host = net.JoinHostPort(host, t.Port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
 	}
 	return t.Scheme + "://" + host
 }

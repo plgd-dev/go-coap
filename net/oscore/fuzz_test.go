@@ -75,6 +75,8 @@ func FuzzParseProxyURI(f *testing.F) {
 	f.Add("coap://[2001:db8::1]:5683/a%2Fb?q=1")
 	f.Add("coap://origin.example/")
 	f.Add("coap://user@host/")
+	f.Add("coap://a%25")
+	f.Add("coap://a%25c3%25a9:61616")
 	f.Fuzz(func(t *testing.T, uri string) {
 		if len(uri) > maxFuzzInputSize {
 			return
