@@ -253,7 +253,7 @@ func TestFailedCopyOfContinuation(t *testing.T) {
 					c.cc.handleHandlerWriteError(next.Context(), errUnansweredTestWrite)
 				} else {
 					next.SetBody(failingBody{})
-					c.cc.handleHandlerWriteError(next.Context(), c.cc.writeBlock2Continuation(next, func() {}))
+					c.cc.handleHandlerWriteError(next.Context(), c.cc.queueBlock2Continuation(next, func() {}))
 				}
 				return nil, closedError(sent, context.Canceled)
 			})
