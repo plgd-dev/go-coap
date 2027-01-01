@@ -171,6 +171,16 @@ Observe is also supported: the registration body is uploaded with Q-Block1, and
 the initial response and subsequent notifications use Q-Block2. The registration
 token is preserved across the FETCH upload. Original notification payloads carry
 Observe; recovery traffic does not re-register.
+`WriteMessage` of a notification returns once its first payload was sent, and
+acknowledged if it is confirmable. The context of the notification may end then:
+the other payloads are still sent. They stop early when a write fails, the
+retained body expires, or the connection closes, and may stop when a newer
+notification replaces them or the client deregisters or registers again with the
+same token. Those of a final notification, which has ended the observation
+already, are still sent when another client registers with the token. The result
+of `WriteMessage` does not tell about a failure: the connection passes it to the
+handler set with `options.WithErrors`, unless the payloads were replaced or
+dropped before the failure was noticed.
 To let a Reset to a Q-Block2 notification cancel the observation (RFC 7641
 section 4.5), the server records the message ID of each notification payload.
 The record of a confirmable payload is always kept and lives as long as its

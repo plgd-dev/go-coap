@@ -663,7 +663,8 @@ func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
 // the call fails with the context error and the observer stays registered:
 // with a shorter deadline, a client that is gone is never detected by a
 // notification that fits in one payload. Give such notifications no deadline,
-// or one longer than MAX_TRANSMIT_WAIT.
+// or one longer than MAX_TRANSMIT_WAIT. The other payloads are sent after the
+// call returned, whether or not that context has ended by then.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {
@@ -759,7 +760,7 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 		return err
 	}
 	nums, deadline := b.firstNotificationSet(key, mode, count)
-	return b.scheduleQ2Set(response.Context(), &q2SetJob[C]{
+	return b.scheduleQ2Set(q2BodyContext(response.Context()), &q2SetJob[C]{
 		transport: transport, key: key, token: response.Token(), szx: szx, mode: mode,
 		nums: nums, count: count, wholeBody: true, generation: transfer,
 	}, deadline)

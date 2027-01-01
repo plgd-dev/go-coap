@@ -1098,7 +1098,7 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	// with 4.13, and ends the claim without counting the set as sent
 	// (q2FirstPayloadReplaced).
 	if wholeBody && recoveryUntil.After(time.Now()) && !b.q2SetFirstOverDatagramBudget(r, key, szx, nums[0], transfer) {
-		err := b.scheduleQ2Set(r.Context(), &q2SetJob[C]{
+		err := b.scheduleQ2Set(q2BodyContext(r.Context()), &q2SetJob[C]{
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
 			nums: nums, count: count, wholeBody: true, generation: claim.transfer,
 		}, recoveryUntil)
@@ -1185,7 +1185,7 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	// share its reliability mode and pass through the connection worker.
 	token := r.Token()
 	mode := r.Type()
-	ctx := r.Context()
+	ctx := q2BodyContext(r.Context())
 	remaining := slices.Clone(nums[1:])
 	delay := time.Duration(0)
 	if len(remaining) == 0 && wholeBody {

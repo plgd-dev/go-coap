@@ -50,9 +50,19 @@ func TestQBlockNotificationResetDuringWriteKeepsConnection(t *testing.T) {
 	})
 }
 
-// testQBlockNotificationResetDuringWrite resets payload num of a
-// notification of two payloads while its write is held.
-func testQBlockNotificationResetDuringWrite(t *testing.T, num int) {
+// heldNotificationWrite is a connection with an observer, which closes when a
+// write of it is interrupted.
+type heldNotificationWrite struct {
+	cc      *Conn
+	session closingInterruptedWriteSession
+	// release ends the held write.
+	release func()
+}
+
+// holdNotificationWrite holds the write of payload num of the next
+// notification after it was "sent".
+func holdNotificationWrite(t *testing.T, num int) heldNotificationWrite {
+	t.Helper()
 	session := closingInterruptedWriteSession{newGatedSession()}
 	cfg := DefaultConfig
 	cfg.QBlockwiseMode = blockwise.QBlockwiseOnly
@@ -66,15 +76,14 @@ func testQBlockNotificationResetDuringWrite(t *testing.T, num int) {
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
 	t.Cleanup(release)
-	session.holdWrite(num, gate) // hold the write of the notification payload after it was "sent"
+	session.holdWrite(num, gate)
 
-	token := message.Token("observe")
 	request := cc.AcquireMessage(cc.Context())
 	defer cc.ReleaseMessage(request)
 	request.SetCode(codes.GET)
 	request.SetType(message.NonConfirmable)
 	request.SetMessageID(1)
-	request.SetToken(token)
+	request.SetToken(message.Token("observe"))
 	request.SetObserve(0)
 	require.NoError(t, request.SetPath("/observe"))
 	value, err := blockwise.EncodeQBlockOption(blockwise.SZX16, 0, true)
@@ -88,50 +97,63 @@ func testQBlockNotificationResetDuringWrite(t *testing.T, num int) {
 			w.Message().SetObserve(10)
 		})
 	require.Equal(t, codes.Content, w.Message().Code())
+	return heldNotificationWrite{cc: cc, session: session, release: release}
+}
 
-	notify := func(observe uint32) error {
-		notification := cc.AcquireMessage(cc.Context())
-		defer cc.ReleaseMessage(notification)
-		notification.SetCode(codes.Content)
-		notification.SetType(message.Confirmable)
-		notification.SetToken(token)
-		notification.SetObserve(observe)
-		notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("n"), 32)))
-		return cc.WriteMessage(notification)
+// notify writes a notification of size bytes.
+func (h heldNotificationWrite) notify(ctx context.Context, typ message.Type, observe uint32, size int) error {
+	notification := h.cc.AcquireMessage(ctx)
+	defer h.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetType(typ)
+	notification.SetToken(message.Token("observe"))
+	notification.SetObserve(observe)
+	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("n"), size)))
+	return h.cc.WriteMessage(notification)
+}
+
+// next returns the next payload that is written.
+func (h heldNotificationWrite) next(t *testing.T) *pool.Message {
+	t.Helper()
+	select {
+	case payload := <-h.session.writes:
+		return payload
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no notification payload written")
+		return nil
 	}
+}
+
+// answer lets the connection receive an Empty message of type typ for payload.
+func (h heldNotificationWrite) answer(t *testing.T, payload *pool.Message, typ message.Type) {
+	t.Helper()
+	answer := pool.NewMessage(context.Background())
+	answer.SetCode(codes.Empty)
+	answer.SetType(typ)
+	answer.SetMessageID(payload.MessageID())
+	data, err := answer.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NoError(t, h.cc.Process(nil, data))
+}
+
+// testQBlockNotificationResetDuringWrite resets payload num of a
+// notification of two payloads while its write is held.
+func testQBlockNotificationResetDuringWrite(t *testing.T, num int) {
+	h := holdNotificationWrite(t, num)
 	written := make(chan error, 1)
-	go func() { written <- notify(11) }()
+	go func() { written <- h.notify(h.cc.Context(), message.Confirmable, 11, 32) }()
 
-	var payload *pool.Message
-	for i := 0; i <= num; i++ {
-		select {
-		case payload = <-session.writes:
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "no notification payload written")
-		}
-		if i < num {
-			ack := pool.NewMessage(context.Background())
-			ack.SetCode(codes.Empty)
-			ack.SetType(message.Acknowledgement)
-			ack.SetMessageID(payload.MessageID())
-			data, ackErr := ack.MarshalWithEncoder(coder.DefaultCoder)
-			require.NoError(t, ackErr)
-			require.NoError(t, cc.Process(nil, data))
-		}
+	for range num {
+		h.answer(t, h.next(t), message.Acknowledgement)
 	}
+	payload := h.next(t)
 	require.Equal(t, message.Confirmable, payload.Type())
 	require.True(t, payload.HasOption(message.QBlock2))
-	reset := pool.NewMessage(context.Background())
-	reset.SetCode(codes.Empty)
-	reset.SetType(message.Reset)
-	reset.SetMessageID(payload.MessageID())
-	data, err := reset.MarshalWithEncoder(coder.DefaultCoder)
-	require.NoError(t, err)
-	require.NoError(t, cc.Process(nil, data))
-	release()
+	h.answer(t, payload, message.Reset)
+	h.release()
 
 	select {
-	case err = <-written:
+	case err := <-written:
 		if num == 0 {
 			require.Error(t, err, "a Reset is not an acknowledgement")
 		}
@@ -139,8 +161,36 @@ func testQBlockNotificationResetDuringWrite(t *testing.T, num int) {
 		require.FailNow(t, "the notification write did not return")
 	}
 	// The write of a later payload returns on its own.
-	require.Never(t, func() bool { return session.Context().Err() != nil }, 100*time.Millisecond, 5*time.Millisecond,
+	require.Never(t, func() bool { return h.session.Context().Err() != nil }, 100*time.Millisecond, 5*time.Millisecond,
 		"the Reset to a notification payload being written closed the connection")
-	require.ErrorIs(t, notify(12), blockwise.ErrQBlockObservationCanceled,
+	require.ErrorIs(t, h.notify(h.cc.Context(), message.Confirmable, 12, 32), blockwise.ErrQBlockObservationCanceled,
 		"the Reset to the notification ends its observation")
+}
+
+// The context of a notification usually ends once WriteMessage has returned,
+// also while a later payload is being written. That neither interrupts the
+// write, which would close the connection, nor ends the body.
+func TestQBlockNotificationContextEndsDuringWriteOfLaterPayload(t *testing.T) {
+	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		t.Run(typ.String(), func(t *testing.T) {
+			h := holdNotificationWrite(t, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			written := make(chan error, 1)
+			go func() { written <- h.notify(ctx, typ, 11, 48) }()
+			for num := range 3 {
+				payload := h.next(t)
+				require.Equal(t, typ, payload.Type())
+				if num == 1 {
+					require.NoError(t, <-written)
+					cancel()
+					h.release()
+				}
+				if typ == message.Confirmable {
+					h.answer(t, payload, message.Acknowledgement)
+				}
+			}
+			require.NoError(t, h.session.Context().Err())
+		})
+	}
 }
