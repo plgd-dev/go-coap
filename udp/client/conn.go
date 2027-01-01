@@ -2034,6 +2034,11 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 // The body of a response may be reused or closed once WriteMessage returned:
 // when it is sent in blocks, a copy of it is kept for the next ones.
 //
+// WriteMessage of a Q-Block2 notification does not wait for the payloads after
+// the first: they may still be sent once it returned, also when the context of
+// req has ended by then. Config.Errors gets the error of one that fails, unless
+// the notification was replaced or dropped before the failure was noticed.
+//
 // The error of a response, such as a notification, tells whether it was sent and
 // whether to write it again: see the table in docs/oscore/oscore.md. One wrapping
 // client.RequestNotSentError was not sent and may be written again, unless it

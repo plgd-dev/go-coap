@@ -3,6 +3,7 @@ package qblock
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -197,7 +198,9 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	defer b.CloseQBlockTransfers()
 
 	const sentinel = "Q-Block2 request"
-	ctx, runPostWrite := responsewriter.WithPostWriteCallbacks(context.WithValue(context.Background(), requestContextKey{}, sentinel))
+	requestCtx, cancelRequest := context.WithCancel(context.WithValue(context.Background(), requestContextKey{}, sentinel))
+	defer cancelRequest()
+	ctx, runPostWrite := responsewriter.WithPostWriteCallbacks(requestCtx)
 	req := pool.NewMessage(ctx)
 	req.SetCode(codes.GET)
 	req.SetType(message.NonConfirmable)
@@ -237,6 +240,8 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	require.Positive(t, clones, "the handler must get a clone of the request")
 
 	runPostWrite()
+	// The processor of the request may end its context once it was handled.
+	cancelRequest()
 	require.Len(t, cc.jobs, 1)
 	for key, job := range cc.jobs {
 		delete(cc.jobs, key)
@@ -247,4 +252,59 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 		require.Equal(t, sentinel, sent.Value(requestContextKey{}), "a payload must be sent with the request context")
 		require.NoError(t, sent.Err(), "a payload must not be sent with a released message's context")
 	}
+}
+
+// The payloads of a notification after the first are sent once WriteNotification
+// has returned: they keep the values of the context of the notification, but not
+// its end.
+func TestQBlockNotificationBodyOutlivesCallerContext(t *testing.T) {
+	for _, mode := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		for _, final := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v/final=%t", mode, final), func(t *testing.T) {
+				cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+				key := q2JobKey(q2TransferKey(request, nil), nil, nil, false)
+				write := func(ctx context.Context, observe uint32) {
+					notification := newTestNotification(request, observe)
+					notification.SetType(mode)
+					if final {
+						notification.SetCode(codes.NotFound)
+						notification.Remove(message.Observe)
+					}
+					notification.SetContext(ctx)
+					handled, err := engine.WriteNotification(notification, nil)
+					require.True(t, handled)
+					require.NoError(t, err)
+				}
+				ctx, cancel := context.WithCancel(context.WithValue(context.Background(), requestContextKey{}, "notification"))
+				write(ctx, 1)
+				cancel()
+				for len(cc.jobs) > 0 {
+					runAsyncTestJob(t, cc.asyncTestTransport, key)
+					sent := cc.sentContexts[len(cc.sentContexts)-1]
+					require.NoError(t, sent.Err())
+					require.Equal(t, "notification", sent.Value(requestContextKey{}))
+					if mode == message.Confirmable {
+						cc.done(nil)
+					}
+				}
+				require.Len(t, cc.sent, 4)
+			})
+		}
+	}
+}
+
+// A payload that waits for its acknowledgement ends with its transfer.
+func TestQBlockNotificationPayloadEndsWithTransfer(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	runAsyncTestJob(t, cc.asyncTestTransport, q2JobKey(q2TransferKey(request, nil), nil, nil, false))
+	sent := cc.sentContexts[len(cc.sentContexts)-1]
+	require.NoError(t, sent.Err())
+	engine.CheckExpirations(time.Now().Add(time.Hour))
+	require.ErrorIs(t, sent.Err(), context.Canceled)
+	cc.done(sent.Err())
+	require.Empty(t, cc.jobs)
+	require.Len(t, cc.sent, 2)
 }

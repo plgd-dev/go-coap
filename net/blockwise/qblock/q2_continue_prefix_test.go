@@ -100,7 +100,8 @@ func TestQBlock2ContinueAfterRecoveredSetIsServed(t *testing.T) {
 // dropped as one for a set never sent, and that its deferred job sends the set.
 // The recovery window is set before the Continue is checked, so that it is
 // still open however long the test is paused, and the claim and the deferred
-// job are checked before any job runs.
+// job are checked before any job runs. The context of request ends before its
+// set is sent.
 func requireQ2DeferredSetServed(t *testing.T, engine *Engine[*qTestTransport], cc *qTestTransport, request *pool.Message) {
 	t.Helper()
 	maxPayloads := engine.config.MaxPayloads
@@ -110,6 +111,9 @@ func requireQ2DeferredSetServed(t *testing.T, engine *Engine[*qTestTransport], c
 	transfer.recoveryUntil = recoveryUntil
 	engine.q2SendMu.Unlock()
 	cc.sent = nil
+	ctx, cancel := context.WithCancel(request.Context())
+	defer cancel()
+	request.SetContext(ctx)
 
 	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
 	defer func() { cc.ReleaseMessage(writer.Message()) }()
@@ -131,7 +135,11 @@ func requireQ2DeferredSetServed(t *testing.T, engine *Engine[*qTestTransport], c
 	engine.q2SendMu.Lock()
 	transfer.recoveryUntil = time.Time{}
 	engine.q2SendMu.Unlock()
+	cancel()
 	require.Equal(t, q2Range(2*maxPayloads, 3*maxPayloads-1), runQ2Jobs(t, cc))
+	for _, sent := range cc.sentContexts[len(cc.sentContexts)-int(maxPayloads):] {
+		require.NoError(t, sent.Err())
+	}
 }
 
 // A client that asks for the missing blocks of a set out of order and then

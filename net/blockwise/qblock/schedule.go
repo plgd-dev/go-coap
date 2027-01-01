@@ -43,6 +43,19 @@ func q2JobKey(key string, token message.Token, nums []int64, recovery bool) stri
 	return jobKey + ":recovery:" + recoveryKey.String()
 }
 
+// q2BodyContext returns the context that the payloads of a body after the first
+// are sent with. They are sent after the call that started the body returned,
+// and its caller often ends ctx then, so only the values of ctx are kept, such as
+// the OSCORE exchange that each payload must be protected for. The body ends
+// with its transfer (see q2SetJob.current and bindQ2PendingSend) or with the
+// connection.
+func q2BodyContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
 func (b *Engine[C]) scheduleQ2Set(ctx context.Context, job *q2SetJob[C], deadline time.Time) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -354,10 +367,10 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 			s.b.errors(sendErr)
 			return
 		}
-		if sendErr != nil || !s.current() || ctx.Err() != nil {
+		if sendErr != nil || !s.current() {
 			return
 		}
-		if followErr := s.following(ctx, 1); followErr != nil {
+		if followErr := s.following(ctx, 1); isQ2SendFailure(followErr) {
 			s.b.errors(followErr)
 		}
 	})

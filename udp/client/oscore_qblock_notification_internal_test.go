@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,6 +77,23 @@ func receiveQNotificationTestRequest(t *testing.T, cc *Conn, peer *oscore.Contex
 	return exchange
 }
 
+// acknowledgeConfirmable acknowledges msg, which cc is writing, if it is
+// confirmable.
+func acknowledgeConfirmable(cc *Conn, msg *pool.Message) {
+	if msg.Type() != message.Confirmable {
+		return
+	}
+	ack := pool.NewMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(msg.MessageID())
+	go func() {
+		if data, err := ack.MarshalWithEncoder(coder.DefaultCoder); err == nil {
+			_ = cc.Process(nil, data)
+		}
+	}()
+}
+
 // A Q-Block notification is for the peer that registered the observation,
 // whatever request its context belongs to: it is protected with the keys of
 // that peer, or sent as it is to one that registered without protection.
@@ -115,120 +133,220 @@ func TestOSCOREQBlockNotificationProtectedForItsObserver(t *testing.T) {
 		{name: "plaintext observer, request of another peer", trigger: codes.PUT, triggerObserve: -1, plaintext: true, body: 40, payloads: 3},
 		{name: "plaintext observer, registration of another peer", trigger: codes.GET, plaintext: true, final: true, body: 40, payloads: 3},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+			t.Run(test.name+"/"+typ.String(), func(t *testing.T) {
+				clientA, clientB := newQNotificationTestContext(t, "A", "clientA", "server"), newQNotificationTestContext(t, "B", "clientB", "server")
+				processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+					Contexts:        []*oscore.Context{newQNotificationTestContext(t, "A", "server", "clientA"), newQNotificationTestContext(t, "B", "server", "clientB")},
+					PlaintextPolicy: oscore.PlaintextAllowed,
+				})
+				require.NoError(t, err)
+				session := newRecordingSession()
+				notify := func(ctx context.Context, cc *Conn) {
+					// The rest of the body is sent once the context has ended.
+					ctx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					notification := cc.AcquireMessage(ctx)
+					defer cc.ReleaseMessage(notification)
+					notification.SetCode(codes.Content)
+					notification.SetType(typ)
+					notification.SetToken(message.Token(observerToken))
+					if !test.final {
+						notification.SetObserve(11)
+					}
+					notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("n"), test.body)))
+					assert.NoError(t, cc.WriteMessage(notification))
+				}
+				cfg := DefaultConfig
+				cfg.OSCORE = processor
+				cfg.QBlockwiseMode = blockwise.QBlockwiseOnly
+				cfg.BlockwiseSZX = blockwise.SZX16
+				cfg.Errors = func(err error) { t.Log(err) }
+				var registration context.Context
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+					if registration == nil {
+						registration = r.Context()
+					}
+					if string(r.Token()) == qOtherToken {
+						notify(r.Context(), w.Conn())
+						assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+						return
+					}
+					assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("initial")),
+						message.Option{ID: message.Observe, Value: []byte{10}}))
+				}
+				cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+					return blockwise.New(cc, time.Minute, func(error) {}, nil)
+				}))
+				defer func() { require.NoError(t, cc.Close()) }()
+				session.writeHook = func(msg *pool.Message) { acknowledgeConfirmable(cc, msg) }
+				observer := clientB
+				if test.plaintext {
+					observer = nil
+				}
+				registrations := 1
+				if test.renewed {
+					receiveQNotificationTestRequest(t, cc, clientB, codes.GET, observerToken, 0)
+					registrations++
+				}
+				exchange := receiveQNotificationTestRequest(t, cc, observer, codes.GET, observerToken, 0)
+				sentTo := func(token string) []*pool.Message {
+					session.mu.Lock()
+					defer session.mu.Unlock()
+					var sent []*pool.Message
+					for _, msg := range session.written {
+						if string(msg.Token()) == token {
+							sent = append(sent, msg)
+						}
+					}
+					return sent
+				}
+				toObserver := func() []*pool.Message { return sentTo(observerToken) }
+				require.Len(t, toObserver(), registrations, "the registration is answered")
+
+				switch {
+				case test.renewed:
+					notify(registration, cc)
+				case test.trigger == codes.Empty:
+					notify(cc.Context(), cc)
+				default:
+					peer := clientA
+					if test.ownTrigger {
+						peer = clientB
+					}
+					otherExchange := receiveQNotificationTestRequest(t, cc, peer, test.trigger, qOtherToken, test.triggerObserve)
+					answers := sentTo(qOtherToken)
+					require.Len(t, answers, 1, "the request that made the application notify is answered")
+					answer, errA := udpPoolMessageToOSCOREMessage(answers[0])
+					require.NoError(t, errA)
+					answer, errA = peer.UnprotectResponse(answer, otherExchange)
+					require.NoError(t, errA)
+					require.Equal(t, codes.Changed, answer.Code)
+				}
+
+				require.Eventually(t, func() bool { return len(toObserver()) >= registrations+test.payloads }, 3*time.Second, time.Millisecond,
+					"the observer gets every payload")
+				var body []byte
+				nonces := make(map[string]struct{})
+				for _, msg := range toObserver()[registrations:] {
+					payload, errP := udpPoolMessageToOSCOREMessage(msg)
+					require.NoError(t, errP)
+					require.Equal(t, !test.plaintext, msg.HasOption(message.OSCORE))
+					if !test.plaintext {
+						nonces[string(findOSCOREOption(payload.Options))] = struct{}{}
+						payload, errP = clientB.UnprotectResponse(payload, exchange)
+						require.NoError(t, errP, "the notification is protected for its observer")
+					}
+					body = append(body, payload.Payload...)
+				}
+				require.Len(t, body, test.body)
+				if test.plaintext {
+					return
+				}
+				require.Len(t, nonces, test.payloads, "every payload has its own Partial IV")
+				cc.oscoreMu.Lock()
+				defer cc.oscoreMu.Unlock()
+				_, observed := cc.oscoreObservations[observerToken]
+				require.Equal(t, !test.final, observed, "only a final notification ends the observation")
+				state, _ := cc.protectedTokensLocked().Get(observerToken, time.Now())
+				if test.final {
+					require.Equal(t, protectedtokens.Ended, state)
+				}
+			})
+		}
+	}
+}
+
+// Another client registers with the token of an observation while the payloads
+// of its notification are sent. The rest of a final notification is still sent,
+// protected for the earlier observer; that of another one is not, as its
+// observation was replaced. The newer observer gets its own notification.
+func TestOSCOREQBlockNotificationWhileTokenIsReused(t *testing.T) {
+	const token = "t"
+	for _, final := range []bool{false, true} {
+		t.Run(fmt.Sprintf("final=%t", final), func(t *testing.T) {
 			clientA, clientB := newQNotificationTestContext(t, "A", "clientA", "server"), newQNotificationTestContext(t, "B", "clientB", "server")
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 				Contexts:        []*oscore.Context{newQNotificationTestContext(t, "A", "server", "clientA"), newQNotificationTestContext(t, "B", "server", "clientB")},
 				PlaintextPolicy: oscore.PlaintextAllowed,
 			})
 			require.NoError(t, err)
-			session := newRecordingSession()
-			notify := func(ctx context.Context, cc *Conn) {
-				notification := cc.AcquireMessage(ctx)
-				defer cc.ReleaseMessage(notification)
-				notification.SetCode(codes.Content)
-				notification.SetType(message.NonConfirmable)
-				notification.SetToken(message.Token(observerToken))
-				if !test.final {
-					notification.SetObserve(11)
-				}
-				notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("n"), test.body)))
-				assert.NoError(t, cc.WriteMessage(notification))
-			}
+			session := newGatedSession()
 			cfg := DefaultConfig
 			cfg.OSCORE = processor
 			cfg.QBlockwiseMode = blockwise.QBlockwiseOnly
-			cfg.BlockwiseSZX = blockwise.SZX16
 			cfg.Errors = func(err error) { t.Log(err) }
 			var registration context.Context
 			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-				if registration == nil {
-					registration = r.Context()
-				}
-				if string(r.Token()) == qOtherToken {
-					notify(r.Context(), w.Conn())
-					assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
-					return
-				}
+				registration = r.Context()
 				assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("initial")),
-					message.Option{ID: message.Observe, Value: []byte{10}}))
+					message.Option{ID: message.Observe, Value: []byte{1}}))
 			}
 			cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
 				return blockwise.New(cc, time.Minute, func(error) {}, nil)
 			}))
 			defer func() { require.NoError(t, cc.Close()) }()
-			observer := clientB
-			if test.plaintext {
-				observer = nil
-			}
-			registrations := 1
-			if test.renewed {
-				receiveQNotificationTestRequest(t, cc, clientB, codes.GET, observerToken, 0)
-				registrations++
-			}
-			exchange := receiveQNotificationTestRequest(t, cc, observer, codes.GET, observerToken, 0)
-			sentTo := func(token string) []*pool.Message {
-				session.mu.Lock()
-				defer session.mu.Unlock()
-				var sent []*pool.Message
-				for _, msg := range session.written {
-					if string(msg.Token()) == token {
-						sent = append(sent, msg)
+			var exchangeA, exchangeB oscore.Exchange
+			received := make(map[string]string)
+			// next adds the payload written next to what its observer received.
+			next := func() *pool.Message {
+				t.Helper()
+				select {
+				case written := <-session.writes:
+					outer, errW := udpPoolMessageToOSCOREMessage(written)
+					require.NoError(t, errW)
+					require.True(t, outer.Options.HasOption(message.OSCORE))
+					if plain, errA := clientA.UnprotectResponse(outer, exchangeA); errA == nil {
+						received["A"] += string(plain.Payload)
+						return written
 					}
+					plain, errW := clientB.UnprotectResponse(outer, exchangeB)
+					require.NoError(t, errW)
+					received["B"] += string(plain.Payload)
+					return written
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "nothing was written")
+					return nil
 				}
-				return sent
 			}
-			toObserver := func() []*pool.Message { return sentTo(observerToken) }
-			require.Len(t, toObserver(), registrations, "the registration is answered")
+			notify := func(body string, final bool) error {
+				ctx, cancel := context.WithCancel(registration)
+				defer cancel()
+				notification := cc.AcquireMessage(ctx)
+				defer cc.ReleaseMessage(notification)
+				notification.SetCode(codes.NotFound)
+				notification.SetType(message.Confirmable)
+				notification.SetToken(message.Token(token))
+				if !final {
+					notification.SetCode(codes.Content)
+					notification.SetObserve(2)
+				}
+				notification.SetBody(strings.NewReader(strings.Repeat(body, 48)))
+				return cc.WriteMessage(notification)
+			}
 
-			switch {
-			case test.renewed:
-				notify(registration, cc)
-			case test.trigger == codes.Empty:
-				notify(cc.Context(), cc)
-			default:
-				peer := clientA
-				if test.ownTrigger {
-					peer = clientB
-				}
-				otherExchange := receiveQNotificationTestRequest(t, cc, peer, test.trigger, qOtherToken, test.triggerObserve)
-				answers := sentTo(qOtherToken)
-				require.Len(t, answers, 1, "the request that made the application notify is answered")
-				answer, errA := udpPoolMessageToOSCOREMessage(answers[0])
-				require.NoError(t, errA)
-				answer, errA = peer.UnprotectResponse(answer, otherExchange)
-				require.NoError(t, errA)
-				require.Equal(t, codes.Changed, answer.Code)
+			exchangeA = receiveQNotificationTestRequest(t, cc, clientA, codes.GET, token, 0)
+			next()
+			written := make(chan error, 1)
+			go func() { written <- notify("a", final) }()
+			acknowledgeConfirmable(cc, next())
+			require.NoError(t, <-written)
+			second := next()
+			exchangeB = receiveQNotificationTestRequest(t, cc, clientB, codes.GET, token, 0)
+			next()
+			acknowledgeConfirmable(cc, second)
+			left := 3
+			want := map[string]string{"A": "initial" + strings.Repeat("a", 32), "B": "initial" + strings.Repeat("b", 48)}
+			if final {
+				left++
+				want["A"] += strings.Repeat("a", 16)
 			}
-
-			require.Eventually(t, func() bool { return len(toObserver()) >= registrations+test.payloads }, 3*time.Second, time.Millisecond,
-				"the observer gets every payload")
-			var body []byte
-			nonces := make(map[string]struct{})
-			for _, msg := range toObserver()[registrations:] {
-				payload, errP := udpPoolMessageToOSCOREMessage(msg)
-				require.NoError(t, errP)
-				require.Equal(t, !test.plaintext, msg.HasOption(message.OSCORE))
-				if !test.plaintext {
-					nonces[string(findOSCOREOption(payload.Options))] = struct{}{}
-					payload, errP = clientB.UnprotectResponse(payload, exchange)
-					require.NoError(t, errP, "the notification is protected for its observer")
-				}
-				body = append(body, payload.Payload...)
+			go func() { written <- notify("b", false) }()
+			for range left {
+				acknowledgeConfirmable(cc, next())
 			}
-			require.Len(t, body, test.body)
-			if test.plaintext {
-				return
-			}
-			require.Len(t, nonces, test.payloads, "every payload has its own Partial IV")
-			cc.oscoreMu.Lock()
-			defer cc.oscoreMu.Unlock()
-			_, observed := cc.oscoreObservations[observerToken]
-			require.Equal(t, !test.final, observed, "only a final notification ends the observation")
-			state, _ := cc.protectedTokensLocked().Get(observerToken, time.Now())
-			if test.final {
-				require.Equal(t, protectedtokens.Ended, state)
-			}
+			require.NoError(t, <-written)
+			require.Equal(t, want, received)
 		})
 	}
 }
