@@ -471,6 +471,19 @@ func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], resp
 	return respObservationMessage{}, err
 }
 
+// RegistrationEnd returns a context that is canceled, with the error as its
+// cause, once the registration with token failed without a response, e.g. as
+// the request for its next block failed. What waits for the peer to acknowledge
+// the registration then stops: the ACK may have been lost when the rest of the
+// request was sent for a response that came without it. Without such a
+// registration, the context is never canceled.
+func (h *Handler[C]) RegistrationEnd(token message.Token) context.Context {
+	if o, ok := h.observations.Load(string(token)); ok {
+		return o.registrationEnd()
+	}
+	return context.Background()
+}
+
 func registrationAccepted(code codes.Code) bool {
 	return code == codes.Content || code == codes.Valid
 }
@@ -693,6 +706,11 @@ type Observation[C Client] struct {
 	respObservationChan chan respObservationMessage
 	active              atomic.Bool
 	registrationState   atomic.Int32
+	// registrationEnd returns the context that endRegistration cancels once
+	// the registration failed without a response (see
+	// Handler.RegistrationEnd).
+	registrationEnd func() context.Context
+	endRegistration context.CancelCauseFunc
 	// refusal tells whether the refusal of a notification ends the
 	// registration (see registrationWait). A refusal fails the registration
 	// under its mutex, so that no fetch begins between the two; the mutex is
@@ -791,6 +809,9 @@ func newObservation[C Client](req message.Message, observationHandler *Handler[C
 		observeFunc:         observeFunc,
 		observationHandler:  observationHandler,
 	}
+	registrationEnd, endRegistration := context.WithCancelCause(context.Background())
+	o.registrationEnd = func() context.Context { return registrationEnd }
+	o.endRegistration = endRegistration
 	o.active.Store(true)
 	return o
 }
@@ -902,6 +923,7 @@ func (o *Observation[C]) claimFailure(err error) bool {
 func (o *Observation[C]) reportFailure(err error) {
 	o.respObservationChan <- respObservationMessage{err: err}
 	o.respObservationChan = nil
+	o.endRegistration(err)
 }
 
 // registrationWait is the wait of the registration of o for its first

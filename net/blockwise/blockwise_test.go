@@ -723,9 +723,9 @@ func makeWriteReq[C Client](t *testing.T, sender, receiver *BlockWise[C], limits
 					// continuation of the response it answers. The peer does
 					// not receive that context.
 					// Not assert.Equal, which would print the contexts, huge.
-					assert.True(t, assert.ObjectsAreEqual(
-						continuationContext(pool.NewMessage(context.Background()), receiverResp.Message()), roReq.Context(),
-					), "unexpected context of the next block")
+					continued, ok := ContinuationOf(roReq.Context())
+					assert.True(t, ok && assert.ObjectsAreEqual(receiverResp.Message().Context(), continued),
+						"unexpected context of the next block")
 					roReq.SetContext(context.Background())
 				}
 			}

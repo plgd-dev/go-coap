@@ -294,7 +294,7 @@ func TestWaitForAcknowledgePrefersDeliveredAck(t *testing.T) {
 	for i := 0; i < 64; i++ {
 		ack := make(chan error, 1)
 		ack <- nil
-		if err := h.cc.waitForAcknowledge(req, ack); err != nil {
+		if err := h.cc.waitForAcknowledge(context.Background(), req, ack); err != nil {
 			failures++
 		}
 	}

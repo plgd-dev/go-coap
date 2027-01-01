@@ -562,7 +562,7 @@ func TestMidElementRepeatedRetransmissionFailuresAreBounded(t *testing.T) {
 
 	req := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(req)
-	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+	ackErr := cc.waitForAcknowledge(context.Background(), req, waitForAcknowledge)
 	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
 	require.NotErrorIs(t, ackErr, ErrMessageNotAcknowledged,
 		"retransmissions that could not be written never reached the peer")
@@ -1117,7 +1117,7 @@ func TestMidElementPeerUnreachableRetransmissionsEndNotAcknowledged(t *testing.T
 
 	req := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(req)
-	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+	ackErr := cc.waitForAcknowledge(context.Background(), req, waitForAcknowledge)
 	require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged)
 	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
 	_, ok := cc.midHandlerContainer.Load(mid)
@@ -1181,7 +1181,7 @@ func TestWaitForAcknowledgeTellsNotAcknowledgedBeforeDeadline(t *testing.T) {
 				cancel()
 			}
 
-			ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+			ackErr := cc.waitForAcknowledge(context.Background(), req, waitForAcknowledge)
 			switch {
 			case tc.notAcked:
 				require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged)
