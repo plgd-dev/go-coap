@@ -42,11 +42,11 @@ func (h *heldCancel) release() {
 // exchange without interrupting a write that has already sent its message,
 // e.g. a DTLS 1.3 write of pion/dtls/v4, which returns only after its
 // handshake state machine has handled a record already on the wire; the
-// interrupted write would fail, and close a DTLS server connection.
+// interrupted write would fail although its message was sent.
 //
 // A held write that hangs is so not ended by cancel, only by parent, the
 // connection closing or a write timeout. This is intended: a write that is
-// slow to return is better than closing a healthy connection.
+// slow to return is better than failing one that was sent.
 // A hold is taken before the write waits for its turn to be sent; a write
 // that gets its turn after cancel was called is not sent (see
 // CancelRequested).

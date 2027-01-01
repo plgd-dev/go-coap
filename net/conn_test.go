@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -788,7 +790,7 @@ func TestDTLSInterruptedWriteReportsCloseError(t *testing.T) {
 	reported := make(chan error, 2)
 	conn := NewDTLSServerConn(underlying, func(err error) { reported <- err })
 	defer conn.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := writecontext.New(context.Background(), context.Background(), 50*time.Millisecond)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() { result <- conn.WriteWithContext(ctx, []byte("frame")) }()
@@ -797,12 +799,11 @@ func TestDTLSInterruptedWriteReportsCloseError(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("DTLS write did not start")
 	}
-	cancel()
 	select {
 	case err := <-result:
-		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, ErrWriteTimeout)
 	case <-time.After(time.Second):
-		t.Fatal("DTLS write did not return after cancellation")
+		t.Fatal("DTLS write did not return after the write timeout")
 	}
 	select {
 	case err := <-reported:
@@ -816,6 +817,86 @@ func TestDTLSInterruptedWriteReportsCloseError(t *testing.T) {
 	case err := <-reported:
 		t.Fatalf("close error reported more than once: %v", err)
 	default:
+	}
+}
+
+// interruptibleDTLSConn is a DTLS connection whose first write blocks until the
+// write deadline passes; later writes succeed.
+type interruptibleDTLSConn struct {
+	blockedDTLSWriteConn
+	writes atomic.Int32
+}
+
+func (c *interruptibleDTLSConn) Write(data []byte) (int, error) {
+	if c.writes.Add(1) == 1 {
+		return c.blockedDTLSWriteConn.Write(data)
+	}
+	return len(data), nil
+}
+
+// The end of the exchange of a started DTLS server write ends only that write;
+// the write timeout and the close of the session still close the connection.
+func TestDTLSServerInterruptedWrite(t *testing.T) {
+	type bounds struct {
+		request, session context.Context
+		timeout          time.Duration
+	}
+	for _, tt := range []struct {
+		name       string
+		bounds     func(ended context.Context) bounds
+		wantErr    error
+		wantClosed bool
+	}{
+		{name: "request canceled", bounds: func(ended context.Context) bounds {
+			return bounds{request: ended, session: context.Background(), timeout: time.Minute}
+		}, wantErr: context.Canceled},
+		{name: "request deadline", bounds: func(context.Context) bounds {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			t.Cleanup(cancel)
+			return bounds{request: ctx, session: context.Background(), timeout: time.Minute}
+		}, wantErr: context.DeadlineExceeded},
+		{name: "write timeout", bounds: func(context.Context) bounds {
+			return bounds{request: context.Background(), session: context.Background(), timeout: 50 * time.Millisecond}
+		}, wantErr: ErrWriteTimeout, wantClosed: true},
+		{name: "session closed", bounds: func(ended context.Context) bounds {
+			return bounds{request: context.Background(), session: ended, timeout: time.Minute}
+		}, wantErr: net.ErrClosed, wantClosed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, peer := net.Pipe()
+			defer peer.Close()
+			underlying := &interruptibleDTLSConn{blockedDTLSWriteConn: blockedDTLSWriteConn{
+				Conn: raw, started: make(chan struct{}), unblock: make(chan struct{}),
+			}}
+			conn := NewDTLSServerConn(underlying, nil)
+			defer conn.Close()
+			ended, end := context.WithCancel(context.Background())
+			defer end()
+			b := tt.bounds(ended)
+			ctx, cancel := writecontext.New(b.request, b.session, b.timeout)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- conn.WriteWithContext(ctx, []byte("frame")) }()
+			select {
+			case <-underlying.started:
+			case <-time.After(time.Second):
+				t.Fatal("DTLS write did not start")
+			}
+			end()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, tt.wantErr)
+			case <-time.After(time.Second):
+				t.Fatal("DTLS write was not interrupted")
+			}
+
+			err := conn.WriteWithContext(context.Background(), []byte("next"))
+			if tt.wantClosed {
+				require.ErrorIs(t, err, ErrConnectionIsClosed)
+				return
+			}
+			require.NoError(t, err)
+		})
 	}
 }
 

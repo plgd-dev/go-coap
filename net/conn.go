@@ -126,8 +126,10 @@ func NewDTLSClientConn(c net.Conn, onError func(error)) *Conn {
 	return conn
 }
 
-// NewDTLSServerConn creates a connection that closes after a DTLS write is
-// interrupted by cancellation or timeout.
+// NewDTLSServerConn creates a connection that closes after a started DTLS write
+// ends with the write timeout, the close of the session or a timeout of the
+// transport. The end of the exchange of a write, by cancellation or by its own
+// deadline, keeps it open.
 func NewDTLSServerConn(c net.Conn, onError func(error)) *Conn {
 	conn := NewConnWithErrors(c, onError)
 	conn.dtlsServer = true
@@ -268,9 +270,11 @@ func (c *Conn) failedHandshake() error {
 // and the peer does not read, the call returns only when the frame completion
 // timeout (5 seconds by default) or the write timeout ends it.
 //
-// A started DTLS server write that fails with a timeout or cancellation also
-// closes the connection; DTLS client connections created with
-// NewDTLSClientConn remain open on cancellation or timeout.
+// A started DTLS server write that the write timeout, the close of the session
+// or a timeout of the transport ends also closes the connection. The end of its
+// exchange only ends the write: a DTLS record is one datagram, so no later
+// record depends on it. DTLS client connections created with NewDTLSClientConn
+// remain open on cancellation or timeout.
 //
 // A failed TLS/DTLS handshake closes the connection. Every later write, also
 // one that finds the connection closed while the handshake is still closing
@@ -475,6 +479,18 @@ func shouldCloseDTLSWrite(err error, _ int, started bool) bool {
 	return err != nil && started && (errors.Is(err, context.Canceled) || isWriteTimeout(err))
 }
 
+// interruptedByExchange reports whether only the end of the exchange of ctx
+// interrupted a write that failed with err: the exchange was canceled or its
+// deadline passed, and neither the write timeout nor the close of the session
+// ended the write.
+func interruptedByExchange(ctx context.Context, err error) bool {
+	if !errors.Is(err, context.Canceled) && !isWriteTimeout(err) {
+		return false
+	}
+	ctxErr := writecontext.Error(ctx)
+	return ctxErr != nil && !errors.Is(ctxErr, ErrWriteTimeout) && !errors.Is(ctxErr, net.ErrClosed)
+}
+
 func shouldCloseDTLSClientWrite(err error, _ int, started bool) bool {
 	// A transient local send error drops the record, which DTLS tolerates as a
 	// lost record (RFC 6347 §4.1.2), so it does not end the association. Nor
@@ -529,8 +545,9 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 		return &requestnotsent.Error{Err: err}
 	}
 	// Retirement follows the underlying write result, not a context error
-	// joined afterward by withWriteContext.
-	if shouldClose(transportErr, written, started) {
+	// joined afterward by withWriteContext. A write that the end of its exchange
+	// interrupted says nothing about the connection.
+	if shouldClose(transportErr, written, started) && !interruptedByExchange(ctx, transportErr) {
 		c.closeDTLSAsync()
 	}
 	return err
