@@ -129,7 +129,7 @@ func TestQBlock2RegistrationRequestPreservesObserveAndToken(t *testing.T) {
 }
 
 func TestQBlock2AssemblyBudgetIncludesBlockOverhead(t *testing.T) {
-	bytesBefore := qRetainedBytes.Load()
+	bytesBefore := qRetainedClientBytes.Load()
 	client := newTestClient()
 	engine := New(client, nil)
 	defer engine.CloseQBlockTransfers()
@@ -142,14 +142,14 @@ func TestQBlock2AssemblyBudgetIncludesBlockOverhead(t *testing.T) {
 	}
 
 	precharged := qEngineMaxBytes - cost + 1
-	require.True(t, engine.qReserveBytes(precharged))
+	require.True(t, engine.qReserveClientBytes(precharged))
 	response := pool.NewMessage(context.Background())
 	response.SetBody(bytes.NewReader(payload))
 	_, _, err := receiver.add(response, 0, true)
 	require.ErrorIs(t, err, ErrQBlockTooLarge, "payload must not fit without its per-block overhead")
 	require.Zero(t, receiver.retainedBytes)
 	require.Empty(t, receiver.assembly.blocks)
-	engine.qReleaseBytes(precharged)
+	engine.qReleaseClientBytes(precharged)
 
 	complete, duplicate, err := receiver.add(response, 0, true)
 	require.NoError(t, err)
@@ -159,12 +159,12 @@ func TestQBlock2AssemblyBudgetIncludesBlockOverhead(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, duplicate)
 	require.Equal(t, cost, receiver.retainedBytes)
-	require.Equal(t, bytesBefore+cost, qRetainedBytes.Load())
+	require.Equal(t, bytesBefore+cost, qRetainedClientBytes.Load())
 
-	engine.qReleaseBytes(receiver.retainedBytes)
+	engine.qReleaseClientBytes(receiver.retainedBytes)
 	receiver.retainedBytes = 0
 	client.ReleaseMessage(response)
-	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
 }
 
 func mustNewAssembly(t *testing.T, szx SZX, bodySize int64) *Assembly {
@@ -426,8 +426,8 @@ func TestQBlock2ReceiveEndsOnClosedExchange(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 	require.Nil(t, response)
 	require.Empty(t, exchange.sent)
-	require.Zero(t, b.qRetainedBytes.Load())
-	require.Zero(t, b.qRetainedTransfers.Load())
+	require.Zero(t, b.qRetainedClientBytes.Load())
+	require.Zero(t, b.qRetainedClientTransfers.Load())
 }
 
 func newUnprotectedQ2Error(t *testing.T, qBlock2 bool) *pool.Message {

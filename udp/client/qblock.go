@@ -206,10 +206,12 @@ type qBlockRoute struct {
 	contextDone <-chan struct{}
 	stopContext func() bool
 	// messages holds the responses not yet received, oldest first, at most
-	// messageLimit of them; both are guarded by mu. messageReady wakes a
-	// receiver.
+	// messageLimit of them, and chargedBytes what they hold of
+	// qBlockQueuedBytes (see chargeMessagesLocked). mu guards all three.
+	// messageReady wakes a receiver.
 	messages     []qBlockQueuedResponse
 	messageLimit int64
+	chargedBytes int64
 	messageReady chan struct{}
 	done         chan struct{}
 	// observation is the observation instance whose notifications the
@@ -228,10 +230,35 @@ type qBlockRoute struct {
 
 // qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
 // was received, which tells whether its Observe value is still comparable
-// (RFC 7641 §3.4).
+// (RFC 7641 §3.4), and its size in memory, see qBlockQueuedSize.
 type qBlockQueuedResponse struct {
 	msg      *pool.Message
 	received time.Time
+	size     int64
+}
+
+const (
+	// qRouteMessageBytes is what each of the messageLimit responses of a queue
+	// may take on average: a payload of the largest block size and its options.
+	qRouteMessageBytes = 2048
+	// qRouteMessageOverhead and qRouteOptionOverhead are what a message and
+	// an option take besides their content.
+	qRouteMessageOverhead = 512
+	qRouteOptionOverhead  = 32
+	// qProcessMaxQueuedBytes limits the queues of all routes of the process.
+	qProcessMaxQueuedBytes = 64 << 20
+)
+
+// qBlockQueuedSize returns how much memory msg, which has its body in memory,
+// takes in a queue. An option without a value is one byte of a datagram, but a
+// whole entry of the option table.
+func qBlockQueuedSize(msg *pool.Message) int64 {
+	size, _ := msg.BodySize()
+	size += qRouteMessageOverhead
+	for _, option := range msg.Options() {
+		size += qRouteOptionOverhead + int64(len(option.Value))
+	}
+	return size
 }
 
 func hasQBlock(msg *pool.Message) bool {
@@ -288,6 +315,9 @@ var (
 	// qBlockRetainedNotificationMIDs counts the records of non-confirmable
 	// Q-Block2 notifications of the process; see qNotificationRecords.
 	qBlockRetainedNotificationMIDs atomic.Int64
+	// qBlockQueuedBytes is what the queues of all routes hold beyond the
+	// first qRouteMessageBytes of each.
+	qBlockQueuedBytes atomic.Int64
 )
 
 func reserveQBlockToken() bool {
@@ -299,12 +329,16 @@ func reserveQBlockMetadata(counter *atomic.Int64) bool {
 }
 
 func reserveQBlockCounter(counter *atomic.Int64, limit int64) bool {
+	return reserveQBlockAmount(counter, 1, limit)
+}
+
+func reserveQBlockAmount(counter *atomic.Int64, amount, limit int64) bool {
 	for {
 		current := counter.Load()
-		if current >= limit {
+		if amount > limit-current {
 			return false
 		}
-		if counter.CompareAndSwap(current, current+1) {
+		if counter.CompareAndSwap(current, current+amount) {
 			return true
 		}
 	}
@@ -401,6 +435,7 @@ func (r *qBlockRoute) nextMessage() *pool.Message {
 	}
 	msg := r.messages[0].msg
 	r.messages = slices.Delete(r.messages, 0, 1)
+	r.chargeMessagesLocked()
 	if len(r.messages) > 0 {
 		r.signalMessageLocked()
 	}
@@ -446,6 +481,7 @@ func (r *qBlockRoute) closeWithError(err error) {
 		r.cc.ReleaseMessage(queued.msg)
 	}
 	r.messages = nil
+	r.chargeMessagesLocked()
 }
 
 // observationEnded reports whether the route receives the notifications of
@@ -643,8 +679,8 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 	return r.enqueueLocked(copyMsg)
 }
 
-// enqueueLocked queues a response of the transfer. When the queue is full it
-// gives up the response the transfer needs least: first an unprotected OSCORE
+// enqueueLocked queues a response of the transfer. While the queue is full (see
+// chargeMessagesLocked) it gives up the response the transfer needs least: first an unprotected OSCORE
 // error, which anyone on the path could have sent (RFC 8613 Appendix D.5.3)
 // and which is only logged for debugging, then a notification that a
 // fresher queued notification of another body supersedes (RFC 7641 §3.4), or
@@ -663,15 +699,15 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 // came.
 // It returns an error when it gave up a response, for the caller to report
 // with reportQBlockRouteError once it has released r.mu;
-// errQBlockRouteUnprotectedErrorGivenUp for an unprotected OSCORE error.
+// errQBlockRouteUnprotectedErrorGivenUp if only unprotected OSCORE errors were.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) error {
 	return r.enqueueReceivedLocked(msg, time.Now())
 }
 
 func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Time) error {
-	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received})
+	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received, size: qBlockQueuedSize(msg)})
 	var err error
-	if int64(len(r.messages)) > r.messageLimit {
+	for !r.chargeMessagesLocked() {
 		victim := qBlockRouteUnprotectedError(r.messages)
 		unprotected := victim >= 0
 		if !unprotected {
@@ -680,16 +716,44 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 		given := r.messages[victim].msg
 		r.messages = slices.Delete(r.messages, victim, victim+1)
 		r.cc.ReleaseMessage(given)
-		if unprotected {
-			err = errQBlockRouteUnprotectedErrorGivenUp
-		} else {
+		switch {
+		case !unprotected:
 			err = errors.New("Q-Block response route capacity exhausted")
+		case err == nil:
+			err = errQBlockRouteUnprotectedErrorGivenUp
 		}
 	}
 	if len(r.messages) > 0 {
 		r.signalMessageLocked()
 	}
 	return err
+}
+
+// chargeMessagesLocked reserves what the queue holds and reports whether it
+// fits: how long a response waits there is up to the peer, as the receiver may
+// wait for an ACK. A queue has at most messageLimit responses, which take at
+// most messageLimit * qRouteMessageBytes unless there is only one. The first
+// qRouteMessageBytes are free, so that a transfer still gets an ordinary
+// response when other queues hold all of qProcessMaxQueuedBytes. It never fails
+// once a response left a queue that fitted.
+func (r *qBlockRoute) chargeMessagesLocked() bool {
+	var size int64
+	for _, queued := range r.messages {
+		size += queued.size
+	}
+	count := int64(len(r.messages))
+	if count > r.messageLimit || count > 1 && size > r.messageLimit*qRouteMessageBytes {
+		return false
+	}
+	growth := max(size-qRouteMessageBytes, 0) - r.chargedBytes
+	if growth > 0 && !reserveQBlockAmount(&qBlockQueuedBytes, growth, qProcessMaxQueuedBytes) {
+		return false
+	}
+	if growth < 0 {
+		qBlockQueuedBytes.Add(growth)
+	}
+	r.chargedBytes += growth
+	return true
 }
 
 // qBlockRouteUnprotectedError returns the index of the newest unprotected

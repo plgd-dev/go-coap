@@ -16,6 +16,8 @@ import (
 
 type q1RecoveryTestExchange struct {
 	nums []int64
+	// onSend, if set, is called for each request.
+	onSend func()
 }
 
 type q2AuthenticatedSequenceExchange struct {
@@ -36,6 +38,9 @@ func (*q1RecoveryTestExchange) NewToken() (message.Token, error) {
 }
 
 func (e *q1RecoveryTestExchange) Send(msg *pool.Message) error {
+	if e.onSend != nil {
+		e.onSend()
+	}
 	value, err := msg.GetOptionUint32(message.QBlock1)
 	if err != nil {
 		return err
@@ -284,6 +289,9 @@ func TestQBlock1MissingReportRecoversEveryReportedSet(t *testing.T) {
 	response.SetContentFormat(message.AppMissingBlocksCBORSeq)
 	response.SetBody(bytes.NewReader(report))
 
+	// The peer decides how long a payload waits for its ACK, so the report is
+	// released before.
+	exchange.onSend = func() { require.False(t, response.HasOption(message.ContentFormat)) }
 	require.NoError(t, sender.missing(response))
 	require.Equal(t, []int64{1, 11, 22}, exchange.nums)
 	require.Equal(t, []int64{1, 11, 22}, sender.pendingRecovery)

@@ -305,7 +305,7 @@ func TestQBlockReplacementRecoveryUsesNewBodyType(t *testing.T) {
 			want = message.Confirmable
 		}
 		require.Equal(t, []message.Type{want}, exchange.modes)
-		engine.qReleaseBytes(receiver.retainedBytes)
+		engine.qReleaseClientBytes(receiver.retainedBytes)
 	}
 }
 

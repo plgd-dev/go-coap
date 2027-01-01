@@ -5,10 +5,12 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/stretchr/testify/require"
@@ -143,6 +145,130 @@ func TestQBlockCombinedBudgetLifecycle(t *testing.T) {
 	require.Zero(t, b.qRetainedTransfers.Load())
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+type clientBodyTestTransport struct {
+	*qTestTransport
+	exchange *qRefusalExchange
+}
+
+func (c *clientBodyTestTransport) OpenQBlockExchange(context.Context, message.Token) (Exchange, error) {
+	return c.exchange, nil
+}
+
+// Uploads and retained responses are started by any datagram that carries the
+// address of a peer. With every slot and every byte of their budgets taken,
+// per engine and per process, a request of the application, the response to
+// a request sent with Q-Block1, and a notification are still received whole.
+func TestQBlockClientBodiesDoNotCompeteWithPeerBodies(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
+	cc := &clientBodyTestTransport{
+		qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)},
+	}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	upload := pool.NewMessage(context.Background())
+	upload.SetType(message.NonConfirmable)
+	for i := range qEngineMaxTransfers {
+		_, err := b.q1TransferLocked(upload, fmt.Sprint(i), q1Parameters{szx: SZX16, bodySize: 32, more: true})
+		require.NoError(t, err)
+	}
+	require.True(t, b.qReserveBytes(qEngineMaxBytes))
+	defer b.qReleaseBytes(qEngineMaxBytes)
+	processBytes := qProcessMaxBytes - qRetainedBytes.Load()
+	processTransfers := qProcessMaxTransfers - qRetainedTransfers.Load()
+	qRetainedBytes.Add(processBytes)
+	qRetainedTransfers.Add(processTransfers)
+	defer qRetainedBytes.Add(-processBytes)
+	defer qRetainedTransfers.Add(-processTransfers)
+
+	sequence := uint32(10)
+	for name, receive := range map[string]func(*pool.Message) (*pool.Message, error){
+		"request": func(req *pool.Message) (*pool.Message, error) {
+			return b.DoQBlock2(req, SZX16, nil)
+		},
+		"request with body": func(req *pool.Message) (*pool.Message, error) {
+			req.SetCode(codes.POST)
+			req.SetBody(bytes.NewReader([]byte{1}))
+			return b.DoQBlock1(req, SZX16, 1024, nil)
+		},
+		"notification": func(req *pool.Message) (*pool.Message, error) {
+			req.SetObserve(0)
+			return b.ReceiveQBlock2(req, SZX16, cc.exchange, qObservePayload(t, SZX16, 0, 32, 1, &sequence))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc.exchange = &qRefusalExchange{t: t, steps: []qRefusalStep{
+				{msg: qObservePayload(t, SZX16, 0, 32, 1, nil)},
+				{msg: qObservePayload(t, SZX16, 1, 32, 1, nil)},
+			}}
+			req := pool.NewMessage(context.Background())
+			req.SetCode(codes.GET)
+			req.SetToken([]byte("request"))
+			req.SetType(message.NonConfirmable)
+			response, err := receive(req)
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			body, err := response.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte{1}, 32), body)
+			require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
+		})
+	}
+}
+
+// The budgets of client bodies are limits too: at each of them, in slots or
+// in bytes, of the engine or of the process, a further body is refused before
+// anything is sent, its first message is released once, and nothing stays
+// charged. A notification was acknowledged when it came, so it needs no slot.
+func TestQBlockClientBodyBudgets(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
+	cc := newQReleaseTracker()
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	sequence := uint32(10)
+	for _, test := range []struct {
+		name    string
+		counter *atomic.Int64
+		limit   int64
+		slots   bool
+	}{
+		{"engine slots", &b.qRetainedClientTransfers, qEngineMaxTransfers, true},
+		{"process slots", &qRetainedClientTransfers, qProcessMaxTransfers, true},
+		{"engine bytes", &b.qRetainedClientBytes, qEngineMaxBytes, false},
+		{"process bytes", &qRetainedClientBytes, qProcessMaxBytes, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reserved := test.limit - test.counter.Load()
+			test.counter.Add(reserved)
+			exchange := &qRefusalExchange{t: t}
+			initial := qObservePayload(t, SZX16, 0, 32, 1, &sequence)
+			if test.slots {
+				notification, errN := b.ReceiveQBlock2(qRefusalObserveRequest(), SZX16, exchange, qObservePayload(t, SZX16, 0, 10, 1, &sequence))
+				require.NoError(t, errN)
+				cc.ReleaseMessage(notification)
+				cc.ReleaseMessage(initial)
+				// A request that is not sent yet.
+				response, err := b.ReceiveQBlock2(qRefusalObserveRequest(), SZX16, exchange, nil)
+				test.counter.Add(-reserved)
+				require.ErrorIs(t, err, ErrQBlockTooLarge)
+				require.Nil(t, response)
+				require.Empty(t, exchange.sent)
+				return
+			}
+			response, err := b.ReceiveQBlock2(qRefusalObserveRequest(), SZX16, exchange, initial)
+			test.counter.Add(-reserved)
+			require.ErrorIs(t, err, ErrQBlockTooLarge)
+			require.Nil(t, response)
+			require.Empty(t, exchange.sent)
+			require.Equal(t, 1, cc.released[initial])
+		})
+		require.Zero(t, b.qRetainedClientBytes.Load())
+		require.Zero(t, b.qRetainedClientTransfers.Load())
+		require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+		require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
+	}
 }
 
 func TestQBlockBudgetValidationFailureCleanup(t *testing.T) {
@@ -302,4 +428,21 @@ func TestQBlockOSCOREReceiveLimitsAndRetransmission(t *testing.T) {
 	b.CloseQBlockTransfers()
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+// The ETag that a retained response without one gets is charged as its other
+// options are.
+func TestQ2CostIncludesAddedETag(t *testing.T) {
+	for _, mode := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		for _, options := range []int{0, 7, 8, 100} {
+			response := pool.NewMessage(context.Background())
+			for range options {
+				response.AddOptionBytes(message.LocationQuery, []byte("a"))
+			}
+			response.SetBody(bytes.NewReader(make([]byte, 2048)))
+			cost := q2Cost(response, 2048, mode, false)
+			require.NoError(t, ensureQ2ETag(response))
+			require.Equal(t, q2Cost(response, 2048, mode, false), cost, "%v with %d options", mode, options)
+		}
+	}
 }

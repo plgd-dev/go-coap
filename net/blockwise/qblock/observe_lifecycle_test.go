@@ -1812,6 +1812,7 @@ func TestQBlockObserveFinalNotificationExpiresWhileWritten(t *testing.T) {
 				registration := b.qObservations[key]
 				write := func(final bool) error {
 					notification := newTestNotification(request, 2)
+					notification.SetBody(bytes.NewReader(make([]byte, qTestSlotBytes+64)))
 					notification.SetType(mode)
 					if final {
 						notification.Remove(message.Observe)
@@ -1854,13 +1855,14 @@ func requireExpiredQBodyNotServed(t *testing.T, b *Engine[*qTestTransport], key 
 	require.NotNil(t, transfer)
 	transfer.expires = time.Now().Add(-time.Second)
 	charged := qRetainedBytes.Load()
-	require.NotZero(t, transfer.size)
-	charged -= transfer.size
+	require.NotZero(t, transfer.cost)
+	charged -= transfer.cost
 	// While a replacement borrows the bytes, they stay charged.
-	size := transfer.size
+	size, cost := transfer.size, transfer.cost
 	transfer.quotaLent = true
 	b.CheckExpirations(time.Now())
 	require.Equal(t, size, transfer.size)
+	require.Equal(t, cost, transfer.cost)
 	transfer.quotaLent = false
 	for range 2 {
 		_, _, err := b.buildQBlock2ResponseFrom(context.Background(), key, token, SZX16, 1, transfer)

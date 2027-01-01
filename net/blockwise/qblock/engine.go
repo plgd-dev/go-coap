@@ -57,6 +57,8 @@ type Engine[C Client] struct {
 	qRetainedBytes                   atomic.Int64
 	qRetainedTransfers               atomic.Int64
 	qRetainedObservations            atomic.Int64
+	qRetainedClientBytes             atomic.Int64
+	qRetainedClientTransfers         atomic.Int64
 
 	config                Config
 	cc                    C

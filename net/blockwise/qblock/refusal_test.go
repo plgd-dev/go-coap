@@ -141,7 +141,7 @@ func qRefusalObserveRequest() *pool.Message {
 func TestQBlockObserveRefusalGivesUpNotification(t *testing.T) {
 	for _, code := range qRefusalCodes {
 		t.Run(code.String(), func(t *testing.T) {
-			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 			cc := newQReleaseTracker()
 			b := New(cc, nil)
 			defer b.CloseQBlockTransfers()
@@ -170,8 +170,8 @@ func TestQBlockObserveRefusalGivesUpNotification(t *testing.T) {
 			require.Len(t, exchange.sent, 1, "no block of a notification given up is requested again")
 			require.Positive(t, exchange.retired, "the recovery tokens of the notification given up are retired")
 			cc.requireRefusalsReleased(t, exchange)
-			require.Equal(t, bytesBefore, qRetainedBytes.Load())
-			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+			require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 		})
 	}
 }
@@ -180,7 +180,7 @@ func TestQBlockObserveRefusalGivesUpNotification(t *testing.T) {
 // payloads, which would complete it, and further refusals are ignored, and
 // the newer notification is delivered.
 func TestQBlockObserveRefusalIgnoresLatePayloadsOfNotificationGivenUp(t *testing.T) {
-	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 	cc := newQReleaseTracker()
 	b := New(cc, nil)
 	defer b.CloseQBlockTransfers()
@@ -208,8 +208,8 @@ func TestQBlockObserveRefusalIgnoresLatePayloadsOfNotificationGivenUp(t *testing
 	require.Equal(t, newSequence, sequence)
 	require.Len(t, exchange.sent, 1, "the late payloads must not restart the notification given up")
 	cc.requireRefusalsReleased(t, exchange)
-	require.Equal(t, bytesBefore, qRetainedBytes.Load())
-	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 }
 
 // A late refusal of a request for blocks of a notification already replaced
@@ -225,7 +225,7 @@ func TestQBlockObserveLateRefusalOfReplacedNotification(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 			cc := newQReleaseTracker()
 			b := New(cc, nil)
 			defer b.CloseQBlockTransfers()
@@ -250,8 +250,8 @@ func TestQBlockObserveLateRefusalOfReplacedNotification(t *testing.T) {
 			require.Equal(t, bytes.Repeat([]byte{2}, 32), body)
 			require.Equal(t, test.sequence != nil, response.HasOption(message.Observe))
 			cc.requireRefusalsReleased(t, exchange)
-			require.Equal(t, bytesBefore, qRetainedBytes.Load())
-			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+			require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 		})
 	}
 }
@@ -279,7 +279,7 @@ func TestQBlockObserveRefusalKeepsReceiveDeadline(t *testing.T) {
 // Without a newer notification, a notification given up ends the transfer
 // once its partial body would have expired, without further requests.
 func TestQBlockObserveRefusalEndsWithoutNewerNotification(t *testing.T) {
-	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 	cc := newQReleaseTracker()
 	b := New(cc, nil)
 	defer b.CloseQBlockTransfers()
@@ -298,8 +298,8 @@ func TestQBlockObserveRefusalEndsWithoutNewerNotification(t *testing.T) {
 	require.Less(t, time.Since(start), 3*time.Second, "the partial body expires after Max-Age")
 	require.Len(t, exchange.sent, 1)
 	cc.requireRefusalsReleased(t, exchange)
-	require.Equal(t, bytesBefore, qRetainedBytes.Load())
-	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 }
 
 // A refusal of a request for further blocks is not the response to a request
@@ -319,7 +319,7 @@ func TestQBlockRefusalEndsTransferWithoutObservation(t *testing.T) {
 	for _, request := range requests {
 		for _, code := range []codes.Code{codes.BadRequest, codes.NotFound, codes.TooManyRequests, codes.InternalServerError, codes.ServiceUnavailable} {
 			t.Run(request.name+"/"+code.String(), func(t *testing.T) {
-				bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+				bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 				cc := newQReleaseTracker()
 				b := New(cc, nil)
 				defer b.CloseQBlockTransfers()
@@ -342,8 +342,8 @@ func TestQBlockRefusalEndsTransferWithoutObservation(t *testing.T) {
 					"a refused block request must not be reported as the response to the request")
 				require.Nil(t, response)
 				cc.requireRefusalsReleased(t, exchange)
-				require.Equal(t, bytesBefore, qRetainedBytes.Load())
-				require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+				require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+				require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 			})
 		}
 	}
@@ -444,7 +444,7 @@ func TestQBlockRefusalOfFinalBodyEndsObservation(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 			cc := newQReleaseTracker()
 			b := New(cc, nil)
 			defer b.CloseQBlockTransfers()
@@ -457,8 +457,8 @@ func TestQBlockRefusalOfFinalBodyEndsObservation(t *testing.T) {
 			require.Equal(t, codes.RequestEntityIncomplete, response.Code())
 			require.Equal(t, message.Token("observe"), response.Token())
 			require.False(t, response.HasOption(message.Observe))
-			require.Equal(t, bytesBefore, qRetainedBytes.Load())
-			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+			require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 		})
 	}
 }
@@ -470,7 +470,7 @@ func qRefusalReceive(t *testing.T, initial *pool.Message, check func(*pool.Messa
 	steps ...qRefusalStep,
 ) {
 	t.Helper()
-	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 	cc := newQReleaseTracker()
 	b := New(cc, nil)
 	defer b.CloseQBlockTransfers()
@@ -481,8 +481,8 @@ func qRefusalReceive(t *testing.T, initial *pool.Message, check func(*pool.Messa
 		cc.ReleaseMessage(response)
 	}
 	cc.requireRefusalsReleased(t, exchange)
-	require.Equal(t, bytesBefore, qRetainedBytes.Load())
-	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 }
 
 func requireQNotification(t *testing.T, response *pool.Message, sequence uint32, body []byte) {

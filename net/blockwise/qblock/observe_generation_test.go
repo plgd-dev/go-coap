@@ -269,7 +269,7 @@ func TestQBlockObservationCancellationAndReplacementSchedulingAreOrdered(t *test
 func TestQBlockObserveRegistrationTokenTerminalDuringPartialBody(t *testing.T) {
 	for _, code := range []codes.Code{codes.Content, codes.BadOption, codes.NotFound} {
 		t.Run(code.String(), func(t *testing.T) {
-			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 			b := New(cc, nil)
 			defer b.CloseQBlockTransfers()
@@ -292,8 +292,8 @@ func TestQBlockObserveRegistrationTokenTerminalDuringPartialBody(t *testing.T) {
 			body, err := response.ReadBody()
 			require.NoError(t, err)
 			require.Equal(t, []byte("finished"), body)
-			require.Equal(t, bytesBefore, qRetainedBytes.Load())
-			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+			require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 		})
 	}
 }

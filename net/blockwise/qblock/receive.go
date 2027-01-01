@@ -1106,16 +1106,35 @@ func (b *Engine[C]) storeQ1Response(w *responsewriter.ResponseWriter[C], r *pool
 		b.cc.ReleaseMessage(stored)
 		return nil
 	}
-	transfer.response = stored
-	// Sparse chunks are no longer retained after delivering the body. The
-	// completed marker and small final response suppress application replay.
-	b.q1ReceiveBytes -= transfer.bytes
-	b.qReleaseBytes(transfer.bytes)
-	transfer.bytes = 0
-	transfer.assembly = nil
-	transfer.continues = nil
+	b.keepQ1ResponseLocked(transfer, stored)
 	b.q1ReceiveMu.Unlock()
 	return nil
+}
+
+// keepQ1ResponseLocked replaces the body of transfer by stored, its final
+// response: once the body is delivered its sparse chunks are dropped, the
+// completed marker keeps the application from seeing it again, and stored is
+// what later payloads are answered with. One block and the ordinary options of
+// stored come with the transfer slot; anything beyond is charged to the byte
+// budgets, on top of what the body of the upload holds already: only the growth
+// is reserved, so a response that costs no more than the upload did is always
+// kept. If the growth does not fit, stored is released instead of kept, and
+// later payloads are left unanswered. q1ReceiveMu must be held.
+func (b *Engine[C]) keepQ1ResponseLocked(transfer *q1ReceiveTransfer, stored *pool.Message) {
+	transfer.assembly = nil
+	transfer.continues = nil
+	size, err := stored.BodySize()
+	growth := max(0, size-qBlockMaxSZX.Size()) + qOptionsCost(stored) - transfer.bytes
+	if err != nil || (growth > 0 && !b.qReserveBytes(growth)) {
+		b.cc.ReleaseMessage(stored)
+		stored, growth = nil, -transfer.bytes
+	}
+	if growth < 0 {
+		b.qReleaseBytes(-growth)
+	}
+	b.q1ReceiveBytes += growth
+	transfer.bytes += growth
+	transfer.response = stored
 }
 
 // scheduleQ1Missing arms the missing-payload report of transfer, a NON
@@ -1707,12 +1726,7 @@ func (b *Engine[C]) cacheQ1FinalError(r *pool.Message, remoteAddr net.Addr, resp
 		b.cc.ReleaseMessage(stored)
 		return
 	}
-	transfer.response = stored
-	b.q1ReceiveBytes -= transfer.bytes
-	b.qReleaseBytes(transfer.bytes)
-	transfer.bytes = 0
-	transfer.assembly = nil
-	transfer.continues = nil
+	b.keepQ1ResponseLocked(transfer, stored)
 }
 
 // replayQ1CompletedUnlock answers r, a payload of the completed or ended body
