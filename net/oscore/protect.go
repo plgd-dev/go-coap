@@ -2,9 +2,11 @@ package oscore
 
 import (
 	"bytes"
+	"container/heap"
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -24,6 +26,10 @@ const outerResponseCode = codes.Changed
 const (
 	maxQBlock2ObserveWindowSize     uint64 = 1 << 20
 	defaultQBlock2ObserveWindowSize        = uint64((1 << 16) * 5)
+	// qBlockResponseWindowSize limits how many response Partial IVs a Q-Block
+	// exchange without Observe remembers. It counts responses, not a span of
+	// sequence numbers, as all exchanges of the peer share those.
+	qBlockResponseWindowSize = 64
 )
 
 // Exchange binds a response to the request that established its OSCORE AAD
@@ -55,6 +61,28 @@ type exchangeResponseState struct {
 	hasCompletedQBlock2       bool
 	completedQBlock2HighWater uint64
 	seenResponsePartialIVs    map[uint64]struct{}
+	// qBlockResponsePartialIVs holds, in order, the Partial IVs that a Q-Block
+	// exchange without Observe remembers (see recordQBlockResponseSequence).
+	qBlockResponsePartialIVs []uint64
+	// qBlock2RetireOrder holds the keys of seenResponsePartialIVs, the lowest
+	// first, so that completing a representation does not walk the newer ones,
+	// whose number the peer chooses.
+	qBlock2RetireOrder sequenceHeap
+}
+
+// sequenceHeap is a min-heap of sequence numbers for container/heap.
+type sequenceHeap []uint64
+
+func (h sequenceHeap) Len() int           { return len(h) }
+func (h sequenceHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h sequenceHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *sequenceHeap) Push(x any)        { *h = append(*h, x.(uint64)) } //nolint:forcetypeassert
+
+func (h *sequenceHeap) Pop() any {
+	last := len(*h) - 1
+	sequence := (*h)[last]
+	*h = (*h)[:last]
+	return sequence
 }
 
 // PartialIVNumber converts a big-endian Partial IV into its sequence number.
@@ -113,10 +141,9 @@ func (e Exchange) CompleteQBlock2Representation(highestPartialIV uint64) error {
 	}
 	state.completedQBlock2HighWater = highestPartialIV
 	state.hasCompletedQBlock2 = true
-	for sequence := range state.seenResponsePartialIVs {
-		if sequence <= highestPartialIV {
-			delete(state.seenResponsePartialIVs, sequence)
-		}
+	for len(state.qBlock2RetireOrder) > 0 && state.qBlock2RetireOrder[0] <= highestPartialIV {
+		delete(state.seenResponsePartialIVs, state.qBlock2RetireOrder[0])
+		heap.Pop(&state.qBlock2RetireOrder)
 	}
 	return nil
 }
@@ -492,12 +519,7 @@ func (c *Context) acceptRequestSequence(sequence uint64, verify, checkEcho func(
 	c.replayRecoveryMu.Lock()
 	if !c.replayRecoveryPending {
 		c.replayRecoveryMu.Unlock()
-		return c.replay.Accept(sequence, func() error {
-			if err := verify(); err != nil {
-				return err
-			}
-			return checkEcho()
-		})
+		return c.replay.Accept(sequence, verify)
 	}
 	err := c.replay.acceptRecovery(sequence, func() error {
 		if err := verify(); err != nil {
@@ -513,32 +535,16 @@ func (c *Context) acceptRequestSequence(sequence uint64, verify, checkEcho func(
 }
 
 func (c *Context) validateReplayRecoveryEcho(options message.Options, exchange Exchange) error {
-	echo, found, err := findEchoOption(options)
-	if err != nil {
-		return err
-	}
-	if c.replayRecoveryPending {
-		if !found || subtle.ConstantTimeCompare(echo.Value, c.replayRecoveryEcho) != 1 {
-			return &replayRecoveryRequiredError{
-				echo:     append([]byte(nil), c.replayRecoveryEcho...),
-				exchange: exchange,
-			}
+	// Echo must not repeat and is elective, so an occurrence after the first
+	// is ignored (RFC 7252 section 5.4.5).
+	echo, err := options.GetBytes(message.Echo)
+	if err != nil || subtle.ConstantTimeCompare(echo, c.replayRecoveryEcho) != 1 {
+		return &replayRecoveryRequiredError{
+			echo:     append([]byte(nil), c.replayRecoveryEcho...),
+			exchange: exchange,
 		}
-		return nil
 	}
 	return nil
-}
-
-func findEchoOption(options message.Options) (message.Option, bool, error) {
-	start, end, err := options.Find(message.Echo)
-	if err != nil {
-		return message.Option{}, false, nil //nolint:nilerr
-	}
-	if end-start != 1 {
-		return message.Option{}, false, fmt.Errorf("%w: duplicate Echo option", ErrInvalidOSCOREMessage)
-	}
-	option := options[start]
-	return message.Option{ID: option.ID, Value: append([]byte(nil), option.Value...)}, true, nil
 }
 
 func validateInnerRequest(inner message.Message, outerObserveOption message.Option, hasOuterObserve bool) (bool, error) {
@@ -756,8 +762,10 @@ func (c *Context) sealResponse(plaintext []byte, exchange Exchange, usePartialIV
 // the Context is removed from a Processor because the Exchange retains that
 // Context for in-flight response processing.
 // Ordinary responses without a Partial IV and duplicate response Partial IVs
-// are accepted at most once per Exchange. Failed authentication does not
-// consume the Exchange.
+// are accepted at most once per Exchange. A Q-Block Exchange without Observe
+// remembers a limited number of response Partial IVs and also rejects a
+// response that so many later ones have overtaken that it is no longer known
+// to be new. Failed authentication does not consume the Exchange.
 func (c *Context) UnprotectResponse(response message.Message, exchange Exchange) (message.Message, error) {
 	option, _, err := parseOSCOREOuter(response.Options)
 	if err != nil {
@@ -805,12 +813,23 @@ func (state *exchangeResponseState) checkResponse(exchange Exchange, option Opti
 		if err := state.checkObserveResponseSequence(responseSequence); err != nil {
 			return 0, err
 		}
-	} else if state.multipleResponses && state.seenResponsePartialIVs != nil {
-		if _, exists := state.seenResponsePartialIVs[responseSequence]; exists {
-			return 0, ErrReplay
+	} else if state.multipleResponses {
+		if err := state.checkQBlockResponseSequence(responseSequence); err != nil {
+			return 0, err
 		}
 	}
 	return responseSequence, nil
+}
+
+// checkQBlockResponseSequence refuses a Partial IV that is remembered and, once
+// the window is full, one between the two lowest remembered values: it may be
+// one that recordQBlockResponseSequence dropped.
+func (state *exchangeResponseState) checkQBlockResponseSequence(sequence uint64) error {
+	i, found := slices.BinarySearch(state.qBlockResponsePartialIVs, sequence)
+	if found || i == 1 && len(state.qBlockResponsePartialIVs) >= qBlockResponseWindowSize {
+		return ErrReplay
+	}
+	return nil
 }
 
 func (state *exchangeResponseState) checkObserveResponseSequence(sequence uint64) error {
@@ -846,8 +865,25 @@ func (state *exchangeResponseState) recordResponse(
 	if exchange.IsObserve() {
 		state.recordObserveResponse(option, responseSequence, response)
 	} else if state.multipleResponses && len(option.PartialIV) > 0 {
-		state.recordSeenResponseSequence(responseSequence)
+		state.recordQBlockResponseSequence(responseSequence)
 	}
+}
+
+// recordQBlockResponseSequence remembers an accepted Partial IV: the lowest one
+// and the highest ones. A full window drops its second lowest value. The lowest
+// one is kept as anything below it is new: the first payload may come in an
+// ACK, and when that is lost, it is sent again after any number of later ones.
+func (state *exchangeResponseState) recordQBlockResponseSequence(sequence uint64) {
+	kept := state.qBlockResponsePartialIVs
+	if len(kept) >= qBlockResponseWindowSize {
+		if sequence < kept[0] {
+			kept[0] = sequence
+			return
+		}
+		kept = slices.Delete(kept, 1, 2)
+	}
+	i, _ := slices.BinarySearch(kept, sequence)
+	state.qBlockResponsePartialIVs = slices.Insert(kept, i, sequence)
 }
 
 func (state *exchangeResponseState) recordObserveResponse(
@@ -864,6 +900,7 @@ func (state *exchangeResponseState) recordObserveResponse(
 	}
 	if state.qBlock2Observe {
 		state.recordSeenResponseSequence(responseSequence)
+		heap.Push(&state.qBlock2RetireOrder, responseSequence)
 		if !state.hasResponseSequence || responseSequence > state.lastResponseSequence {
 			state.lastResponseSequence = responseSequence
 		}

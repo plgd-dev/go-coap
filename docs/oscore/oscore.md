@@ -940,9 +940,12 @@ timeouts, and response-size limits.
   representation freshness remains ordered by authenticated sequence. Once a
   representation is assembled, its fragment replay entries are released and
   its highest authenticated Partial IV remains as a high-water mark. The
-  number of fragments tracked before completion defaults to 1024 and can be
+  number of fragments tracked before completion defaults to 327,680 and can be
   configured with `ContextConfig.QBlock2ObserveWindowSize` (maximum 1<<20);
-  exceeding the limit fails closed.
+  exceeding the limit fails closed. A Q-Block request without Observe
+  remembers at most 64 response Partial IVs: the lowest one and the 63 highest
+  ones. A response whose Partial IV lies among those no longer remembered is
+  rejected as a replay and is recovered in the same way as a lost payload.
 - No-Response suppression is preserved for protected requests over UDP, DTLS,
   TCP, and TLS; the application processes each request while the suppressed
   response is not sent.

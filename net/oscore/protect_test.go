@@ -3,6 +3,8 @@ package oscore
 import (
 	"bytes"
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 
@@ -1898,6 +1900,44 @@ func TestQBlock2ObserveBoundsActiveRepresentationAndAllowsReordering(t *testing.
 	}
 }
 
+func TestCompleteQBlock2RepresentationRetiresOnlyItsPartialIVs(t *testing.T) {
+	state := &exchangeResponseState{
+		qBlock2Observe: true,
+		context:        &Context{qBlock2ObserveWindowSize: defaultQBlock2ObserveWindowSize},
+	}
+	exchange := Exchange{responseState: state}
+	for _, sequence := range []uint64{1, 8, 2, 9, 7, 3} {
+		state.recordObserveResponse(OptionValue{PartialIV: []byte{1}}, sequence, message.Message{
+			Options: message.Options{{ID: message.Observe}},
+		})
+	}
+	for _, test := range []struct {
+		complete uint64
+		tracked  []uint64
+	}{
+		{complete: 3, tracked: []uint64{7, 8, 9}},
+		{complete: 8, tracked: []uint64{9}},
+		{complete: 9},
+	} {
+		if err := exchange.CompleteQBlock2Representation(test.complete); err != nil {
+			t.Fatalf("complete representation %d: %v", test.complete, err)
+		}
+		// The newer ones are found by their order, not by walking them all.
+		if got := slices.Sorted(slices.Values(state.qBlock2RetireOrder)); !slices.Equal(got, test.tracked) {
+			t.Fatalf("ordered Partial IVs after %d = %v, want %v", test.complete, got, test.tracked)
+		}
+		if got := slices.Sorted(maps.Keys(state.seenResponsePartialIVs)); !slices.Equal(got, test.tracked) {
+			t.Fatalf("tracked Partial IVs after %d = %v, want %v", test.complete, got, test.tracked)
+		}
+		for sequence := uint64(1); sequence <= 9; sequence++ {
+			want := sequence <= test.complete || slices.Contains(test.tracked, sequence)
+			if err := state.checkObserveResponseSequence(sequence); errors.Is(err, ErrReplay) != want {
+				t.Fatalf("Partial IV %d after %d: error = %v, want replay %t", sequence, test.complete, err, want)
+			}
+		}
+	}
+}
+
 func TestUnprotectRejectsMalformedOuterMessage(t *testing.T) {
 	client, server := pairedContexts(t, 0, 0)
 	protected, _, err := client.ProtectRequest(message.Message{Code: codes.GET})
@@ -2169,6 +2209,65 @@ func TestQBlockDuplicatePartialIVRejectedWhenDeliveredConcurrently(t *testing.T)
 	}
 	if accepted != 1 || rejected != 1 {
 		t.Fatalf("duplicate Q-Block response: accepted=%d rejected=%d; want one of each", accepted, rejected)
+	}
+}
+
+func TestQBlockResponsePartialIVsAreBounded(t *testing.T) {
+	for _, id := range []message.OptionID{message.QBlock1, message.QBlock2} {
+		client, server := pairedContexts(t, 0, 0)
+		request, clientExchange, err := client.ProtectRequest(message.Message{
+			Code:    codes.POST,
+			Token:   message.Token{0x53},
+			Options: message.Options{{ID: id, Value: []byte{0x0e}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, serverExchange, err := server.UnprotectRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		responses := make([]message.Message, 20*qBlockResponseWindowSize)
+		for i := range responses {
+			responses[i], err = server.ProtectResponseWithPartialIV(
+				message.Message{Code: codes.Content, Token: request.Token}, serverExchange)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The first response arrives last, as in an ACK that was sent again. One
+		// arrives late within the window, and one is tried only after the
+		// window moved past it.
+		last := len(responses) - 1
+		reordered, stale := last-qBlockResponseWindowSize/2, last/2
+		accept := func(i int) {
+			t.Helper()
+			if _, err := client.UnprotectResponse(responses[i], clientExchange); err != nil {
+				t.Fatalf("option %v: response %d was not accepted: %v", id, i, err)
+			}
+		}
+		refuse := func(i int) {
+			t.Helper()
+			if _, err := client.UnprotectResponse(responses[i], clientExchange); !errors.Is(err, ErrReplay) {
+				t.Fatalf("option %v: response %d delivered again or too late: error = %v, want ErrReplay", id, i, err)
+			}
+		}
+		for i := 1; i <= last; i++ {
+			if i != reordered && i != stale {
+				accept(i)
+			}
+		}
+		accept(reordered)
+		for i := 1; i <= last; i++ {
+			refuse(i)
+		}
+		accept(0)
+		if got := len(clientExchange.responseState.qBlockResponsePartialIVs); got > qBlockResponseWindowSize {
+			t.Fatalf("option %v: %d Partial IVs remembered, want no more than %d", id, got, qBlockResponseWindowSize)
+		}
+		for i := range responses {
+			refuse(i)
+		}
 	}
 }
 
