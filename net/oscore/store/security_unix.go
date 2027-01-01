@@ -105,7 +105,7 @@ func (w *storeSymlinkWalker) walk(path string, alias storePathAlias, depth int, 
 			return 0, "", fmt.Errorf("lstat OSCORE store directory component %q: %w", current, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			link, err := w.walkSymlink(current, alias, info, depth)
+			link, err := w.walkSymlink(current, resolved, alias, info, depth)
 			if err != nil {
 				return 0, "", err
 			}
@@ -122,9 +122,10 @@ func (w *storeSymlinkWalker) walk(path string, alias storePathAlias, depth int, 
 }
 
 // walkSymlink checks that the symlink at path is allowed, as spelled in path
-// or as spelled by alias, and validates it.
+// or as spelled by alias, and validates it. parent is the resolved directory
+// that the walk found it in.
 func (w *storeSymlinkWalker) walkSymlink(
-	path string, alias storePathAlias, info os.FileInfo, depth int,
+	path, parent string, alias storePathAlias, info os.FileInfo, depth int,
 ) (validatedStoreSymlink, error) {
 	spelling, ok := alias.of(path)
 	if !ok {
@@ -134,7 +135,7 @@ func (w *storeSymlinkWalker) walkSymlink(
 		return validatedStoreSymlink{}, fmt.Errorf(
 			"OSCORE store directory component %q is a symlink; list it in WithAllowedSymlinks to allow it", path)
 	}
-	return w.validateSymlink(path, spelling, info, depth)
+	return w.validateSymlink(path, spelling, parent, info, depth)
 }
 
 func isAllowedStoreSymlink(path string, allowedSymlinks []string) bool {
@@ -178,7 +179,7 @@ func isAllowedUnixSystemSymlink(path string) bool {
 // spells it, which differs from path when path was reached through the
 // relative target of another symlink.
 func (w *storeSymlinkWalker) validateSymlink(
-	path, spelling string, info os.FileInfo, depth int,
+	path, spelling, parent string, info os.FileInfo, depth int,
 ) (validatedStoreSymlink, error) {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -188,9 +189,10 @@ func (w *storeSymlinkWalker) validateSymlink(
 		return validatedStoreSymlink{}, fmt.Errorf(
 			"allowed OSCORE store symlink %q is not owned by the current user or root", path)
 	}
-	parent, err := validateStoreSymlinkParent(path)
-	if err != nil {
-		return validatedStoreSymlink{}, err
+	// Not the directory that path resolves to now: a component of path may have
+	// been replaced by a symlink since the walk checked it.
+	if _, err := validateTrustedStoreDirectoryChain(parent); err != nil {
+		return validatedStoreSymlink{}, fmt.Errorf("validate parent of allowed OSCORE store symlink %q: %w", path, err)
 	}
 	id := storeSymlinkID{dev: statDevice(stat), ino: stat.Ino, parent: parent}
 	if link, ok := w.validated[id]; ok {
@@ -286,19 +288,6 @@ func hasInnerParentComponent(target string) bool {
 	return false
 }
 
-// validateStoreSymlinkParent checks every component of the resolved path of
-// the directory that contains an allowed symlink and returns that path.
-func validateStoreSymlinkParent(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return "", fmt.Errorf("resolve parent of allowed OSCORE store symlink %q: %w", path, err)
-	}
-	if _, err := validateTrustedStoreDirectoryChain(resolved); err != nil {
-		return "", fmt.Errorf("validate parent of allowed OSCORE store symlink %q: %w", path, err)
-	}
-	return resolved, nil
-}
-
 // validateStoreSymlinkTarget checks every component of the resolved target of
 // an allowed symlink, including the target itself, which must be a directory.
 // The target must resolve to walked, the path the walk of the target reached.
@@ -317,7 +306,7 @@ func validateStoreSymlinkTarget(path, walked string) error {
 }
 
 // validateTrustedStoreDirectoryChain checks every component of resolved, a
-// path returned by EvalSymlinks, from the root directory down to and including
+// path without symlinks, from the root directory down to and including
 // resolved itself, with validateTrustedStoreDirectory. It returns the
 // information of resolved recorded by the check.
 func validateTrustedStoreDirectoryChain(resolved string) (os.FileInfo, error) {

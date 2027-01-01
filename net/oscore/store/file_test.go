@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1609,6 +1610,191 @@ func BenchmarkHighWaterFileStoreReplayPersistence(b *testing.B) {
 			b.ReportMetric(float64(syncCount)/float64(b.N), "fsyncs/op")
 		})
 	}
+}
+
+func TestWriteStateFileSyncsReplacedFileBeforeDirectory(t *testing.T) {
+	if !supportsDirectorySync {
+		t.Skip("directory metadata sync is unavailable")
+	}
+	dir := privateTempDir(t)
+	target := filepath.Join(dir, "state.json")
+	syncErr := errors.New("sync failure")
+	for _, failAt := range []int{0, 2} {
+		var synced []string
+		err := writeStateFileWithHooksAt(nil, dir, target, sequenceFile{Version: fileVersion, Next: sequenceWindowSize},
+			func(file *os.File) error {
+				synced = append(synced, file.Name())
+				if len(synced) == failAt {
+					return syncErr
+				}
+				return file.Sync()
+			},
+			func() error {
+				synced = append(synced, dir)
+				return syncDirectory(dir)
+			})
+		want := []string{target, dir}
+		if failAt != 0 {
+			want = want[:failAt-1]
+			if !errors.Is(err, syncErr) {
+				t.Fatalf("error = %v, want %v", err, syncErr)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if len(synced) == 0 || !slices.Equal(synced[1:], want) {
+			t.Fatalf("synced %q, want the temporary file, then %q", synced, want)
+		}
+	}
+}
+
+// failSyncAfterRename fails the sync of the file at path that follows its
+// rename, or the directory sync after it.
+func failSyncAfterRename(ops *sequenceFileOps, path string, failDirectory bool, failure error) {
+	if failDirectory {
+		ops.syncDirectory = func(syncPath, dir string) error {
+			if syncPath == path {
+				return failure
+			}
+			return syncDirectory(dir)
+		}
+		return
+	}
+	ops.syncFile = func(syncPath string, file *os.File) error {
+		if syncPath == path && filepath.Base(file.Name()) == filepath.Base(path) {
+			return failure
+		}
+		return file.Sync()
+	}
+}
+
+// requireRecoverySyncOrder runs recovery and checks that it syncs files, the
+// pending file first, in the order of an update: each file under its final name,
+// then the directory, before the next file is written or the pending file removed.
+func requireRecoverySyncOrder(t *testing.T, ops *sequenceFileOps, files []string, recovery func() error) {
+	t.Helper()
+	const directory = "directory"
+	var synced []string
+	removed := false
+	*ops = sequenceFileOps{
+		beforeWrite: func(path string) error {
+			if len(synced) == 0 || synced[len(synced)-1] != directory {
+				t.Errorf("synced %q before the write of %q, want the directory last", synced, path)
+			}
+			return nil
+		},
+		syncFile: func(path string, file *os.File) error {
+			if filepath.Base(file.Name()) == filepath.Base(path) {
+				synced = append(synced, path)
+			}
+			return file.Sync()
+		},
+		syncDirectory: func(_, dir string) error {
+			synced = append(synced, directory)
+			return syncDirectory(dir)
+		},
+		beforeRemove: func(path string) error {
+			removed = true
+			if path != files[0] {
+				t.Errorf("removed %q, want the pending file", path)
+			}
+			want := []string{files[0], directory, files[1], directory, files[2], directory}
+			if !slices.Equal(synced, want) {
+				t.Errorf("synced %q before the removal, want %q", synced, want)
+			}
+			return nil
+		},
+	}
+	if err := recovery(); err != nil {
+		t.Fatal(err)
+	}
+	if !removed {
+		t.Fatal("the pending file was not removed")
+	}
+	*ops = sequenceFileOps{}
+}
+
+type interruptedSync struct {
+	file          int
+	failDirectory bool
+	reopen        bool
+}
+
+func forEachInterruptedSync(t *testing.T, run func(t *testing.T, tt interruptedSync)) {
+	t.Helper()
+	if !supportsDirectorySync {
+		t.Skip("directory metadata sync is unavailable")
+	}
+	for i, name := range []string{"pending", "guard", "state"} {
+		for _, failDirectory := range []bool{false, true} {
+			for _, reopen := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/directory=%t/reopen=%t", name, failDirectory, reopen), func(t *testing.T) {
+					run(t, interruptedSync{file: i, failDirectory: failDirectory, reopen: reopen})
+				})
+			}
+		}
+	}
+}
+
+func reopenStore(t *testing.T, store *HighWaterFileStore, id string) *HighWaterFileStore {
+	t.Helper()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewHighWaterFileStore(store.dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reopened
+}
+
+func TestReplayRecoverySyncsReplacedFilesBeforeRemovingPending(t *testing.T) {
+	forEachInterruptedSync(t, func(t *testing.T, tt interruptedSync) {
+		const id = "replay-recovery-file-sync"
+		store, err := NewHighWaterFileStore(privateTempDir(t), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = store.SaveHighWater(256); err != nil {
+			t.Fatal(err)
+		}
+		files := []string{store.replayPendingPath, store.replayGuardPath, store.replayHighWaterPath}
+		syncErr := errors.New("sync failure after rename")
+		failSyncAfterRename(&store.replayOps, files[tt.file], tt.failDirectory, syncErr)
+		if err = store.SaveHighWater(512); !errors.Is(err, syncErr) {
+			t.Fatalf("SaveHighWater error = %v, want %v", err, syncErr)
+		}
+		if tt.reopen {
+			store = reopenStore(t, store, id)
+		}
+		requireRecoverySyncOrder(t, &store.replayOps, files, store.recoverReplayHighWater)
+		if mark, exists, err := store.LoadHighWater(); err != nil || !exists || mark != 512 {
+			t.Fatalf("LoadHighWater = %d, %t, %v; want 512, true", mark, exists, err)
+		}
+	})
+}
+
+func TestSequenceRecoverySyncsReplacedFilesBeforeRemovingPending(t *testing.T) {
+	forEachInterruptedSync(t, func(t *testing.T, tt interruptedSync) {
+		const id = "sequence-recovery-file-sync"
+		store, err := NewHighWaterFileStore(privateTempDir(t), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := []string{store.sequencePendingPath, store.sequenceGuardPath, store.sequencePath}
+		syncErr := errors.New("sync failure after rename")
+		failSyncAfterRename(&store.sequenceOps, files[tt.file], tt.failDirectory, syncErr)
+		if _, err = store.Reserve(); !errors.Is(err, syncErr) {
+			t.Fatalf("Reserve error = %v, want %v", err, syncErr)
+		}
+		if tt.reopen {
+			store = reopenStore(t, store, id)
+		}
+		requireRecoverySyncOrder(t, &store.sequenceOps, files, store.recoverSequenceReservation)
+		if value, err := store.Reserve(); err != nil || value != sequenceWindowSize {
+			t.Fatalf("Reserve = %d, %v; want %d", value, err, sequenceWindowSize)
+		}
+	})
 }
 
 func TestWriteStateFileRenameFailurePreservesExistingTarget(t *testing.T) {

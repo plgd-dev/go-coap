@@ -220,6 +220,14 @@ type sequenceFileOps struct {
 	beforeRemove  func(path string) error
 }
 
+// fileSync returns the function that syncs the file stored at path.
+func (o sequenceFileOps) fileSync(path string) func(*os.File) error {
+	if o.syncFile == nil {
+		return (*os.File).Sync
+	}
+	return func(file *os.File) error { return o.syncFile(path, file) }
+}
+
 type sequenceFile struct {
 	Version     uint8  `json:"version"`
 	Next        uint64 `json:"next"`
@@ -1041,23 +1049,32 @@ func (s *HighWaterFileStore) recoverReplayHighWater() error {
 	if !replayHighWaterTransactionProgressIsValid(pending, mark, markExists, guard, guardExists) {
 		return errors.New("OSCORE replay high-water files do not match pending transaction")
 	}
-	if !guardExists || guard != pending.Next.Next {
-		if err := s.writeReplayStateFile(s.replayGuardPath, pending.Next); err != nil {
-			return fmt.Errorf("recover replay high-water guard: %w", err)
-		}
+	// The interrupted update may have stopped between a rename and its syncs. Each
+	// file and its directory entry must be durable before the next file changes.
+	if err := s.syncReplacedReplayFile(s.replayPendingPath); err != nil {
+		return fmt.Errorf("sync replay high-water transaction: %w", err)
 	}
-	if !markExists || mark != pending.Next.Next {
-		if err := s.writeReplayStateFile(s.replayHighWaterPath, pending.Next); err != nil {
-			return fmt.Errorf("recover replay high-water mark: %w", err)
-		}
+	guardIsNext := guardExists && guard == pending.Next.Next
+	if err := s.recoverReplayStateFile(s.replayGuardPath, guardIsNext, pending.Next); err != nil {
+		return fmt.Errorf("recover replay high-water guard: %w", err)
 	}
-	if err := s.syncReplayDirectory(s.replayHighWaterPath); err != nil {
-		return fmt.Errorf("sync recovered replay high-water state: %w", err)
+	markIsNext := markExists && mark == pending.Next.Next
+	if err := s.recoverReplayStateFile(s.replayHighWaterPath, markIsNext, pending.Next); err != nil {
+		return fmt.Errorf("recover replay high-water mark: %w", err)
 	}
 	if err := s.removeReplayPending(); err != nil {
 		return fmt.Errorf("complete replay high-water recovery: %w", err)
 	}
 	return nil
+}
+
+// recoverReplayStateFile writes next to the file at path, or only syncs the file
+// if it already holds next.
+func (s *HighWaterFileStore) recoverReplayStateFile(path string, isNext bool, next replayHighWaterFile) error {
+	if isNext {
+		return s.syncReplacedReplayFile(path)
+	}
+	return s.writeReplayStateFile(path, next)
 }
 
 func validateReplayHighWaterPending(pending replayHighWaterPendingFile) error {
@@ -1110,24 +1127,33 @@ func (s *HighWaterFileStore) finishSequenceReservationRecovery(
 	guard sequenceFile,
 	guardExists bool,
 ) error {
-	if !guardExists || guard != pending.Next {
-		if err := s.writeSequenceState(s.sequenceGuardPath, pending.Next); err != nil {
-			return fmt.Errorf("recover sender sequence guard: %w", err)
-		}
+	// The interrupted update may have stopped between a rename and its syncs. Each
+	// file and its directory entry must be durable before the next file changes.
+	if err := s.syncReplacedSequenceFile(s.sequencePendingPath); err != nil {
+		return fmt.Errorf("sync sender sequence transaction: %w", err)
 	}
-	if !stateExists || state != pending.Next {
-		if err := s.writeSequenceState(s.sequencePath, pending.Next); err != nil {
-			return fmt.Errorf("recover sender sequence state: %w", err)
-		}
+	guardIsNext := guardExists && guard == pending.Next
+	if err := s.recoverSequenceState(s.sequenceGuardPath, guardIsNext, pending.Next); err != nil {
+		return fmt.Errorf("recover sender sequence guard: %w", err)
+	}
+	stateIsNext := stateExists && state == pending.Next
+	if err := s.recoverSequenceState(s.sequencePath, stateIsNext, pending.Next); err != nil {
+		return fmt.Errorf("recover sender sequence state: %w", err)
 	}
 	s.sequenceInitialized = true
-	if err := s.syncSequenceDirectory(s.sequencePendingPath); err != nil {
-		return fmt.Errorf("sync recovered sender sequence state: %w", err)
-	}
 	if err := s.removeSequencePending(); err != nil {
 		return fmt.Errorf("complete sender sequence recovery: %w", err)
 	}
 	return nil
+}
+
+// recoverSequenceState writes next to the file at path, or only syncs the file
+// if it already holds next.
+func (s *HighWaterFileStore) recoverSequenceState(path string, isNext bool, next sequenceFile) error {
+	if isNext {
+		return s.syncReplacedSequenceFile(path)
+	}
+	return s.writeSequenceState(path, next)
 }
 
 func validateSequencePending(pending sequencePendingFile) error {
@@ -1247,12 +1273,18 @@ func (s *HighWaterFileStore) writeSequenceState(path string, value any) error {
 			return err
 		}
 	}
-	return writeStateFileWithHooksAt(s.root, s.dir, s.rootPath(path), value, nil, func() error {
-		if s.sequenceOps.syncDirectory != nil {
-			return s.sequenceOps.syncDirectory(path, s.dir)
-		}
-		return syncStoreDirectory(s.root, s.dir)
+	return writeStateFileWithHooksAt(s.root, s.dir, s.rootPath(path), value, s.sequenceOps.fileSync(path), func() error {
+		return s.syncSequenceDirectory(path)
 	})
+}
+
+// syncReplacedSequenceFile syncs the file at path and then the directory, as a
+// write of the file does after the rename.
+func (s *HighWaterFileStore) syncReplacedSequenceFile(path string) error {
+	if err := syncReplacedStoreFile(s.root, s.rootPath(path), s.sequenceOps.fileSync(path)); err != nil {
+		return err
+	}
+	return s.syncSequenceDirectory(path)
 }
 
 func (s *HighWaterFileStore) writeReplayStateFile(path string, value any) error {
@@ -1261,14 +1293,18 @@ func (s *HighWaterFileStore) writeReplayStateFile(path string, value any) error 
 			return err
 		}
 	}
-	return writeStateFileWithHooksAt(s.root, s.dir, s.rootPath(path), value, func(file *os.File) error {
-		if s.replayOps.syncFile != nil {
-			return s.replayOps.syncFile(path, file)
-		}
-		return file.Sync()
-	}, func() error {
+	return writeStateFileWithHooksAt(s.root, s.dir, s.rootPath(path), value, s.replayOps.fileSync(path), func() error {
 		return s.syncReplayDirectory(path)
 	})
+}
+
+// syncReplacedReplayFile syncs the file at path and then the directory, as a
+// write of the file does after the rename.
+func (s *HighWaterFileStore) syncReplacedReplayFile(path string) error {
+	if err := syncReplacedStoreFile(s.root, s.rootPath(path), s.replayOps.fileSync(path)); err != nil {
+		return err
+	}
+	return s.syncReplayDirectory(path)
 }
 
 func (s *HighWaterFileStore) syncReplayDirectory(path string) error {
@@ -1479,8 +1515,27 @@ func writeStateFileWithHooksAt(
 	if err := replaceStoreFile(root, dir, temporaryPath, path); err != nil {
 		return err
 	}
-	if err := syncDir(); err != nil {
+	if err := syncReplacedStoreFile(root, path, syncFile); err != nil {
 		return err
 	}
-	return nil
+	return syncDir()
+}
+
+// syncReplacedStoreFile syncs the file at path after the rename that put it
+// there. FAT keeps the first cluster and the size of a file in its directory
+// entry and writes the entry with the file, not with the directory. Where
+// directories are not synced, the rename is not synced here either.
+func syncReplacedStoreFile(root *os.Root, path string, syncFile func(*os.File) error) error {
+	if !supportsDirectorySync {
+		return nil
+	}
+	file, err := openStoreFile(root, path, os.O_RDONLY, 0)
+	if err != nil {
+		return fmt.Errorf("open replaced OSCORE state file for sync: %w", err)
+	}
+	if err := syncFile(file); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }

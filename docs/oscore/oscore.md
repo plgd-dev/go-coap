@@ -706,7 +706,7 @@ continue using that context without restoring replay protection. Follow RFC
 8613 Appendix B.1.2 recovery (for example, Echo) or establish a fresh security
 context.
 With `oscorestore.WithReplayHighWaterMargin(1)`, each accepted request costs
-about seven fsync-class operations to persist the replay cutoff.
+about ten fsync-class operations to persist the replay cutoff.
 
 The `net/oscore/store` package provides `HighWaterFileStore`, which durably
 reserves sender sequence windows of 256 values and atomically persists one
@@ -772,7 +772,9 @@ multiple processes with file locks. Windows also uses an OS file lock.
 On platforms without process locks, construction fails unless the caller
 explicitly passes `oscorestore.WithSingleProcessOnly()` and guarantees that no
 other process accesses the directory; those platforms cannot sync directory
-metadata. On Windows, the store
+metadata. FAT cannot replace a file atomically, so a power loss during an update
+may leave a store that does not open: prefer a journaling file system. On
+Windows, the store
 rejects reparse points and checks directory and state-file ownership and ACLs.
 The trusted-principal policy allows write-capable allow ACEs only for the
 current process account, SYSTEM, and Administrators; the directory owner must
