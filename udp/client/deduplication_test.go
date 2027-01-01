@@ -798,6 +798,98 @@ func TestConnStaleReceiveCleanupDoesNotResetMessage(t *testing.T) {
 	require.Equal(t, 1, session.writtenCount())
 }
 
+// The peer numbers its messages independently of this endpoint. So an ACK or a
+// Reset, which has the message ID of a message sent by this endpoint, is handled
+// while the handler of a request of the peer with the same message ID runs.
+func TestReplyWithMessageIDOfRunningRequest(t *testing.T) {
+	const mid = 42
+	token := message.Token{0x02}
+	for name, test := range map[string]struct {
+		// wait sends a message with the message ID of the request and waits.
+		wait    func(ctx context.Context, cc *Conn, second <-chan struct{}) error
+		replies []message.Message
+	}{
+		"piggybacked response": {
+			wait: func(ctx context.Context, cc *Conn, _ <-chan struct{}) error {
+				req, err := cc.NewGetRequest(ctx, "/peer")
+				if err != nil {
+					return err
+				}
+				defer cc.ReleaseMessage(req)
+				req.SetType(message.Confirmable)
+				req.SetMessageID(mid)
+				req.SetToken(token)
+				resp, err := cc.Do(req)
+				if err != nil {
+					return err
+				}
+				cc.ReleaseMessage(resp)
+				return nil
+			},
+			replies: []message.Message{{Code: codes.Content, Type: message.Acknowledgement, MessageID: mid, Token: token}},
+		},
+		"pong before another request": {
+			wait: func(ctx context.Context, cc *Conn, second <-chan struct{}) error {
+				cc.msgID.Store(mid - 1)
+				if err := cc.Ping(ctx); err != nil {
+					return err
+				}
+				select {
+				case <-second:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+			replies: []message.Message{
+				{Code: codes.Empty, Type: message.Reset, MessageID: mid},
+				{Code: codes.POST, Type: message.NonConfirmable, MessageID: mid + 1, Token: message.Token{0x03}},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			sent := make(chan int32, 8)
+			session.writeHook = func(msg *pool.Message) {
+				if msg.Type() == message.Confirmable {
+					sent <- msg.MessageID()
+				}
+			}
+			second, returned := make(chan struct{}), make(chan error, 1)
+			cfg := DefaultConfig
+			cfg.Errors = func(err error) { assert.NoError(t, err) }
+			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
+				switch req.Code() {
+				case codes.GET:
+					ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+					defer cancel()
+					returned <- test.wait(ctx, w.Conn(), second)
+				case codes.POST:
+					close(second)
+				}
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			require.NoError(t, cc.Process(nil, marshalGET(t, message.NonConfirmable, mid)))
+			select {
+			case sentMID := <-sent:
+				require.Equal(t, int32(mid), sentMID)
+			case <-time.After(time.Second):
+				require.FailNow(t, "the handler did not send its message")
+			}
+			for _, reply := range test.replies {
+				require.NoError(t, cc.Process(nil, marshalTestDatagram(t, reply)))
+			}
+			select {
+			case err := <-returned:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the handler did not return")
+			}
+		})
+	}
+}
+
 // msgIDLockWaiters returns how many callers hold or wait for the lock of
 // message ID mid.
 func msgIDLockWaiters(cc *Conn, mid int32) int {

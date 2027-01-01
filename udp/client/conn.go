@@ -3713,9 +3713,14 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	}
 
 	// The same message ID can not be handled concurrently
-	// for deduplication to work
-	l := cc.msgIDMutex.Lock(received.id)
-	defer l.Unlock()
+	// for deduplication to work. An ACK or a Reset carries a message ID of this
+	// endpoint, which has nothing to do with the same one of the peer: if it
+	// waited for the handler of that message, a handler that itself waits for
+	// the response in the ACK, or for a later message, would never return.
+	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
+		l := cc.msgIDMutex.Lock(received.id)
+		defer l.Unlock()
+	}
 
 	if ok, err := cc.checkResponseCache(received.id, req, w); err != nil {
 		cc.closeConnection()
