@@ -1419,9 +1419,13 @@ func (cc *Conn) QBlockMaxDatagramSize() uint32 {
 	return size
 }
 
+// qBlockPeerProgress records that the peer sent a Q-Block message, which ends
+// the wait for PROBING_RATE. It is counted, not timed: a response can be
+// handled at the same reading of a coarse clock as the request it answers was
+// charged, and then no time tells that it came later.
 func (cc *Conn) qBlockPeerProgress() {
 	cc.qRateMu.Lock()
-	cc.qPeerActivity = time.Now()
+	cc.qPeerProgress++
 	if cc.qRateWake != nil {
 		select {
 		case cc.qRateWake <- struct{}{}:
@@ -1579,19 +1583,19 @@ func (cc *Conn) qBlockRateDeadline(control bool, route *qBlockRoute, size int64)
 	if cc.qRateWake == nil {
 		cc.qRateWake = make(chan struct{}, 1)
 	}
-	last, deadline := cc.qLastControl, cc.qControlNotBefore
+	// charged is the progress of the peer when the last message was charged.
+	charged, deadline := cc.qControlProgress, cc.qControlNotBefore
 	if !control {
 		if route != nil && route.bodyCharged {
 			return time.Time{}, nil
 		}
-		last, deadline = cc.qLastBody, cc.qBodyNotBefore
+		charged, deadline = cc.qBodyProgress, cc.qBodyNotBefore
 	}
-	if last.IsZero() || cc.qPeerActivity.After(last) || !deadline.After(time.Now()) {
-		now := time.Now()
+	if now := time.Now(); cc.qPeerProgress != charged || !deadline.After(now) {
 		if control {
-			cc.qLastControl, cc.qControlNotBefore = now, now.Add(cc.qBlockProbingDelay(size))
+			cc.qControlProgress, cc.qControlNotBefore = cc.qPeerProgress, now.Add(cc.qBlockProbingDelay(size))
 		} else {
-			cc.qLastBody, cc.qBodyNotBefore = now, now.Add(cc.qBlockProbingDelay(size))
+			cc.qBodyProgress, cc.qBodyNotBefore = cc.qPeerProgress, now.Add(cc.qBlockProbingDelay(size))
 			if route != nil {
 				route.bodyCharged = true
 			}
