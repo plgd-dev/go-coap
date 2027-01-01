@@ -16,10 +16,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// closingInterruptedWriteSession is a gatedSession that, like the session of
-// a DTLS server connection, closes itself when its held write, which has
-// already sent the message, is interrupted because the context of the message
-// has ended (see net.Conn.WriteWithContext).
+// closingInterruptedWriteSession is a gatedSession that closes itself when its
+// held write, which has already sent the message, is interrupted because the
+// context of the message has ended. So the test sees such a write, which would
+// be reported as failed although its message was sent.
 type closingInterruptedWriteSession struct {
 	*gatedSession
 }
@@ -38,9 +38,9 @@ func (s closingInterruptedWriteSession) WriteMessage(req *pool.Message) error {
 // A Reset to a confirmable Q-Block2 notification payload can arrive and
 // cancel the observation before the write of the payload returns, as with a
 // DTLS 1.3 write of pion/dtls/v4. Retiring the transfer must not interrupt
-// that write: on a DTLS server connection the interrupted write closes the
-// connection. Both the first payload, which the notifier sends, and a later
-// one, which the engine sends asynchronously, are checked.
+// that write, which would then fail although its payload was sent. Both the
+// first payload, which the notifier sends, and a later one, which the engine
+// sends asynchronously, are checked.
 func TestQBlockNotificationResetDuringWriteKeepsConnection(t *testing.T) {
 	t.Run("first payload", func(t *testing.T) {
 		testQBlockNotificationResetDuringWrite(t, 0)
