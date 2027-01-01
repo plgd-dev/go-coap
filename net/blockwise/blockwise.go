@@ -1929,6 +1929,19 @@ func EndContinuation(ctx context.Context, err error) {
 	}
 }
 
+// ReplaceContinuation tells that the transport does not send the request with
+// ctx, which continues a transfer, as a later one of the transfer takes its
+// place. The transfer goes on with that one, and the replaced request no longer
+// counts as one that may be answered (see EndContinuation).
+func ReplaceContinuation(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if end, ok := ctx.Value(continuationEndKey{}).(continuationEnd); ok && end.request != nil {
+		end.request.end()
+	}
+}
+
 // FailContinuation is EndContinuation for a transport that closes the
 // connection as the request with ctx failed. No other request will be answered
 // then, so the Do or the registration that waits for the response returns err

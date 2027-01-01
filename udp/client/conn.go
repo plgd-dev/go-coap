@@ -4165,6 +4165,11 @@ func (q *block2Continuations) add(key block2ContinuationKey, c *block2Continuati
 	defer q.mutex.Unlock()
 	if write, ok := q.writing[key]; ok {
 		replaced := write.next
+		if replaced != nil {
+			// Before c can be written and fail: only then does its failure
+			// end the transfer.
+			blockwise.ReplaceContinuation(replaced.request.Context())
+		}
 		write.next = c
 		q.writing[key] = write
 		return false, replaced

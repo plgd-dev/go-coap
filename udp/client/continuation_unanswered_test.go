@@ -873,3 +873,62 @@ func TestWaitForAcknowledgeOfEndedTransfer(t *testing.T) {
 	})
 	require.ErrorIs(t, err, errFailed)
 }
+
+// sendBlocksWhileRequestsWait makes the client get the first block of the
+// response count times while it cannot write a request, and returns the
+// function that lets it.
+func (c *unansweredClient) sendBlocksWhileRequestsWait(count int32) func() {
+	c.t.Helper()
+	c.reply(c.written(1), message.Acknowledgement, func(*pool.Message) {})
+	slots := c.cc.Transmission().nStart.Load()
+	for range slots {
+		takeOutstandingSlot(c.t, c.cc)
+	}
+	processed := c.processed.Load()
+	for range count {
+		c.separate(blockReply{code: codes.Content, option: message.Block2, more: true, size: 1024})
+	}
+	require.Eventually(c.t, func() bool { return c.processed.Load() == processed+count }, 5*time.Second, time.Millisecond)
+	require.Equal(c.t, 1, queuedBlock2Continuations(c.cc))
+	return func() {
+		for range slots {
+			c.cc.releaseOutstandingInteraction()
+		}
+	}
+}
+
+// A request for the next block that waits to be written is replaced by a newer
+// one, so it gets no answer: once the written ones are rejected, the request of
+// the application fails.
+func TestUnansweredContinuationAfterReplacedOne(t *testing.T) {
+	c := newUnansweredClient(t)
+	done := c.start(0x01, false, c.do)
+	write := c.sendBlocksWhileRequestsWait(3)
+	write()
+	last := c.written(3)
+	c.reset(c.session.writtenAt(1))
+	c.requireWaits(done)
+	c.reset(last)
+	require.ErrorIs(t, c.result(done), ErrMessageReset)
+	require.Equal(t, 3, c.session.writtenCount())
+}
+
+// A replaced request no longer counts once the newer one is queued, as that one
+// may then be written and fail at any moment.
+func TestReplacedContinuationIsNotCountedOnceQueued(t *testing.T) {
+	c := newUnansweredClient(t)
+	done := c.start(0x01, false, c.do)
+	write := c.sendBlocksWhileRequestsWait(2)
+	key := block2ContinuationKey{token: string([]byte{0x01})}
+	waiting := c.cc.block2Continuations.writing[key].next
+	require.NotNil(t, waiting)
+	// The newer one is not counted, as it is of no transfer.
+	newer := c.cc.AcquireMessage(t.Context())
+	require.NoError(t, waiting.request.Clone(newer))
+	newer.SetContext(t.Context())
+	_, replaced := c.cc.block2Continuations.add(key, &block2Continuation{request: newer, afterWrite: func() {}})
+	require.Same(t, waiting, replaced)
+	write()
+	c.reset(c.written(2))
+	require.ErrorIs(t, c.result(done), ErrMessageReset)
+}

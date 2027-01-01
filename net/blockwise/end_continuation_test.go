@@ -218,6 +218,40 @@ func TestEndContinuationTwice(t *testing.T) {
 	require.ErrorIs(t, requireRegistrationResult(t, done).err, errFailed)
 }
 
+// Replacing a request never ends the transfer, also when no other request for
+// the block is counted: the one that takes its place may be for another block.
+func TestReplaceOnlyContinuation(t *testing.T) {
+	c := newObservationInstanceClient(t)
+	done := inBackground(c.startObservation(t.Context()))
+	next := c.receive(blockOf(t, c.body, c.token, 0))
+	requireGoesOn := registrationGoesOn(t, c)
+	ReplaceContinuation(next.Context())
+	requireGoesOn()
+	require.Equal(t, 1, c.bw.receivingMessagesCache.Length())
+	require.Nil(t, c.receive(blockOf(t, c.body, c.token, 1)))
+	require.NoError(t, requireRegistrationResult(t, done).err)
+}
+
+// A replaced request no longer counts, so that the failure of the other one
+// ends the transfer.
+func TestReplaceContinuation(t *testing.T) {
+	errFailed := errors.New("failed")
+	c := newObservationInstanceClient(t)
+	done := inBackground(c.startObservation(t.Context()))
+	first := c.receive(blockOf(t, c.body, c.token, 0))
+	second := c.receive(blockOf(t, c.body, c.token, 0))
+	requireGoesOn := registrationGoesOn(t, c)
+	ReplaceContinuation(first.Context())
+	ReplaceContinuation(first.Context())
+	requireGoesOn()
+	EndContinuation(second.Context(), errFailed)
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+	require.ErrorIs(t, requireRegistrationResult(t, done).err, errFailed)
+
+	// Any other request continues nothing.
+	ReplaceContinuation(context.Background())
+}
+
 // A request for the next block that was not sent ends the transfer although
 // another one for the block has not failed, but one for a block before does not.
 func TestEndContinuationNotSent(t *testing.T) {
