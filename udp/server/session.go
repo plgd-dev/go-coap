@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/broadcastaddrs"
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
@@ -385,8 +386,8 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 // IPv4 networks for the sessions that read their own socket (Run), as
 // Server.broadcastAddrs does for a server. It reads the interfaces on its
 // first use and re-reads them when a lookup finds the cache older than
-// broadcastAddrsRefreshInterval, so it follows address changes.
-var clientBroadcastAddrs = newBroadcastAddrs()
+// the refresh interval of broadcastaddrs, so it follows address changes.
+var clientBroadcastAddrs = broadcastaddrs.New(net.InterfaceAddrs)
 
 // processDatagram processes a datagram that Run read with cm. A datagram sent
 // to a broadcast address is marked as sent to a group, as the server marks it
@@ -395,7 +396,7 @@ var clientBroadcastAddrs = newBroadcastAddrs()
 // error that ends Run; a malformed datagram, or a group request that OSCORE
 // cannot protect (isUnprotectableGroupRequest), does not.
 func (s *Session) processDatagram(cc *client.Conn, cm *coapNet.ControlMessage, datagram []byte) error {
-	if cm != nil && clientBroadcastAddrs.isBroadcast(cm.Dst) {
+	if cm != nil && clientBroadcastAddrs.IsBroadcast(cm.Dst) {
 		cm.Group = true
 	}
 	if dropGroupConfirmable(cm, datagram) {

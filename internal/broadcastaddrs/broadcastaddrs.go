@@ -1,4 +1,7 @@
-package server
+// Package broadcastaddrs tells the broadcast addresses of the local IPv4
+// networks. Like a multicast address, such a destination of a datagram addresses
+// a group of endpoints (RFC 7252 section 8).
+package broadcastaddrs
 
 import (
 	"net"
@@ -6,35 +9,36 @@ import (
 	"time"
 )
 
-// broadcastAddrsRefreshInterval bounds how often the local IPv4 broadcast addresses are re-read
+// refreshInterval bounds how often the local IPv4 broadcast addresses are re-read
 // from the interfaces, so classifying the destination of a datagram stays cheap.
-const broadcastAddrsRefreshInterval = time.Second
+const refreshInterval = time.Second
 
-// broadcastAddrsSnapshot is the set of directed broadcast addresses read at refreshed.
-type broadcastAddrsSnapshot struct {
+// snapshot is the set of directed broadcast addresses read at refreshed.
+type snapshot struct {
 	addrs     map[[net.IPv4len]byte]struct{}
 	refreshed time.Time
 }
 
-// broadcastAddrs caches the directed broadcast addresses of the local IPv4 networks. Readers load
+// Addrs caches the directed broadcast addresses of the local IPv4 networks. Readers load
 // the current snapshot without locking; one of them at a time re-reads the interfaces when it is
 // stale, while the others keep using the stale snapshot.
-type broadcastAddrs struct {
-	snapshot   atomic.Pointer[broadcastAddrsSnapshot]
-	refreshing atomic.Bool
-	// interfaceAddrs is net.InterfaceAddrs; replaceable in tests.
+type Addrs struct {
+	snapshot       atomic.Pointer[snapshot]
+	refreshing     atomic.Bool
 	interfaceAddrs func() ([]net.Addr, error)
 }
 
-func newBroadcastAddrs() *broadcastAddrs {
-	return &broadcastAddrs{interfaceAddrs: net.InterfaceAddrs}
+// New returns an empty cache that reads the addresses of the local interfaces
+// with interfaceAddrs, which is net.InterfaceAddrs except in tests.
+func New(interfaceAddrs func() ([]net.Addr, error)) *Addrs {
+	return &Addrs{interfaceAddrs: interfaceAddrs}
 }
 
-// isBroadcast reports whether ip is the limited broadcast address or the directed broadcast
+// IsBroadcast reports whether ip is the limited broadcast address or the directed broadcast
 // address of a local IPv4 network. Such a destination does not identify a local address
 // of the server, so it must not be used as a connection key or as a source address.
 // When the local networks overlap, an address that is the broadcast address of any of them counts.
-func (b *broadcastAddrs) isBroadcast(ip net.IP) bool {
+func (b *Addrs) IsBroadcast(ip net.IP) bool {
 	ip4 := ip.To4()
 	if ip4 == nil {
 		return false
@@ -47,11 +51,11 @@ func (b *broadcastAddrs) isBroadcast(ip net.IP) bool {
 }
 
 // current returns the cached broadcast addresses, re-reading them when they are stale.
-func (b *broadcastAddrs) current() map[[net.IPv4len]byte]struct{} {
+func (b *Addrs) current() map[[net.IPv4len]byte]struct{} {
 	now := time.Now()
 	snap := b.snapshot.Load()
 	if snap != nil {
-		if now.Sub(snap.refreshed) < broadcastAddrsRefreshInterval || !b.refreshing.CompareAndSwap(false, true) {
+		if now.Sub(snap.refreshed) < refreshInterval || !b.refreshing.CompareAndSwap(false, true) {
 			return snap.addrs
 		}
 		defer b.refreshing.Store(false)
@@ -59,7 +63,7 @@ func (b *broadcastAddrs) current() map[[net.IPv4len]byte]struct{} {
 	// Without a snapshot every caller reads the interfaces, so the first datagrams are never
 	// classified against an empty set; that happens once.
 	addrs, err := b.read()
-	next := &broadcastAddrsSnapshot{addrs: addrs, refreshed: now}
+	next := &snapshot{addrs: addrs, refreshed: now}
 	switch {
 	case err == nil:
 		b.snapshot.Store(next)
@@ -77,7 +81,7 @@ func (b *broadcastAddrs) current() map[[net.IPv4len]byte]struct{} {
 	return next.addrs
 }
 
-func (b *broadcastAddrs) read() (map[[net.IPv4len]byte]struct{}, error) {
+func (b *Addrs) read() (map[[net.IPv4len]byte]struct{}, error) {
 	ifaceAddrs, err := b.interfaceAddrs()
 	if err != nil {
 		return nil, err

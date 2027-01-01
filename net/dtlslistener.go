@@ -108,9 +108,28 @@ func newNetDTLSv4Listener(network, addr string, dtlsOpts DTLSv4ServerOptions) (n
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve address: %w", err)
 	}
-	l, err := piondtlsv4.ListenAddr(network, a, dtlsOpts.opts...)
+	l, err := listenDTLSv4(network, a, dtlsOpts.opts...)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create new net dtls listener: %w", err)
+	}
+	return l, nil
+}
+
+// listenDTLSv4 is piondtlsv4.ListenAddr with a dtlsUnicastConn as the socket.
+func listenDTLSv4(network string, laddr *net.UDPAddr, opts ...piondtlsv4.ServerOption) (net.Listener, error) {
+	udpConn, err := net.ListenUDP(network, laddr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := newDTLSUnicastConn(udpConn)
+	if err != nil {
+		_ = udpConn.Close()
+		return nil, err
+	}
+	l, err := piondtlsv4.Listen(conn, opts...)
+	if err != nil {
+		_ = udpConn.Close()
+		return nil, err
 	}
 	return l, nil
 }
@@ -120,6 +139,9 @@ func newNetDTLSv4Listener(network, addr string, dtlsOpts DTLSv4ServerOptions) (n
 // cfg accepts a DTLSv4ServerOptions value built with NewDTLSv4ServerOptions
 // (recommended, pion/dtls/v4), or the deprecated pion/dtls v3 configurations:
 // a *dtls.Config or a DTLSServerOptions value built with NewDTLSServerOptions.
+//
+// The listener drops datagrams sent to a multicast or broadcast address, where
+// the system tells the destination of a datagram.
 //
 // With pion/dtls v3, AcceptWithContext returns the error of an attempt that
 // the OnConnectionAttempt callback refused as a DTLSConnectionAttemptError.

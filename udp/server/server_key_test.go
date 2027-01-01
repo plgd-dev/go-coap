@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/broadcastaddrs"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
@@ -223,93 +224,6 @@ func TestConnWithConcreteLocalAddressRespondsFromItToMulticastRequest(t *testing
 	require.Equal(t, concrete.String(), from.String())
 }
 
-func TestBroadcastAddrs(t *testing.T) {
-	b := newBroadcastAddrs()
-	b.interfaceAddrs = func() ([]net.Addr, error) {
-		return []net.Addr{
-			&net.IPNet{IP: net.IPv4(192, 168, 1, 10).To4(), Mask: net.CIDRMask(25, 32)},
-			&net.IPNet{IP: net.IPv4(10, 0, 3, 4).To4(), Mask: net.CIDRMask(16, 32)},
-			&net.IPNet{IP: net.IPv4(198, 51, 100, 0).To4(), Mask: net.CIDRMask(31, 32)},
-			&net.IPNet{IP: net.IPv4(203, 0, 113, 7).To4(), Mask: net.CIDRMask(32, 32)},
-			&net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
-		}, nil
-	}
-	for _, ip := range []net.IP{
-		net.IPv4bcast,
-		net.IPv4(192, 168, 1, 127),
-		net.IPv4(192, 168, 1, 127).To4(),
-		net.IPv4(10, 0, 255, 255),
-	} {
-		require.True(t, b.isBroadcast(ip), ip)
-	}
-	for _, ip := range []net.IP{
-		net.IPv4(192, 168, 1, 10),
-		net.IPv4(192, 168, 1, 255),
-		net.IPv4(10, 0, 1, 255),
-		net.IPv4(198, 51, 100, 1),
-		net.IPv4(203, 0, 113, 7),
-		net.ParseIP("2001:db8::ffff:ffff:ffff:ffff"),
-	} {
-		require.False(t, b.isBroadcast(ip), ip)
-	}
-}
-
-func TestBroadcastAddrsRefresh(t *testing.T) {
-	b := newBroadcastAddrs()
-	var reads int
-	var readErr error
-	b.interfaceAddrs = func() ([]net.Addr, error) {
-		reads++
-		if readErr != nil {
-			return nil, readErr
-		}
-		return []net.Addr{&net.IPNet{IP: net.IPv4(192, 168, 1, 10).To4(), Mask: net.CIDRMask(24, 32)}}, nil
-	}
-	bcast := net.IPv4(192, 168, 1, 255)
-	require.True(t, b.isBroadcast(bcast))
-	require.True(t, b.isBroadcast(bcast))
-	require.Equal(t, 1, reads, "a fresh snapshot is not re-read")
-
-	stale := func() {
-		snap := *b.snapshot.Load()
-		snap.refreshed = snap.refreshed.Add(-broadcastAddrsRefreshInterval)
-		b.snapshot.Store(&snap)
-	}
-	// While another reader refreshes the stale snapshot, it is used as it is.
-	stale()
-	b.refreshing.Store(true)
-	require.True(t, b.isBroadcast(bcast))
-	require.Equal(t, 1, reads)
-	b.refreshing.Store(false)
-
-	// A failed read keeps the addresses read before.
-	readErr = errors.New("interfaces unavailable")
-	require.True(t, b.isBroadcast(bcast))
-	require.Equal(t, 2, reads)
-	require.False(t, b.refreshing.Load())
-	require.True(t, b.isBroadcast(bcast))
-	require.Equal(t, 2, reads, "a failed read is not retried before the interval")
-
-	// A failed first read does not replace the snapshot of a concurrent one that succeeded.
-	b = newBroadcastAddrs()
-	b.interfaceAddrs = func() ([]net.Addr, error) {
-		// The concurrent first read succeeds while this one is failing.
-		b.snapshot.Store(&broadcastAddrsSnapshot{
-			addrs:     map[[net.IPv4len]byte]struct{}{[net.IPv4len]byte(bcast.To4()): {}},
-			refreshed: time.Now(),
-		})
-		return nil, readErr
-	}
-	require.True(t, b.isBroadcast(bcast))
-	require.True(t, b.isBroadcast(bcast))
-
-	// Without any snapshot, a failed read classifies nothing but the limited broadcast address.
-	b = newBroadcastAddrs()
-	b.interfaceAddrs = func() ([]net.Addr, error) { return nil, readErr }
-	require.False(t, b.isBroadcast(bcast))
-	require.True(t, b.isBroadcast(net.IPv4bcast))
-}
-
 func TestGetConnClosesOnlyItsOwnExpiredConnForConcreteLocalAddress(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
 	require.NoError(t, err)
@@ -385,9 +299,9 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 	defer l.Close()
 	s := New()
 	defer s.Stop()
-	s.broadcastAddrs.interfaceAddrs = func() ([]net.Addr, error) {
+	s.broadcastAddrs = broadcastaddrs.New(func() ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.CIDRMask(8, 32)}}, nil
-	}
+	})
 
 	for _, dst := range []net.IP{net.IPv4(127, 255, 255, 255).To4(), net.IPv4(127, 255, 255, 255), net.IPv4bcast} {
 		cm := &coapNet.ControlMessage{Dst: dst}

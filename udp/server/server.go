@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/broadcastaddrs"
 	"github.com/plgd-dev/go-coap/v3/internal/closeonce"
 	"github.com/plgd-dev/go-coap/v3/internal/connlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
@@ -82,7 +83,7 @@ type Server struct {
 	// heldSeed keys the hashes by which holdForInit tells a retransmission of
 	// a held confirmable datagram from another datagram with its message ID.
 	heldSeed       maphash.Seed
-	broadcastAddrs *broadcastAddrs
+	broadcastAddrs *broadcastaddrs.Addrs
 	// openPeers and closingPeers count, per remote endpoint (endpointKeyOn),
 	// the connections whose close has not started yet and those whose close
 	// (waiting for active handlers, then OnClose callbacks) is still running,
@@ -209,7 +210,7 @@ func New(opt ...Option) *Server {
 		wildcardLocalKeys:      make(map[*client.Conn]string),
 		initializing:           make(map[*client.Conn]*connInit),
 		heldSeed:               maphash.MakeSeed(),
-		broadcastAddrs:         newBroadcastAddrs(),
+		broadcastAddrs:         broadcastaddrs.New(net.InterfaceAddrs),
 		openPeers:              make(map[string]int),
 		closingPeers:           make(map[string]int),
 		openHosts:              make(map[string]int),
@@ -495,7 +496,7 @@ func (s *Server) resolvePacketLocalAddr(l *coapNet.UDPConn, cm *coapNet.ControlM
 	// Like a multicast destination, a broadcast one addresses a group (RFC
 	// 7252 section 8): it is marked, so the conn neither replies from it nor
 	// remembers it as its local address.
-	if cm != nil && s.broadcastAddrs.isBroadcast(cm.Dst) {
+	if cm != nil && s.broadcastAddrs.IsBroadcast(cm.Dst) {
 		cm.Group = true
 	}
 	// A group destination does not identify a local address: keep the wildcard
