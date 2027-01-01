@@ -4829,7 +4829,8 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 		b.sendServiceUnavailableRetryAfter(w, r.token, receivedBlockRetryAfter)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))
-	case errors.Is(err, errBlockOutOfRange):
+	case errors.Is(err, errReservedSZX), errors.Is(err, errBlockOutOfRange):
+		// SZX 7 is reserved on datagram transports (RFC 7959 section 2.2).
 		// E.g. a GET continuation whose transfer is gone regenerates a
 		// representation that ends before the block it asks for.
 		b.sendErrorCode(w, r.token, codes.BadRequest)
@@ -4848,12 +4849,34 @@ func handleBlock2Request[C Client](w *responsewriter.ResponseWriter[C], r *pool.
 	return startBlock
 }
 
+var errReservedSZX = errors.New("reserved SZX")
+
+func reservedDatagramSZX(r *pool.Message, maxSZX SZX) bool {
+	if maxSZX >= SZXBERT {
+		return false
+	}
+	for _, blockType := range []message.OptionID{message.Block1, message.Block2} {
+		block, err := r.GetOptionUint32(blockType)
+		if err != nil {
+			continue
+		}
+		szx, _, _, err := DecodeBlockOption(block)
+		if err == nil && szx == SZXBERT {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *BlockWise[C]) handleReceivedMessage(
 	w *responsewriter.ResponseWriter[C],
 	r *pool.Message,
 	received receivedMessageSnapshot,
 	ctx incomingMessageContext[C],
 ) (bool, error) {
+	if !codes.IsResponseClassCode(received.code) && reservedDatagramSZX(r, ctx.maxSZX) {
+		return false, errReservedSZX
+	}
 	startSendingMessageBlock, err := EncodeBlockOption(ctx.maxSZX, 0, true)
 	if err != nil {
 		return false, fmt.Errorf("cannot encode start sending message block option(%v,%v,%v): %w", ctx.maxSZX, 0, true, err)
