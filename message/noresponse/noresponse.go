@@ -4,49 +4,34 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 )
 
-var (
-	resp2XXCodes       = []codes.Code{codes.Created, codes.Deleted, codes.Valid, codes.Changed, codes.Content}
-	resp4XXCodes       = []codes.Code{codes.BadRequest, codes.Unauthorized, codes.BadOption, codes.Forbidden, codes.NotFound, codes.MethodNotAllowed, codes.NotAcceptable, codes.PreconditionFailed, codes.RequestEntityTooLarge, codes.UnsupportedMediaType}
-	resp5XXCodes       = []codes.Code{codes.InternalServerError, codes.NotImplemented, codes.BadGateway, codes.ServiceUnavailable, codes.GatewayTimeout, codes.ProxyingNotSupported}
-	noResponseValueMap = map[uint32][]codes.Code{
-		2:  resp2XXCodes,
-		8:  resp4XXCodes,
-		16: resp5XXCodes,
+// suppressedClassBit returns the No-Response bit that covers the class of
+// code. A client suppresses the responses of class n.xx with the value
+// 2**(n-1) (RFC 7967, Section 2.1), so the bit follows from the class, the
+// upper three bits of the code (RFC 7252, Section 3). It reports false for a
+// code that is not a response, such as the Empty code of an Acknowledgement,
+// which No-Response does not suppress.
+func suppressedClassBit(code codes.Code) (uint32, bool) {
+	if !codes.IsResponseClassCode(code) {
+		return 0, false
 	}
-)
-
-func isSet(n uint32, pos uint32) bool {
-	val := n & (1 << pos)
-	return (val > 0)
-}
-
-func decodeNoResponseOption(v uint32) []codes.Code {
-	var codes []codes.Code
-	if v == 0 {
-		// No suppresed code
-		return codes
-	}
-
-	var i uint32
-	// Max bit value:4; ref:table_2_rfc7967
-	for i = 0; i <= 4; i++ {
-		if isSet(v, i) {
-			index := uint32(1 << i)
-			codes = append(codes, noResponseValueMap[index]...)
-		}
-	}
-	return codes
+	class := uint32(code) >> 5
+	return 1 << (class - 1), true
 }
 
 // IsNoResponseCode validates response code against NoResponse option from request.
 // https://www.rfc-editor.org/rfc/rfc7967.txt
+//
+// The client expresses disinterest in whole response classes, so the class of
+// code decides, not the individual code: a server sends back the responses of
+// the classes the client has not suppressed, whichever code of such a class it
+// answers with.
 func IsNoResponseCode(code codes.Code, noRespValue uint32) error {
-	suppressedCodes := decodeNoResponseOption(noRespValue)
-
-	for _, suppressedCode := range suppressedCodes {
-		if suppressedCode == code {
-			return ErrMessageNotInterested
-		}
+	bit, isResponse := suppressedClassBit(code)
+	if !isResponse {
+		return nil
+	}
+	if noRespValue&bit != 0 {
+		return ErrMessageNotInterested
 	}
 	return nil
 }
