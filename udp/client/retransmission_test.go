@@ -736,7 +736,7 @@ func TestInactivityDeferralIgnoresCheckTime(t *testing.T) {
 	require.Equal(t, 1, monitor.checks)
 }
 
-// Retransmissions run only at expiration checks, so each step of the back-off
+// When retransmissions run only at expiration checks, each step of the back-off
 // can be late by up to one check interval and an exchange can outlast
 // MAX_TRANSMIT_WAIT. The inactivity check stays deferred until the exchange
 // ends by its own expiration.

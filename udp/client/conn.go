@@ -311,7 +311,12 @@ type midElement struct {
 	retransmitMu       sync.Mutex
 	retransmitting     bool
 	retransmitFailures uint32
-	waitForAcknowledge chan error
+	// retransmitTimer runs the check of the message when its ACK timeout ends;
+	// retransmitTimerStopped is set once the exchange has ended. Both are
+	// guarded by retransmitMu.
+	retransmitTimer        *time.Timer
+	retransmitTimerStopped bool
+	waitForAcknowledge     chan error
 
 	private struct {
 		sync.Mutex
@@ -507,6 +512,44 @@ func (m *midElement) MarkRetransmissionFailed(maxRetransmit uint32) bool {
 	m.retransmitting = false
 	m.retransmitMu.Unlock()
 	return exhausted
+}
+
+// startRetransmitTimer calls check once the ACK timeout that starts now has
+// ended, unless the exchange has ended. Without a positive ACK timeout there is
+// nothing to wait for, and the message is left to the periodic expiration
+// checks, which space its retransmissions.
+func (m *midElement) startRetransmitTimer(check func()) {
+	m.retransmitMu.Lock()
+	defer m.retransmitMu.Unlock()
+	if m.retransmitTimerStopped || m.acknowledgeTimeout <= 0 {
+		return
+	}
+	delay := retransmissionDelay(m.acknowledgeTimeout, m.retransmit.Load())
+	if delay < math.MaxInt64 {
+		// The timeout has ended only after delay, not at it (see Retransmit).
+		delay++
+	}
+	if m.retransmitTimer == nil {
+		m.retransmitTimer = time.AfterFunc(delay, check)
+		return
+	}
+	m.retransmitTimer.Reset(delay)
+}
+
+// stopRetransmitTimer stops the timer for good: the exchange has ended.
+func (m *midElement) stopRetransmitTimer() {
+	m.retransmitMu.Lock()
+	defer m.retransmitMu.Unlock()
+	m.retransmitTimerStopped = true
+	if m.retransmitTimer != nil {
+		m.retransmitTimer.Stop()
+	}
+}
+
+func (m *midElement) isRetransmitTimerStopped() bool {
+	m.retransmitMu.Lock()
+	defer m.retransmitMu.Unlock()
+	return m.retransmitTimerStopped
 }
 
 func retransmissionDelay(acknowledgeTimeout time.Duration, retransmit uint32) time.Duration {
@@ -876,6 +919,7 @@ func NewConnWithOpts(session Session, cfg *Config, opts ...Option) *Conn {
 	}
 	cc.AddOnClose(func() {
 		cc.closeQBlocks()
+		cc.stopRetransmitTimers()
 	})
 	return cc
 }
@@ -1651,7 +1695,11 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 	firstWriteEnded := func() {}
 	if element != nil {
 		element.setCleanup(closeFn)
-		firstWriteEnded = func() { element.firstTransmissionWritten(time.Now()) }
+		messageID := req.MessageID()
+		firstWriteEnded = func() {
+			element.firstTransmissionWritten(time.Now())
+			cc.scheduleRetransmission(messageID, element)
+		}
 	}
 	return closeFn, firstWriteEnded, nil
 }
@@ -2115,6 +2163,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		removeMidHandler()
 		return nil, fmt.Errorf(errFmtWriteRequest, err)
 	}
+	cc.scheduleRetransmission(mid, element)
 	return removeMidHandler, nil
 }
 
@@ -3831,6 +3880,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
+		elem.stopRetransmitTimer()
 		cc.acknowledgeMidElement(elem, r, elem.carriesTokenOf(r))
 		// we just confirmed that message was processed for cc.writeMessage
 		// the body of the message is need to be processed by the loopOverReceivedMessageQueue goroutine
@@ -4770,6 +4820,29 @@ func (cc *Conn) checkMidHandlerInPass(clock expirationClock, maxRetransmit uint3
 	cc.retransmitMidHandler(clock, key, maxRetransmit, value)
 }
 
+// scheduleRetransmission checks value when the ACK timeout of the transmission
+// that was just written ends (RFC 7252 §4.2), to retransmit it or, after its
+// last retransmission, to end its exchange. The periodic expiration checks run
+// the same check but only every few seconds; whichever comes first handles the
+// timeout, as Retransmit lets one of them through.
+func (cc *Conn) scheduleRetransmission(key int32, value *midElement) {
+	value.startRetransmitTimer(func() {
+		if value.isRetransmitTimerStopped() || cc.Context().Err() != nil {
+			return
+		}
+		cc.checkMidHandlerContainer(time.Now(), cc.transmission.maxRetransmit.Load(), key, value)
+	})
+}
+
+// stopRetransmitTimers stops the timers of the messages still outstanding when
+// the connection ends, so that they do not keep it in memory.
+func (cc *Conn) stopRetransmitTimers() {
+	cc.midHandlerContainer.Range(func(_ int32, value *midElement) bool {
+		value.stopRetransmitTimer()
+		return true
+	})
+}
+
 // retransmitMidHandler retransmits value's message in the expiration pass of
 // clock. The next timeout counts from the end of the write, on the clock of
 // the pass: the time given to the pass plus the time spent in it up to the
@@ -4791,6 +4864,7 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 	sentAt := clock.current()
 	if err == nil {
 		value.MarkRetransmitted(sentAt)
+		cc.scheduleRetransmission(key, value)
 		return
 	}
 	if notSent := new(requestnotsent.Error); writecontext.CancelRequested(msg.Context()) != nil &&
@@ -4806,9 +4880,12 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 		// MAX_RETRANSMIT with exponential back-off instead of a retry on
 		// every check.
 		value.MarkRetransmitted(sentAt)
+		cc.scheduleRetransmission(key, value)
 		cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 		return
 	}
+	// The timeout has already ended, so the timer is not started again: the
+	// next periodic check retries the write.
 	if value.MarkRetransmissionFailed(maxRetransmit) {
 		// These write failures never reached the peer, so they are not
 		// reported as ErrMessageNotAcknowledged; a lost datagram is handled
@@ -4862,6 +4939,9 @@ func (cc *Conn) removeMidHandlerIfCurrent(key int32, value *midElement) bool {
 		}
 		return current, !loaded
 	})
+	if removed {
+		value.stopRetransmitTimer()
+	}
 	return removed
 }
 
