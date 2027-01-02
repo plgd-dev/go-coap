@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -1246,5 +1247,160 @@ func TestProcessorRequiresSelectorForMultipleOutgoingContexts(t *testing.T) {
 	}
 	if _, _, err := processor.ProtectRequest(message.Message{Code: codes.GET}); !errors.Is(err, ErrAmbiguousContext) {
 		t.Fatalf("ProtectRequest error = %v, want ErrAmbiguousContext", err)
+	}
+}
+
+// A message does not copy the contexts of the processor, except for the one copy
+// that a selector gets.
+func TestProcessorAllocationsPerMessage(t *testing.T) {
+	const count = 10000
+	contexts := make([]*Context, count)
+	for i := range contexts {
+		context, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			MasterSecret:                 []byte("shared master secret"),
+			SenderID:                     []byte{0x10},
+			RecipientID:                  []byte{0x20},
+			IDContext:                    fmt.Append(nil, i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		contexts[i] = context
+	}
+	processor, err := NewProcessor(ProcessorConfig{
+		Contexts: contexts,
+		OutgoingContextSelector: func(message.Message, []*Context) (*Context, error) {
+			return contexts[count-1], nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without an ID Context it matches all of them.
+	incoming, _, err := newTestContext(t, []byte{0x20}, []byte{0x10}).ProtectRequest(message.Message{Code: codes.GET})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const copySize = count * 8
+	for _, tt := range []struct {
+		name string
+		run  func() error
+		max  uint64
+	}{
+		{name: "incoming request", max: copySize / 2, run: func() error {
+			if _, _, _, err := processor.ProcessIncomingRequest(incoming); !errors.Is(err, ErrAmbiguousContext) {
+				return fmt.Errorf("ProcessIncomingRequest error = %w, want ErrAmbiguousContext", err)
+			}
+			return nil
+		}},
+		{name: "limits", max: copySize / 2, run: func() error {
+			processor.MaxRequestOverhead(1, false)
+			return processor.ValidateQBlock2ObserveWindow(1)
+		}},
+		{name: "outgoing request", max: copySize * 3 / 2, run: func() error {
+			_, _, err := processor.ProtectRequest(message.Message{Code: codes.GET})
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Other goroutines may allocate too, so the best round counts.
+			allocated := ^uint64(0)
+			for range 16 {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				if err := tt.run(); err != nil {
+					t.Fatal(err)
+				}
+				runtime.ReadMemStats(&after)
+				allocated = min(allocated, after.TotalAlloc-before.TotalAlloc)
+			}
+			if allocated > tt.max {
+				t.Fatalf("allocated %d bytes, want at most %d", allocated, tt.max)
+			}
+		})
+	}
+}
+
+// What the processor derives from its contexts follows their changes.
+func TestProcessorLimitsFollowContextChanges(t *testing.T) {
+	newContext := func(id byte, idContext []byte, window uint64) *Context {
+		context, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			MasterSecret:                 []byte("shared master secret"),
+			SenderID:                     []byte{0x10, id},
+			RecipientID:                  []byte{0x20, id},
+			IDContext:                    idContext,
+			QBlock2ObserveWindowSize:     window,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return context
+	}
+	kept := newContext(1, nil, 128)
+	changing := newContext(2, []byte("context"), 64)
+	processor, err := NewProcessor(ProcessorConfig{Contexts: []*Context{kept}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantOverhead uint32, wantWindow uint64) {
+		t.Helper()
+		if got := processor.MaxRequestOverhead(1, true); got != wantOverhead {
+			t.Fatalf("MaxRequestOverhead = %d, want %d", got, wantOverhead)
+		}
+		if err := processor.ValidateQBlock2ObserveWindow(wantWindow); err != nil {
+			t.Fatalf("ValidateQBlock2ObserveWindow(%d) error = %v", wantWindow, err)
+		}
+		if err := processor.ValidateQBlock2ObserveWindow(wantWindow + 1); !errors.Is(err, ErrInvalidContext) {
+			t.Fatalf("ValidateQBlock2ObserveWindow(%d) error = %v, want ErrInvalidContext", wantWindow+1, err)
+		}
+	}
+	// Marker and header 3, flags and Partial IV 6, Sender ID 2, code 1, tag 8,
+	// Observe 5, and 2 for the option.
+	const overhead = 3 + 6 + 2 + 1 + 8 + 5 + 2
+	check(overhead, 128)
+	if err := processor.AddContext(changing); err != nil {
+		t.Fatal(err)
+	}
+	check(overhead+1+uint32(len("context")), 64)
+	if err := processor.RemoveContext(changing.RecipientID(), []byte("context")); err != nil {
+		t.Fatal(err)
+	}
+	check(overhead, 128)
+}
+
+// A request goes on with the contexts it was selected from: one removed
+// meanwhile may protect it, one added meanwhile may not.
+func TestProcessorOutgoingSelectorDuringContextChange(t *testing.T) {
+	stays := newTestContext(t, []byte{0x10}, []byte{0x20})
+	removed := newTestContext(t, []byte{0x11}, []byte{0x21})
+	added := newTestContext(t, []byte{0x12}, []byte{0x22})
+	for _, tt := range []struct {
+		name     string
+		change   func(*Processor) error
+		selected *Context
+		want     error
+	}{
+		{name: "removed", selected: removed, change: func(p *Processor) error { return p.RemoveContext(removed.RecipientID(), nil) }},
+		{name: "added", selected: added, change: func(p *Processor) error { return p.AddContext(added) }, want: ErrNoSecurityContext},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var processor *Processor
+			processor, err := NewProcessor(ProcessorConfig{
+				Contexts: []*Context{stays, removed},
+				OutgoingContextSelector: func(message.Message, []*Context) (*Context, error) {
+					return tt.selected, tt.change(processor)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := processor.ProtectRequest(message.Message{Code: codes.GET}); !errors.Is(err, tt.want) {
+				t.Fatalf("ProtectRequest error = %v, want %v", err, tt.want)
+			}
+		})
 	}
 }
