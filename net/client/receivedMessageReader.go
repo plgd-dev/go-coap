@@ -264,13 +264,11 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			// the active handler or a loop that will not start one.
 			r.private.activeHandlers.Add(1)
 			r.dequeued()
-			select {
-			case <-r.private.stopping:
+			if r.dispatchEnded() {
 				r.private.activeHandlers.Add(-1)
 				r.cc.ReleaseMessage(req)
 				r.finished()
-				return
-			default:
+				continue
 			}
 			// This signalizes that the loop is not reading messages.
 			readingMessages.Store(false)
@@ -308,6 +306,21 @@ func (r *ReceivedMessageReader[C]) HandlerLimitReached() bool {
 	defer r.private.mutex.Unlock()
 	// One of the loops is the current one.
 	return r.liveLoops > maxReplacedLoops+r.maxWaitingHandOffs
+}
+
+// dispatchEnded reports whether a message taken from the queue must be released
+// instead of processed: dispatch has stopped, or the context of the client has
+// ended. A closing connection ends its context first and stops dispatch later.
+// A request processed in between would get no response, and the peer would send
+// it again.
+func (r *ReceivedMessageReader[C]) dispatchEnded() bool {
+	select {
+	case <-r.private.stopping:
+		return true
+	default:
+	}
+	cc, ok := any(r.cc).(interface{ Context() context.Context })
+	return ok && cc.Context().Err() != nil
 }
 
 // processReceivedMessage runs the processor for req as an active handler. The

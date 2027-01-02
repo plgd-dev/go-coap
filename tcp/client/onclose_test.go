@@ -99,3 +99,31 @@ func TestOnCloseWaitsForHandlerOutsideReaderLoop(t *testing.T) {
 		t.Error("handler ran after the connection shut down")
 	})
 }
+
+// Once processing has stopped, a message is released without calling the
+// handler, unless it was hijacked: then it belongs to its owner.
+func TestProcessAfterStopKeepsHijackedMessage(t *testing.T) {
+	connection, peer := net.Pipe()
+	defer peer.Close()
+	cfg := DefaultConfig
+	cfg.MessagePool = pool.New(1, 0)
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.CloseSocket = true
+	cc := NewConnWithOpts(coapNet.NewConn(connection), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	cc.receivedMessageReader.StopAndWait()
+	handler := func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		t.Error("handler ran after processing stopped")
+	}
+
+	hijacked := cc.AcquireMessage(context.Background())
+	hijacked.SetCode(codes.GET)
+	hijacked.Hijack()
+	cc.ProcessReceivedMessageWithHandler(hijacked, handler)
+	require.Equal(t, codes.GET, hijacked.Code())
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetCode(codes.GET)
+	cc.ProcessReceivedMessageWithHandler(req, handler)
+	require.Equal(t, codes.Empty, req.Code(), "the message was not released")
+}

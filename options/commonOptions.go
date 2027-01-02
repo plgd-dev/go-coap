@@ -539,8 +539,9 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 // handler, unless a call of this function or another handler is still running,
 // as it may be waiting for it. So a handler may still run after Done is closed,
 // but none starts once OnClose callbacks have started. Messages not passed to
-// this function yet when processing stops are released without calling it.
-// Shutdown does not wait for other work that the function starts.
+// this function yet when the connection closes are released without calling it.
+// Shutdown does not wait for other work that the function starts. A hijacked
+// message is left to its owner, whether the handler is called or not.
 //
 // The handler passed to the function is valid only for the message passed with
 // it: do not keep it for another message.

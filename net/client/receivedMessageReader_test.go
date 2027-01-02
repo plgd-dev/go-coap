@@ -1035,3 +1035,42 @@ func TestReceivedMessageReaderHandlerLimitAfterGoexit(t *testing.T) {
 	reader.StopAndWait()
 	close(cc.done)
 }
+
+type contextTestClient struct {
+	*receivedMessageReaderTestClient
+	ctx context.Context
+}
+
+func (c contextTestClient) Context() context.Context {
+	return c.ctx
+}
+
+// A closing connection ends its context before Done is closed and dispatch is
+// stopped. The messages queued by then are released and not processed.
+func TestReceivedMessageReaderReleasesQueueAfterContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cc := contextTestClient{newReceivedMessageReaderTestClient(), ctx}
+	reader := NewReceivedMessageReader(cc, 2)
+	defer reader.StopAndWait()
+	require.True(t, reader.Push(ctx, new(pool.Message)))
+	<-cc.started
+	queued := []*pool.Message{new(pool.Message), new(pool.Message)}
+	for _, req := range queued {
+		require.True(t, reader.Push(ctx, req))
+	}
+
+	cancel()
+	close(cc.resume)
+	for _, req := range queued {
+		select {
+		case released := <-cc.released:
+			require.Same(t, req, released)
+		case <-cc.started:
+			require.FailNow(t, "a queued message was processed after the context ended")
+		case <-time.After(time.Second):
+			require.FailNow(t, "a queued message was not released")
+		}
+	}
+	require.Eventually(t, reader.Idle, time.Second, time.Millisecond)
+}
