@@ -7484,6 +7484,11 @@ func receivedMessageSendingKey(exchangeKey, sendingKey blockwiseKey) blockwiseKe
 	return sendingKey
 }
 
+// newReassemblyBuffer returns an empty body for a transfer to append blocks to.
+func newReassemblyBuffer() *memfile.File {
+	return memfile.New(make([]byte, 0, 1024))
+}
+
 // getOrCreateReceivedMessageGuard returns the transfer that r, with block,
 // continues, or starts one with r. block.sending is the entry that the started
 // transfer belongs to, or nil (see sendingOfBlock): it is removed when the
@@ -7502,7 +7507,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, block re
 	msg.ResetOptionsTo(r.Options())
 	msg.SetToken(r.Token())
 	msg.SetSequence(r.Sequence())
-	msg.SetBody(memfile.New(make([]byte, 0, 1024)))
+	msg.SetBody(newReassemblyBuffer())
 	msg.SetCode(r.Code())
 	// The reassembled message starts with the metadata of its first block.
 	// A reassembled response keeps it, except for the type, which it takes
@@ -9129,7 +9134,8 @@ func (b *BlockWise[C]) checkBlock2Representation(r *pool.Message, mg *messageGua
 	sameCode := r.Code() == cached.Code()
 	sameETag := oscore || (has == cachedHas && bytes.Equal(etag, cachedETag))
 	if block.num == 0 {
-		return b.acceptBlock2Block0(r, mg, block, sameCode && sameETag)
+		b.acceptBlock2Block0(r, mg, block, sameCode && sameETag)
+		return nil
 	}
 	if !sameCode {
 		return fmt.Errorf("%w: response code changed from %v to %v", ErrBlock2ETagMismatch, cached.Code(), r.Code())
@@ -9143,21 +9149,22 @@ func (b *BlockWise[C]) checkBlock2Representation(r *pool.Message, mg *messageGua
 	if !isRestartableBlock2Request(sentRequest) || mg.representationRestarts >= maxBlock2RepresentationRestarts {
 		return fmt.Errorf("%w: ETag changed", ErrBlock2ETagMismatch)
 	}
-	return b.restartBlock2Transfer(r, mg, block)
+	b.restartBlock2Transfer(r, mg, block)
+	return nil
 }
 
 // acceptBlock2Block0 takes block 0 r into the transfer in mg. Block 0 defines
 // the representation: one that is not the same, by its response code or its
 // ETag, also in the presence of the ETag, replaces the transfer, and the block
 // 0 the transfer restarted for gives it its options.
-func (b *BlockWise[C]) acceptBlock2Block0(r *pool.Message, mg *messageGuard, block receivedBlock, same bool) error {
+func (b *BlockWise[C]) acceptBlock2Block0(r *pool.Message, mg *messageGuard, block receivedBlock, same bool) {
 	if !same {
-		return b.replaceBlock2Representation(r, mg, block)
+		b.replaceBlock2Representation(r, mg, block)
+		return
 	}
 	if mg.awaitingBlock0 {
 		adoptBlock0Options(r, mg)
 	}
-	return nil
 }
 
 // checkBlock2Protection checks that block is protected like the blocks of the
@@ -9190,33 +9197,24 @@ func adoptBlock0Options(r *pool.Message, mg *messageGuard) {
 	mg.awaitingBlock0 = false
 }
 
-// truncateBlock2Transfer drops the blocks mg holds.
-func (b *BlockWise[C]) truncateBlock2Transfer(mg *messageGuard, block receivedBlock) error {
-	payloadFile, ok := mg.Body().(*memfile.File)
-	if !ok {
-		return fmt.Errorf("invalid body type(%T) stored in receivingMessagesCache", mg.Body())
-	}
-	if err := payloadFile.Truncate(0); err != nil {
-		return fmt.Errorf("cannot truncate cached response: %w", err)
-	}
+// dropBlock2Blocks drops the blocks mg holds together with their buffer, which
+// may be much larger than the new representation needs.
+func (b *BlockWise[C]) dropBlock2Blocks(mg *messageGuard, block receivedBlock) {
+	mg.SetBody(newReassemblyBuffer())
 	b.setReceived(block.exchangeKey, mg, 0)
 	mg.requests.restart()
-	return nil
 }
 
 // replaceBlock2Representation makes block 0 r, whose representation is not
 // that of the blocks mg holds, start the transfer anew. It does not count as
 // a restart: it costs the client no request it would not send anyway.
-func (b *BlockWise[C]) replaceBlock2Representation(r *pool.Message, mg *messageGuard, block receivedBlock) error {
-	if err := b.truncateBlock2Transfer(mg, block); err != nil {
-		return err
-	}
+func (b *BlockWise[C]) replaceBlock2Representation(r *pool.Message, mg *messageGuard, block receivedBlock) {
+	b.dropBlock2Blocks(mg, block)
 	mg.SetCode(r.Code())
 	adoptBlock0Options(r, mg)
 	if b.debug != nil {
 		b.debugf("blockwise: representation changed, replace block2 transfer token=%x", block.token)
 	}
-	return nil
 }
 
 // restartBlock2Transfer drops the blocks mg holds of a representation that
@@ -9225,10 +9223,8 @@ func (b *BlockWise[C]) replaceBlock2Representation(r *pool.Message, mg *messageG
 // at once and the other options of the new representation from its block 0
 // (see adoptBlock0Options). At most maxBlock2RepresentationRestarts restarts
 // are made per transfer.
-func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, block receivedBlock) error {
-	if err := b.truncateBlock2Transfer(mg, block); err != nil {
-		return err
-	}
+func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, block receivedBlock) {
+	b.dropBlock2Blocks(mg, block)
 	mg.representationRestarts++
 	etag, _ := block2ETag(r)
 	mg.Remove(message.ETag)
@@ -9237,7 +9233,6 @@ func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, 
 	if b.debug != nil {
 		b.debugf("blockwise: representation changed, restart block2 transfer num=%d token=%x", block.num, block.token)
 	}
-	return nil
 }
 
 // rejectBlock2Transfer ends the wait, with err, of the Do whose request the

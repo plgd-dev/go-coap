@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsnet/golib/memfile"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -153,6 +154,47 @@ func TestBlock2ResponseRestartTakesBlock0OfNewRepresentation(t *testing.T) {
 	maxAge, err := options.GetUint32(message.MaxAge)
 	require.NoError(t, err)
 	require.Equal(t, uint32(60), maxAge)
+}
+
+// A representation that replaces a longer one does not keep the buffer of the
+// longer one.
+func TestBlock2ResponseNewRepresentationFreesBuffer(t *testing.T) {
+	block := make([]byte, 16)
+	for _, tt := range []struct {
+		name string
+		num  int64 // the first block of the new representation
+	}{
+		{name: "replaced by block 0", num: 0},
+		{name: "restarted by a later block", num: 256},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+			etag := []byte("version1")
+			s.etag = func(int64) []byte { return etag }
+			transferBody := func() []byte {
+				msg := s.cc.AcquireMessage(t.Context())
+				defer s.cc.ReleaseMessage(msg)
+				msg.SetCode(s.code)
+				msg.SetToken(s.token)
+				key, err := getMessageExchangeKey(msg, nil)
+				require.NoError(t, err)
+				transfer := s.bw.receivingMessagesCache.Load(key)
+				require.NotNil(t, transfer)
+				body, ok := transfer.Data().Body().(*memfile.File)
+				require.True(t, ok)
+				return body.Bytes()
+			}
+			for num := range int64(256) {
+				s.handle(t.Context(), num, true, bytes.NewReader(block), 0)
+			}
+			require.Len(t, transferBody(), 4096)
+
+			etag = []byte("version2")
+			s.handle(t.Context(), tt.num, true, bytes.NewReader(block), 0)
+			require.Empty(t, s.errs)
+			require.LessOrEqual(t, cap(transferBody()), 1024)
+		})
+	}
 }
 
 // Block 0 replacements do not count as restarts.

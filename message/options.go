@@ -559,6 +559,16 @@ func (options Options) findPosition(id OptionID) (minIdx int, maxIdx int) {
 	return minIdx, maxIdx
 }
 
+// clearFreed zeroes the elements of options after those that updated keeps in
+// the same array, so that the array does not keep the values of removed options
+// alive. It returns updated.
+func clearFreed(options, updated Options) Options {
+	if len(updated) < len(options) {
+		clear(options[len(updated):])
+	}
+	return updated
+}
+
 // Set replaces/stores option at options.
 //
 // Returns modified options.
@@ -566,8 +576,8 @@ func (options Options) Set(opt Option) Options {
 	idxPre, idxPost := options.findPosition(opt.ID)
 	if idxPre == -1 && idxPost == -1 {
 		// append
-		options = append(options[:0], opt)
-		return options
+		clear(options)
+		return append(options[:0], opt)
 	}
 	var insertPosition int
 	var updateTo int
@@ -613,9 +623,7 @@ func (options Options) Set(opt Option) Options {
 		}
 	}
 	options[insertPosition] = opt
-	options = options[:updateIdx]
-
-	return options
+	return clearFreed(options, options[:updateIdx])
 }
 
 // Add appends option to options.
@@ -642,15 +650,7 @@ func (options Options) Remove(id OptionID) Options {
 	if err != nil {
 		return options
 	}
-	updateIdx := idxPre
-	for i := idxPost; i < len(options); i++ {
-		options[updateIdx] = options[i]
-		updateIdx++
-	}
-	length := len(options) - (idxPost - idxPre)
-	options = options[:length]
-
-	return options
+	return slices.Delete(options, idxPre, idxPost)
 }
 
 // Marshal marshals options to buf.
@@ -793,7 +793,8 @@ func (options Options) ResetOptionsTo(buf []byte, in Options) (Options, int, err
 		})
 		buf = buf[len(o.Value):]
 	}
-	return opts, used, nil
+	// Only now: in may be a part of options.
+	return clearFreed(options, opts), used, nil
 }
 
 // Clone create duplicates of options.
