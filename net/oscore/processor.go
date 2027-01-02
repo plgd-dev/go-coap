@@ -57,7 +57,8 @@ func ProtectReplayRecoveryResponse(err error, response message.Message) (message
 }
 
 // ProtectReplayRecoveryResponseForPeer applies the replay-recovery challenge
-// budget independently to the supplied peer identity.
+// budget independently to the supplied peer identity. A copy of a request that
+// was challenged before gets the same challenge again and is not charged.
 func ProtectReplayRecoveryResponseForPeer(
 	err error,
 	response message.Message,
@@ -71,6 +72,15 @@ func ProtectReplayRecoveryResponseForPeer(
 		return message.Message{}, true, ErrInvalidContext
 	}
 	state := recoveryErr.exchange.responseState
+	repeated, ok, err := state.context.repeatedReplayRecoveryChallenge(state.requestPartialIV)
+	if err != nil {
+		return message.Message{}, true, err
+	}
+	if ok {
+		repeated.Type, repeated.MessageID = response.Type, response.MessageID
+		repeated.Token = append(message.Token(nil), state.requestToken...)
+		return repeated, true, nil
+	}
 	if err := state.context.allowReplayRecoveryChallengeForPeer(peer); err != nil {
 		return message.Message{}, true, err
 	}
@@ -86,7 +96,7 @@ func ProtectReplayRecoveryResponseForPeer(
 		return message.Message{}, true, fmt.Errorf("protect replay recovery response: %w", protectErr)
 	}
 	// Last, so that a request that gets no challenge can still be accepted.
-	if err := state.context.recordReplayRecoveryChallenge(state.requestPartialIV); err != nil {
+	if err := state.context.recordReplayRecoveryChallenge(state.requestPartialIV, protected); err != nil {
 		return message.Message{}, true, fmt.Errorf("record replay recovery challenge: %w", err)
 	}
 	return protected, true, nil

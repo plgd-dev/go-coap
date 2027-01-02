@@ -2257,6 +2257,121 @@ func TestOSCOREReplayRecoveryChallengeSurvivesOneFailure(t *testing.T) {
 	}
 }
 
+// forgettingCache keeps a stored response only while keeps is set.
+type forgettingCache struct {
+	MessageCache
+	keeps bool
+}
+
+func (c *forgettingCache) Store(key string, msg *pool.Message) error {
+	if !c.keeps {
+		return nil
+	}
+	return c.MessageCache.Store(key, msg)
+}
+
+func (c *forgettingCache) evict() { c.MessageCache = newMessageCache() }
+
+// A response cache may keep no response, or evict it. A retransmission of a
+// challenged request gets the same challenge also then, and takes nothing from the
+// budget. After the recovery only the cache has the challenge.
+func TestOSCOREReplayRecoveryChallengeIsRepeatedWithoutCache(t *testing.T) {
+	for _, evicts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("evicts=%v", evicts), func(t *testing.T) {
+			newContext := func(senderID, recipientID string, requireRecovery bool) *oscore.Context {
+				securityContext, err := oscore.NewContext(oscore.ContextConfig{
+					UnsafeVolatileSenderSequence: true,
+					AcceptReplayStateLoss:        !requireRecovery,
+					RequireEchoRecovery:          requireRecovery,
+					MasterSecret:                 []byte("repeated OSCORE replay-recovery challenge"),
+					SenderID:                     []byte(senderID),
+					RecipientID:                  []byte(recipientID),
+				})
+				require.NoError(t, err)
+				return securityContext
+			}
+			clientContext, serverContext := newContext("client", "server", false), newContext("server", "client", true)
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+			require.NoError(t, err)
+			cfg := DefaultConfig
+			cfg.OSCORE = processor
+			cfg.OSCOREErrorResponses = true
+			cache := &forgettingCache{MessageCache: newMessageCache(), keeps: evicts}
+			cc, session := newCustomCacheConn(t, &cfg, cache)
+			receive := func(typ message.Type, mid int32, options message.Options) (func(), oscore.Exchange) {
+				protected, exchange, errP := clientContext.ProtectRequest(message.Message{
+					Code: codes.GET, Token: message.Token{0x48}, Options: options,
+					Type: typ, MessageID: mid,
+				})
+				require.NoError(t, errP)
+				return func() {
+					request := cc.AcquireMessage(context.Background())
+					defer cc.ReleaseMessage(request)
+					request.SetMessage(protected)
+					_, errP := cc.processIncomingOSCORERequest(request, protected.Payload)
+					require.NoError(t, errP)
+				}, exchange
+			}
+			send, exchange := receive(message.Confirmable, 1, nil)
+
+			session.setWriteError(errors.New("write failed"))
+			send()
+			session.setWriteError(nil)
+			require.Zero(t, session.writtenCount())
+			if evicts {
+				send()
+				require.Equal(t, 1, session.writtenCount())
+				cache.keeps = false
+				cache.evict()
+			}
+			before := session.writtenCount()
+			var first, echo []byte
+			// More than the budget of a peer.
+			const copies = 20
+			for i := range copies {
+				send()
+				require.Equal(t, before+i+1, session.writtenCount())
+				response, errR := udpPoolMessageToOSCOREMessage(session.lastWritten())
+				require.NoError(t, errR)
+				require.Equal(t, message.Acknowledgement, response.Type)
+				require.EqualValues(t, 1, response.MessageID)
+				if i > 0 {
+					require.Equal(t, first, response.Payload, "another challenge")
+					continue
+				}
+				first = bytes.Clone(response.Payload)
+				plaintext, errR := clientContext.UnprotectResponse(response, exchange)
+				require.NoError(t, errR)
+				require.Equal(t, codes.Unauthorized, plaintext.Code)
+				echo, errR = plaintext.Options.GetBytes(message.Echo)
+				require.NoError(t, errR)
+			}
+
+			// A Non-confirmable request is not retransmitted: a copy is ignored.
+			sendNon, _ := receive(message.NonConfirmable, 3, nil)
+			sendNon()
+			before++
+			require.Equal(t, before+copies, session.writtenCount())
+			sendNon()
+			require.Equal(t, before+copies, session.writtenCount(), "a copy of a Non-confirmable request was answered")
+
+			// It is cached again when the cache keeps it.
+			cache.keeps = true
+			send()
+			recovery, _ := receive(message.Confirmable, 2, message.Options{{ID: message.Echo, Value: bytes.Clone(echo)}})
+			recovery()
+			send()
+			require.Equal(t, before+copies+2, session.writtenCount())
+			response, err := udpPoolMessageToOSCOREMessage(session.lastWritten())
+			require.NoError(t, err)
+			require.Equal(t, first, response.Payload)
+			cache.evict()
+			send()
+			require.Equal(t, before+copies+2, session.writtenCount(), "a request was answered after the recovery")
+		})
+	}
+}
+
 func TestDuplicateOSCOREProcessingErrorRetransmitsCachedResponse(t *testing.T) {
 	const mid = 0x4324
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{

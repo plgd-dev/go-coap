@@ -1234,7 +1234,9 @@ func (cc *Conn) refuseOSCORERequest(req *pool.Message, received *udpOSCOREMessag
 		return false, false, err
 	}
 	_, isEchoChallenge := oscore.ReplayRecoveryEcho(err)
-	processed = responseErr == nil && isEchoChallenge && req.Type() == message.Confirmable
+	// A copy of a challenged Non-confirmable request is ignored: it is not a
+	// retransmission.
+	processed = responseErr == nil && isEchoChallenge
 	cc.errors(fmt.Errorf("cannot process incoming OSCORE request: %w", err))
 	return processed, true, responseErr
 }
@@ -1359,8 +1361,8 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req *pool.Message, received re
 // sendReplayRecoveryResponse sends resp, the protected Echo challenge for req.
 // The replay window refuses req from now on, so one failure must not leave its
 // sender without the challenge: it is sent also when it cannot be cached, and
-// when only the write fails, no error is returned, as with a lost datagram: the
-// cached challenge answers a retransmission of req.
+// when only the write fails, no error is returned, as with a lost datagram: a
+// retransmission of req gets the challenge again (see retransmitOSCOREResponse).
 func (cc *Conn) sendReplayRecoveryResponse(req *pool.Message, received receipt, resp *pool.Message) error {
 	var cacheErr error
 	cached := false
@@ -1386,7 +1388,8 @@ func (cc *Conn) sendReplayRecoveryResponse(req *pool.Message, received receipt, 
 // answered with an Empty ACK is acknowledged again with an Empty ACK built anew
 // (RFC 7252 §4.5), and any other one is ignored; the handler is not invoked
 // again. The response to another request with its message ID, which OSCORE does
-// not protect, is never sent for it (see verifiedMessageID).
+// not protect, is never sent for it (see verifiedMessageID). A request that was
+// answered with an Echo challenge gets that again also without the cache.
 func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, cached udpOSCOREMessage) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
@@ -1406,6 +1409,10 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, cached udpOSCOREMess
 		ok = reply == cached.reply
 	}
 	if !ok || !cc.isOSCOREReplyCached(cached) {
+		if cached.sender == nil {
+			// Only a challenged request is recorded without a verified sender.
+			return cc.repeatReplayRecoveryChallenge(req, cached)
+		}
 		if !cached.acknowledged || req.Type() != message.Confirmable {
 			return nil
 		}
@@ -1420,6 +1427,22 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, cached udpOSCOREMess
 	}
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	return cc.session.WriteMessage(resp)
+}
+
+// repeatReplayRecoveryChallenge answers a copy of the challenged request cached
+// whose challenge is not in the response cache. The security context keeps the
+// challenge until the recovery. Afterwards it refuses the copy, which is ignored.
+func (cc *Conn) repeatReplayRecoveryChallenge(req *pool.Message, cached udpOSCOREMessage) error {
+	outer, err := udpPoolMessageToOSCOREMessage(req)
+	if err != nil {
+		return fmt.Errorf("read incoming request: %w", err)
+	}
+	_, _, _, err = cc.oscoreProcessor.ProcessIncomingRequest(outer) //nolint:dogsled // only the error is needed
+	if _, isEchoChallenge := oscore.ReplayRecoveryEcho(err); !isEchoChallenge {
+		return nil
+	}
+	_, err = cc.respondToOSCOREProcessingError(req, receipt{id: verifiedMessageID(req.MessageID()), arrival: cached.arrival}, err)
+	return err
 }
 
 // isOSCOREReplyCached reports whether the cache still holds the reply to

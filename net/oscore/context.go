@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sync"
 	"time"
 
 	"github.com/pion/dtls/v4/pkg/crypto/ccm"
+	"github.com/plgd-dev/go-coap/v3/message"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -172,6 +174,8 @@ type Context struct {
 	replayRecoveryWindow     time.Time
 	replayRecoveryCount      int
 	replayRecoveryPeers      map[string]*replayRecoveryPeerState
+	replayRecoveryNewest     uint64 // of the requests that needed a challenge
+	replayRecoveryChallenges map[uint64]message.Message
 	qBlock2ObserveWindowSize uint64
 	replayRecoveryNow        func() time.Time
 }
@@ -224,12 +228,46 @@ func (c *Context) allowReplayRecoveryChallengeForPeer(peer string) error {
 	return nil
 }
 
-// recordReplayRecoveryChallenge records the request with partialIV as used, as a
+// repeatedReplayRecoveryChallenge returns the challenge that was built before for
+// the request with partialIV, if there is one. Anyone can send copies of a
+// request, so they must not use up the budget of the peer or the sender sequence.
+// It returns ErrReplay for a request that is too old for the replay window, as no
+// challenge is kept for it and each copy would need a new one.
+func (c *Context) repeatedReplayRecoveryChallenge(partialIV []byte) (message.Message, bool, error) {
+	sequence, err := decodePartialIV(partialIV)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	c.replayRecoveryMu.Lock()
+	defer c.replayRecoveryMu.Unlock()
+	if !c.replayRecoveryPending {
+		return message.Message{}, false, nil
+	}
+	c.replayRecoveryNewest = max(c.replayRecoveryNewest, sequence)
+	tooOld := func(sequence uint64, _ message.Message) bool {
+		return c.replayRecoveryNewest-sequence >= uint64(c.replay.size)
+	}
+	maps.DeleteFunc(c.replayRecoveryChallenges, tooOld)
+	if tooOld(sequence, message.Message{}) {
+		return message.Message{}, false, ErrReplay
+	}
+	challenge, ok := c.replayRecoveryChallenges[sequence]
+	return cloneReplayRecoveryChallenge(challenge), ok, nil
+}
+
+func cloneReplayRecoveryChallenge(challenge message.Message) message.Message {
+	challenge.Options = CloneOptions(challenge.Options)
+	challenge.Payload = bytes.Clone(challenge.Payload)
+	return challenge
+}
+
+// recordReplayRecoveryChallenge records the request with partialIV as used, as
 // challenge is about to be sent for it: its sender sends it again as a new
 // request, so this one must not be accepted anymore. It returns ErrReplay, and
 // no challenge may be sent, if a copy of the request may have been accepted
-// after another request completed the recovery.
-func (c *Context) recordReplayRecoveryChallenge(partialIV []byte) error {
+// after another request completed the recovery. The challenge is kept for copies
+// of the request until then.
+func (c *Context) recordReplayRecoveryChallenge(partialIV []byte, challenge message.Message) error {
 	sequence, err := decodePartialIV(partialIV)
 	if err != nil {
 		return err
@@ -240,7 +278,13 @@ func (c *Context) recordReplayRecoveryChallenge(partialIV []byte) error {
 	if errors.Is(err, ErrReplay) && (c.replayRecoveryPending || sequence < c.replayRecoverySequence) {
 		// Nothing is accepted before the recovery, and nothing older than the
 		// request that completed it is accepted after it.
-		return nil
+		err = nil
+	}
+	if err == nil && c.replayRecoveryPending {
+		if c.replayRecoveryChallenges == nil {
+			c.replayRecoveryChallenges = make(map[uint64]message.Message)
+		}
+		c.replayRecoveryChallenges[sequence] = cloneReplayRecoveryChallenge(challenge)
 	}
 	return err
 }

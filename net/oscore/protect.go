@@ -530,6 +530,7 @@ func (c *Context) acceptRequestSequence(sequence uint64, verify, checkEcho func(
 	if err == nil {
 		c.replayRecoveryPending = false
 		c.replayRecoverySequence = sequence
+		c.replayRecoveryChallenges = nil
 	}
 	c.replayRecoveryMu.Unlock()
 	return err

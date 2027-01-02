@@ -688,7 +688,9 @@ conservatively, rejecting every sequence up to and including the recovery
 request, and newer requests that were answered with a challenge. A newer
 request that got no challenge, as the budget was used up, is not rejected by
 this and can still be accepted once. Challenges are random and specific to each `Context`, and a context
-limits challenge responses to eight per peer in a one-second window. After successful
+limits new challenge responses to eight per peer in a one-second window. A copy of a request
+that was challenged gets the same challenge again, which is not counted. A request that is
+too old for the replay window, compared to the newest one that needed a challenge, gets none. After successful
 recovery the Echo value may be reused on a fresh, authenticated request; normal
 Partial IV replay checks still reject a repeated request. This mode is mutually exclusive with
 `ReplayWindowStore`; after another restart, it must be enabled again if the

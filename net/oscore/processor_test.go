@@ -1,6 +1,7 @@
 package oscore
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
@@ -414,6 +415,83 @@ func TestEchoRecoveryChallengeWithConcurrentCopy(t *testing.T) {
 			t.Fatalf("copy error = %v, challenge error = %v, want exactly one ErrReplay", errC, challengeErr)
 		}
 	}
+}
+
+// Copies of a request get the challenge that was built for it, whatever their
+// outer fields are, and leave the budget to the other requests.
+func TestEchoRecoveryRepeatsChallenge(t *testing.T) {
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	request, exchange, err := r.client.ProtectRequest(message.Message{Code: codes.POST, Token: message.Token{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened message.Message
+	for i := range 2 * replayRecoveryChallengeLimit {
+		request.Token = message.Token{1, byte(i)}
+		challenge, _, errC := ProtectReplayRecoveryResponseForPeer(r.refuse(request),
+			message.Message{Type: message.NonConfirmable, MessageID: int32(i)}, "peer")
+		if errC != nil {
+			t.Fatalf("copy %d: %v", i, errC)
+		}
+		if challenge.Type != message.NonConfirmable || challenge.MessageID != int32(i) ||
+			!bytes.Equal(challenge.Token, request.Token) {
+			t.Fatalf("challenge of copy %d = %+v, want its message ID and token", i, challenge)
+		}
+		if i == 2*replayRecoveryChallengeLimit-1 {
+			challenge.Token = message.Token{1}
+			if opened, errC = r.client.UnprotectResponse(challenge, exchange); errC != nil {
+				t.Fatalf("challenge of the last copy: %v", errC)
+			}
+		}
+		// The caller may reuse the message it got.
+		challenge.Payload[0]++
+		challenge.Options[0].Value[0]++
+	}
+	if echo, errE := opened.Options.GetBytes(message.Echo); errE != nil || !bytes.Equal(echo, r.server.replayRecoveryEcho) {
+		t.Fatalf("Echo of the last copy = %x, error = %v, want %x", echo, errE, r.server.replayRecoveryEcho)
+	}
+	if used := r.server.senderSequence.next; used != 1 {
+		t.Fatalf("challenges used %d sender sequence numbers, want 1", used)
+	}
+	for range replayRecoveryChallengeLimit - 1 {
+		r.challenge(r.refuse(r.request(false)), nil)
+	}
+	r.challenge(r.refuse(r.request(false)), ErrReplayRecoveryRateLimited)
+	r.challenge(r.refuse(request), nil)
+
+	r.receive(r.request(true), nil)
+	if kept := len(r.server.replayRecoveryChallenges); kept != 0 {
+		t.Fatalf("%d challenges are kept after the recovery, want none", kept)
+	}
+}
+
+// A request that is too old for the replay window gets no challenge, so that
+// old ones cannot use up the budget of a new one again and again.
+func TestEchoRecoveryIgnoresRequestsTooOldForWindow(t *testing.T) {
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	window := int(r.server.replay.size)
+	requests := make([]message.Message, window+replayRecoveryChallengeLimit)
+	for i := range requests {
+		requests[i] = r.request(false)
+	}
+	old, newest := requests[:replayRecoveryChallengeLimit], requests[len(requests)-1]
+	for _, request := range old {
+		r.challenge(r.refuse(request), nil)
+	}
+	r.challenge(r.refuse(newest), ErrReplayRecoveryRateLimited)
+	now = now.Add(replayRecoveryChallengeWindow)
+	for _, request := range old {
+		r.challenge(r.refuse(request), ErrReplay)
+	}
+	if kept := len(r.server.replayRecoveryChallenges); kept != 0 {
+		t.Fatalf("%d challenges of old requests are kept, want none", kept)
+	}
+	r.challenge(r.refuse(newest), nil)
+	r.challenge(r.refuse(requests[len(requests)-window]), nil)
 }
 
 func TestProcessorLimitsReplayRecoveryChallengesPerContext(t *testing.T) {
