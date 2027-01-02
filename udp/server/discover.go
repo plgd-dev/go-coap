@@ -24,6 +24,11 @@ import (
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
+// The request is sent, and the responses are accepted, without OSCORE protection,
+// also when the server is configured with options.WithOSCORE. Take a response only
+// as a hint where a device may be, and use a protected request to the device for
+// anything that has to be authentic or confidential.
+//
 // A response is passed to receiverFunc only if it is admitted before ctx ends
 // or the server shuts down; the call for a response admitted just before may
 // still start shortly after. Before Discover returns, it waits for every
@@ -75,6 +80,11 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // address where was request sent. For Discover it allows the client to send a response from another address where was request send.
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
+//
+// The request is sent, and the responses are accepted, without OSCORE protection,
+// also when the server is configured with options.WithOSCORE. Take a response only
+// as a hint where a device may be, and use a protected request to the device for
+// anything that has to be authentic or confidential.
 //
 // A response is passed to receiverFunc only if it is admitted before the
 // request's context ends or the server shuts down; the call for a response

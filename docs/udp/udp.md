@@ -142,6 +142,14 @@ but not what many spoofed addresses can.
 An inactivity monitor or keepalive whose callback does not close the
 connection keeps it, and its slot, in place until it is evicted.
 
+All peers share the one limit, and a datagram takes a slot only when its address
+and port have no connection yet. Whether a server at its limit serves a request
+from a new peer therefore depends on the other connections, and others may be able
+to tell from it whether some address and port has a connection; the exchanges on
+the connection are not affected. This is an accepted
+limitation of a shared limit. Size the limit so that the server does not reach it
+in normal use.
+
 ## Connection limit per host
 
 `options.WithMaxConnectionsPerHost` limits the connections of one remote host in
@@ -155,8 +163,9 @@ server := udp.NewServer(options.WithMaxConnectionsPerHost(16))
 A host is an IP address, whatever ports it uses. A link-local address is unique
 only on its own link, so it is counted per interface: an IPv6 one by its zone, an
 IPv4 one by the interface its datagrams arrive on. Where that interface is
-unknown, an IPv4 one is counted by the address alone: in `Server.NewConn`, and
-on a listener that receives no control messages, as on Windows.
+unknown, an IPv4 one is counted by the address alone: in `Server.NewConn`
+without a `Zone`, and on a listener that receives no control messages, as on
+Windows.
 
 While a host is at its limit, its datagrams that would need a new connection are
 dropped, and `Server.NewConn` returns `ErrMaxConnectionsPerHostReached` instead
@@ -495,6 +504,11 @@ subnets, is therefore reached through the interface the routing table selects,
 not the one its datagrams arrived on. Configure the routes, or the source-based
 routing rules, so that they lead to the peer.
 
+A datagram whose source and destination addresses are of different families, such
+as an IPv6 packet with an IPv4-mapped source, is dropped. A listener that receives
+no control messages, as on Windows, does not know the destination and cannot
+check this.
+
 ### Source address of later messages
 
 A connection sends its later messages, such as Observe notifications, from one
@@ -540,12 +554,27 @@ A datagram a routable peer sends to a link-local address never continues on the
 peer's other connections, and the connection it gets takes none of the peer's
 group datagrams.
 
-`Server.NewConn` names no interface. When the peer already has a connection on
-an interface for the requested local address, NewConn returns it, the oldest
-one if there are several, so that the responses to its requests reach the
-connection that sent them. Otherwise the connection it creates knows no
-interface: it takes the peer's datagrams until the first of them pins it, and
-then only those of that interface.
+For `Server.NewConn`, set the `Zone` of an IPv4 link-local address to the name or
+the index of the interface, as for an IPv6 one, whenever the host has more than
+one link:
+
+```go
+cc, err := server.NewConn(&net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683, Zone: "eth1"})
+```
+
+The connection is then pinned to that interface from the start, and datagrams
+with the address of the peer that arrive on another one do not reach it. NewConn
+returns an error if the host has no such interface. The `Zone` of a
+link-local local address is used when that of the peer is not set. The `Zone` of
+any other unicast address is ignored.
+
+Without a `Zone`, `Server.NewConn` names no interface. When the peer already has
+a connection on an interface for the requested local address, NewConn returns
+it, the oldest one if there are several, so that the responses to its requests
+reach the connection that sent them. A connection that has not taken a local
+address yet counts too, and then takes the requested one. Otherwise the
+connection it creates knows no interface: it takes the peer's datagrams until
+the first of them pins it, and then only those of that interface.
 
 Pinning the interface keeps these messages on the link but does not choose the
 next hop: when a routable peer is not on the link, the system may still send
@@ -678,12 +707,15 @@ discovery and is checked before transmission.
 `Server.Discover` and `Server.DiscoveryRequest` send a request to a multicast or
 unicast address and pass each response to `receiverFunc` until the context
 ends or the server stops; the context's deadline sets how long the discovery
-listens. A response is passed to `receiverFunc` only if it is admitted before
-then; the call for a response admitted just before may still start shortly
-after. Before they return, they wait for every `receiverFunc` call they
-admitted, so `receiverFunc` is never called after they return. Their return
-may therefore come later than the context's deadline: `receiverFunc` must
-return promptly,
+listens. Both the request and the responses are sent without OSCORE protection,
+also when the server is configured with `options.WithOSCORE`, so take a response
+only as a hint where a device may be, and use a protected request to the device
+for anything that has to be authentic or confidential. A response is passed to
+`receiverFunc` only if it is admitted before then; the call for a response
+admitted just before may still start shortly after. Before they return, they
+wait for every `receiverFunc` call they admitted, so `receiverFunc` is never
+called after they return. Their return may therefore come later than the
+context's deadline: `receiverFunc` must return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends.
 
@@ -876,7 +908,78 @@ ETag if it is valid, and otherwise gets `message.GetETag` of its body, which
 hashes the body with SHA-256 each time a transfer starts. It does not tell
 apart representations with the same body in different Content-Formats; an
 application that serves those, or that can identify a representation more
-cheaply, sets the ETag itself.
+cheaply, sets the ETag itself. A handler that serves large bodies should set
+it, for example from a version number, or from a digest computed once when the
+content changes: the body is then not hashed for each transfer. The
+ETag must change whenever the content does, as it is what keeps blocks of two
+versions apart.
+
+```go
+func firmware(w mux.ResponseWriter, _ *mux.Message) {
+	_ = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(image),
+		message.Option{ID: message.ETag, Value: imageETag}) // 1 to 8 bytes
+}
+```
+
+A request for a further block of a response usually does not reach the handler,
+nor any middleware of the router: it is answered from the response kept for the
+transfer. When none is kept, a GET or DELETE for a further block is handled again
+as a new request. The block is cut out of the new response if that is a 2.05
+(Content); a response with another code, such as the 2.02 (Deleted) of a DELETE,
+starts again at its first block. That is so after the transfer expired, when the
+cache of transfers was full, for the further blocks of a notification or of the
+first response to a registration with GET, and when a client starts with a later
+block. While the cache of transfers is full, a DELETE gets 5.03 (Service
+Unavailable) instead and is not handled. A request with any other method for a
+further block of a response that is not kept gets 4.08 (Request Entity
+Incomplete). An upload in blocks reaches the handler once its last block has
+arrived.
+
+A check in middleware, such as one of the Echo option for the freshness of a
+request or for the address of the client (RFC 9175 §2.3), therefore does not cover
+every request for a further block, and may still get some. A client of such a
+server should repeat the Echo option in its requests for further blocks. A server
+that has to check every message does so in
+`options.WithProcessReceivedMessageFunc`, which runs before block-wise transfer
+and can answer with the challenge; clients that do not repeat Echo then cannot
+download in blocks. Over UDP and DTLS, a function that answers without calling the
+handler it was given must set the type of the answer itself: an Acknowledgement
+with the Message ID of a Confirmable request, otherwise Non-confirmable. Without
+that, the answer is a Confirmable message that is retransmitted, also to an
+address that did not ask for it, while RFC 9175 §2.4 lets a server that verifies
+the address send the challenge only in an Acknowledgement or as a Non-confirmable
+message. When the No-Response option of a Confirmable request suppresses the
+answer, the function must still send an Empty Acknowledgement, which has no token,
+or the client retransmits the request:
+
+```go
+options.WithProcessReceivedMessageFunc(func(r *pool.Message, cc *client.Conn, handler config.HandlerFunc[*client.Conn]) {
+	if !codes.IsRequestClassCode(r.Code()) || isFresh(r) {
+		cc.ProcessReceivedMessageWithHandler(r, handler)
+		return
+	}
+	cc.ProcessReceivedMessageWithHandler(r, func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		echo := message.Option{ID: message.Echo, Value: newEcho(r)}
+		// On an error, No-Response suppresses the answer, and the message is empty.
+		err := w.SetResponse(codes.Unauthorized, message.TextPlain, nil, echo)
+		switch {
+		case r.Type() == message.Confirmable:
+			w.Message().SetType(message.Acknowledgement)
+			w.Message().SetMessageID(r.MessageID())
+			if err != nil {
+				w.Message().SetToken(nil)
+			}
+		case err == nil:
+			w.Message().SetType(message.NonConfirmable)
+		}
+	})
+})
+```
+
+With OSCORE Outer Block-wise that function gets the blocks before OSCORE has
+verified them, so it sees no Echo option that OSCORE protects.
+Where the identity of the client matters, use DTLS, or OSCORE without Outer
+Block-wise, which authenticate each of these requests.
 
 With OSCORE, a response with any other code that is sent in more than one block
 gets an ETag in the same way. OSCORE protects each block, but not the token that

@@ -831,6 +831,10 @@ func (o BlockwiseOpt) TCPClientApply(cfg *tcpClient.Config) {
 // WithBlockwise configures blockwise transfer behavior. The transferTimeout applies
 // to cached transfer state; client-side partial Block2 responses for requests
 // without a context deadline are retained until the request call returns.
+//
+// A 2.05 response sent in blocks gets an ETag computed from its whole body each
+// time a transfer starts, unless the handler sets one. Handlers of large bodies
+// should set it, for example from the version of the content.
 func WithBlockwise(enable bool, szx blockwise.SZX, transferTimeout time.Duration) BlockwiseOpt {
 	return BlockwiseOpt{
 		enable:          enable,

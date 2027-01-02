@@ -72,26 +72,6 @@ func TestGetConnKeyNormalizesUnspecifiedLocalAddress(t *testing.T) {
 	require.Equal(t, getConnKey(raddr, unspecifiedV6), getConnKey(raddr, normalized))
 }
 
-func TestFindConnPrefersExactMatchAndFallsBackToWildcard(t *testing.T) {
-	s := New()
-	defer s.Stop()
-	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345}
-	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	wildcard := &net.UDPAddr{Port: local.Port}
-	exactConn := &client.Conn{}
-	wildcardConn := &client.Conn{}
-	key := getConnKey(remote, local)
-	wildcardKey := getConnKey(remote, wildcard)
-
-	s.conns[wildcardKey] = wildcardConn
-	require.Same(t, wildcardConn, s.findConn(remote, local, 0))
-	s.conns[key] = exactConn
-	require.Same(t, exactConn, s.findConn(remote, local, 0))
-	delete(s.conns, key)
-	delete(s.conns, wildcardKey)
-	require.Nil(t, s.findConn(remote, local, 0))
-}
-
 func TestEndpointKeyNormalizesIPv4AndPreservesIPv6Zone(t *testing.T) {
 	ipv4 := &net.UDPAddr{IP: net.IP{192, 0, 2, 1}, Port: 5683}
 	mapped := &net.UDPAddr{IP: net.ParseIP("::ffff:192.0.2.1"), Port: 5683, Zone: "ignored"}
@@ -254,7 +234,7 @@ func TestGetConnClosesOnlyItsOwnExpiredConnForConcreteLocalAddress(t *testing.T)
 	require.NoError(t, second.Context().Err())
 }
 
-func TestFindPeerConnPrefersConnOfTheSameInterface(t *testing.T) {
+func TestWildcardDatagramPrefersConnOfTheSameInterface(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
 	require.NoError(t, err)
 	defer l.Close()

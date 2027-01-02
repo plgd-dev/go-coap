@@ -36,6 +36,11 @@ func (o MaxConnectionsOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 // limit, so new ones wait in the listener's backlog until a slot is freed;
 // with TLS or DTLS a connection counts only after its handshake, which
 // WithMaxPendingHandshakes bounds separately.
+//
+// All peers share the limit, and only an address and port without a connection
+// takes a slot, so while a UDP server is at its limit, others may be able to tell
+// whether some address and port has a connection. Size the limit so that the
+// server does not reach it in normal use.
 func WithMaxConnections(maxConnections uint32) MaxConnectionsOpt {
 	return MaxConnectionsOpt{maxConnections: maxConnections}
 }

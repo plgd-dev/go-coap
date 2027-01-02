@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -439,14 +440,33 @@ func joinAnyGroup(t *testing.T, l *coapNet.UDPConn) {
 // none: the arrival interface of a control message without a destination.
 func loopbackIndex(t *testing.T) int {
 	t.Helper()
+	if iface := findLoopback(t); iface != nil {
+		return iface.Index
+	}
+	return 0
+}
+
+// loopbackInterface returns a loopback interface, or skips the test if there is
+// none.
+func loopbackInterface(t *testing.T) *net.Interface {
+	t.Helper()
+	iface := findLoopback(t)
+	if iface == nil {
+		t.Skip("no loopback interface")
+	}
+	return iface
+}
+
+func findLoopback(t *testing.T) *net.Interface {
+	t.Helper()
 	ifaces, err := net.Interfaces()
 	require.NoError(t, err)
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagLoopback != 0 {
-			return iface.Index
+			return &iface
 		}
 	}
-	return 0
+	return nil
 }
 
 // localSubnetBroadcast returns the directed broadcast address of a local IPv4
@@ -592,6 +612,8 @@ type groupConfirmableHarness struct {
 	deliver func(cm *coapNet.ControlMessage, datagram []byte)
 	// requests receives the type of each request that reaches the handler.
 	requests chan message.Type
+	// groups are the destinations of the datagrams sent to a group.
+	groups []*coapNet.ControlMessage
 }
 
 // newGroupConfirmableServer returns a server whose handler reports the type of
@@ -645,7 +667,7 @@ func (h *groupConfirmableHarness) run(t *testing.T) {
 	mid := uint16(0x3300)
 	h.requireOnlyNonResponse(t, mid, 0x01)
 
-	for _, cm := range groupDestinations() {
+	for _, cm := range h.groups {
 		// A ping, which the connection answers as it processes the datagram:
 		// dropped.
 		mid++
@@ -711,6 +733,8 @@ func TestServerScreensGroupConfirmable(t *testing.T) {
 			require.NoError(t, s.handleDatagram(listener, incomingDatagram{buf: datagram, raddr: raddr, cm: cm}))
 		},
 		requests: requests,
+		// The server drops a datagram of the IPv4 peer to an IPv6 group.
+		groups: slices.DeleteFunc(groupDestinations(), func(cm *coapNet.ControlMessage) bool { return coapNet.IsIPv6(cm.Dst) }),
 	}
 	h.run(t)
 }
@@ -730,6 +754,7 @@ func TestSessionScreensGroupConfirmable(t *testing.T) {
 			require.NoError(t, session.processDatagram(cc, cm, datagram))
 		},
 		requests: requests,
+		groups:   groupDestinations(),
 	}
 	h.run(t)
 }

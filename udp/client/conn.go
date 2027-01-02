@@ -4455,8 +4455,16 @@ func (cc *Conn) pinInterface(cm *coapNet.ControlMessage) {
 		return
 	}
 	if ifIndex := cm.ReplyIfIndex(cc.remoteIP()); ifIndex != 0 {
-		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
+		cc.PinInterface(ifIndex)
 	}
+}
+
+// PinInterface pins a connection whose exchanges are link-local to the interface
+// with the index ifIndex, which then carries every message of the connection,
+// unless it is pinned already or ifIndex is 0. The server calls it when it knows
+// the interface before a datagram arrives on it.
+func (cc *Conn) PinInterface(ifIndex int) {
+	cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
 }
 
 // ReplyInterface returns the index of the interface a reply to a datagram received with cm leaves

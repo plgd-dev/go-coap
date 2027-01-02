@@ -240,6 +240,13 @@ blocks, even for one handshake, can delay new ones at the limit. A sustained
 flood can still prevent slow handshakes from completing; large fleets may need a
 higher limit for simultaneous reconnects.
 
+All peers share the one limit, and a datagram starts a handshake only when its
+address and port have no connection yet. Whether a server at its limit cancels a
+pending handshake therefore depends on the other connections, and others may be
+able to tell from it whether some address and port has a connection; the
+connections themselves and what they carry are not affected. This is an accepted limitation of a shared
+limit. Size the limit so that the server does not reach it in normal use.
+
 ## Server connection limit
 
 DTLS servers serve at most 4,096 connections at once by default.

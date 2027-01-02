@@ -72,6 +72,10 @@ func (o MaxPendingHandshakesOpt) TCPServerApply(cfg *tcpServer.Config) {
 // fleets may need a higher limit for simultaneous reconnects. Zero disables
 // the limit and allows unbounded resource consumption. Plain TCP connections
 // are unaffected.
+//
+// All peers share the limit, and only a datagram from an address and port without
+// a connection starts a handshake, so while a DTLS server is at its limit, others
+// may be able to tell whether some address and port has a connection.
 func WithMaxPendingHandshakes(limit uint32) MaxPendingHandshakesOpt {
 	return MaxPendingHandshakesOpt{limit: limit}
 }

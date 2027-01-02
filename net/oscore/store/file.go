@@ -312,19 +312,16 @@ type replayHighWaterPendingFile struct {
 // overflow user ID, such as 65534 (nobody) for files of unmapped users in a
 // user namespace, for files created by root through an NFS export with
 // root_squash, or for owners an NFSv4 client cannot map, is not owned by root
-// or the current user, so every store below it is rejected, unless the process
-// runs as that user ID itself.
-//
-// In a user namespace, every user and group without a mapping has the same
-// overflow ID, so the checks cannot tell them apart: a process that runs as the
-// overflow user, or has the overflow group among its groups, also passes them
-// for directories of other unmapped users or groups. Map every ID the process
-// runs with to an ID other than the overflow ID, or keep the store below
-// directories that only root and the process can write.
-//
-// On macOS, the supplementary groups of the process may be reported only up to
-// 16 groups, so a group-writable ancestor owned by another group of the user
-// can be rejected.
+// or the current user, so every store below it is rejected. That needs a process
+// which does not have the overflow ID itself, as its user or as one of its
+// groups, because one of its IDs is not mapped or because it runs as nobody or
+// nogroup: its own ID then equals that of every owner that is not mapped. In a
+// user namespace, run the process as another user and without such a group, and
+// keep the store in a directory that this user owns, below directories that only
+// this user or root can write to. On macOS, the
+// supplementary groups of the process may be reported only up to 16 groups,
+// so a group-writable ancestor owned by another group of the user can be
+// rejected.
 //
 // The configured path is walked with the allowed symlinks, the directory it
 // resolves to is validated and opened by its resolved path, and the path is
