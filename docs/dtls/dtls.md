@@ -183,6 +183,17 @@ refused stretch the wait to 1 s between the accepts of all peers of the
 listener. An unmarked refusal that matches `coapnet.ErrListenerIsClosed`, such
 as one that wraps `io.EOF`, still ends `Serve`.
 
+## Datagrams sent to a group
+
+CoAP over DTLS is unicast only (RFC 7252, section 9.1). The listener made with
+`coapnet.NewDTLSListener` therefore drops datagrams that were sent to a
+multicast address or to a broadcast address of a local IPv4 network. Otherwise,
+every server of the network would answer one such datagram, and would begin a
+handshake for it. Where the system does not tell the destination of a datagram,
+e.g. on Windows, nothing is dropped. Datagrams that come from such an address are
+dropped as well, on every system: no host sends from one, and an answer would go
+to the whole network. A listener made with pion/dtls directly drops neither.
+
 ## Datagrams waiting for a connection
 
 All peers of a server share one UDP socket. The listener takes the datagrams

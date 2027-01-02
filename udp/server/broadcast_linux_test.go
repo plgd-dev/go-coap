@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/broadcastaddrs"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -58,7 +59,7 @@ func skipWithoutBroadcastf(t *testing.T, format string, args ...any) {
 // listening on the wildcard address, and skips the test where it does not.
 func requireLoopbackBroadcastDelivery(t *testing.T) {
 	t.Helper()
-	if !newBroadcastAddrs().isBroadcast(net.IPv4(127, 255, 255, 255)) {
+	if !broadcastaddrs.New(net.InterfaceAddrs).IsBroadcast(net.IPv4(127, 255, 255, 255)) {
 		skipWithoutBroadcastf(t, "127.255.255.255 is not a local broadcast address here")
 	}
 	peer := newBroadcastPeer(t)

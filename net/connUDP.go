@@ -10,6 +10,7 @@ import (
 	stdatomic "sync/atomic"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/broadcastaddrs"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
@@ -57,18 +58,7 @@ type ControlMessage struct {
 // address, to the broadcast address 255.255.255.255 or 169.254.255.255, or to
 // a broadcast address that the receiver marked with Group.
 func (c *ControlMessage) IsGroup() bool {
-	return c != nil && (c.Group || c.Dst.IsMulticast() || isBroadcast(c.Dst))
-}
-
-// isBroadcast reports whether ip is a broadcast address known without the local networks: the limited
-// broadcast address 255.255.255.255, or 169.254.255.255, the broadcast address of the IPv4 link-local
-// network (RFC 3927, Section 2.1), which net.IP.IsLinkLocalUnicast reports as unicast.
-func isBroadcast(ip net.IP) bool {
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return false
-	}
-	return ip4.Equal(net.IPv4bcast) || (ip4[0] == 169 && ip4[1] == 254 && ip4[2] == 255 && ip4[3] == 255)
+	return c != nil && (c.Group || c.Dst.IsMulticast() || broadcastaddrs.IsWellKnown(c.Dst))
 }
 
 // ReplySource returns the address a reply to the packet is sent from: its
