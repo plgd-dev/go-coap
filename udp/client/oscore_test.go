@@ -3104,6 +3104,54 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 	cc.ReleaseMessage(request)
 }
 
+// A request without a token has the same, empty token as an Empty message.
+func TestOSCOREEmptyMessageIsNoResponseToTokenlessRequest(t *testing.T) {
+	for _, outerBlockwise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outerBlockwise=%t", outerBlockwise), func(t *testing.T) {
+			_, cc, session := newOSCOREControlMessageTestConn(t)
+			cc.oscoreOuterBlockwise = outerBlockwise
+			cc.errors = func(err error) { t.Errorf("unexpected error: %v", err) }
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.POST)
+			request.SetType(message.NonConfirmable)
+			request.SetMessageID(1)
+			_, finish, err := cc.protectRequestMessage(request)
+			require.NoError(t, err)
+			finish(true)
+			require.True(t, cc.requiresOSCOREResponse(nil))
+
+			require.NoError(t, cc.Process(nil, []byte{0x40, 0x00, 0x12, 0x34}))
+			pong := session.lastWritten()
+			require.NotNil(t, pong, "a ping must be answered")
+			require.Equal(t, message.Reset, pong.Type())
+			require.Equal(t, codes.Empty, pong.Code())
+			require.Equal(t, int32(0x1234), pong.MessageID())
+
+			// The Reset that answers a ping of this side also passes the handlers.
+			processed := make(chan struct{})
+			cc.processReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+				cc.ProcessReceivedMessageWithHandler(req, handler)
+				close(processed)
+			}
+			var pongs atomic.Int32
+			cancelPing, err := cc.AsyncPing(func() { pongs.Add(1) })
+			require.NoError(t, err)
+			defer cancelPing()
+			mid := session.lastWritten().MessageID()
+			require.NoError(t, cc.Process(nil, []byte{0x70, 0x00, byte(mid >> 8), byte(mid)}))
+			select {
+			case <-processed:
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "the Reset was not processed")
+			}
+			require.EqualValues(t, 1, pongs.Load())
+			require.True(t, cc.requiresOSCOREResponse(nil),
+				"the request still waits for a protected response")
+		})
+	}
+}
+
 func TestOSCORERejectsMalformedEmptyControlAndUnexpectedPlaintextResponse(t *testing.T) {
 	_, cc, session := newOSCOREControlMessageTestConn(t)
 	var reported []error

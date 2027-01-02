@@ -4976,9 +4976,11 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	if cc.oscoreProcessor == nil {
 		return false
 	}
-	if req.Code() == codes.Empty && (req.Type() == message.Acknowledgement || req.Type() == message.Reset) {
-		// An Empty ACK or RST is never protected. One with code 0.00 that is
-		// not Empty has already been ignored in process.
+	if req.Code() == codes.Empty {
+		// An Empty message (ACK, RST or ping) is never protected, and its
+		// empty token is not that of a request sent without a token. One with
+		// code 0.00 that is not Empty has already been ignored or rejected in
+		// process.
 		return false
 	}
 	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
