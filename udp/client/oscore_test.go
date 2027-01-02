@@ -366,7 +366,6 @@ func TestOuterBlockwiseOSCOREUnchangedHandlerResponseRemainsUnmodified(t *testin
 	writer := responsewriter.New[*Conn](response, nil)
 	cc := &Conn{
 		oscoreProcessor:      processor,
-		oscoreRequests:       make(map[int32]udpOSCORERequest),
 		oscoreOuterBlockwise: true,
 		errors:               func(error) {},
 		responseMsgCache:     newMessageCache(),
@@ -427,7 +426,6 @@ func TestOuterBlockwiseOSCORERejectedRequestIsDiscarded(t *testing.T) {
 			var reported error
 			cc := &Conn{
 				oscoreProcessor:      processor,
-				oscoreRequests:       make(map[int32]udpOSCORERequest),
 				oscoreOuterBlockwise: true,
 				errors:               func(err error) { reported = err },
 			}
@@ -2340,14 +2338,17 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	cc := NewConnWithOpts(session, &cfg)
 	cachedResponse := cc.AcquireMessage(context.Background())
 	cachedResponse.SetMessage(response)
-	require.NoError(t, cc.addResponseToCache(verifiedMessageID(mid), cachedResponse))
+	received := &udpOSCOREMessage{mid: mid, arrival: 1}
+	cc.oscoreRequests.add(received)
+	cc.oscoreRequests.keep(received, time.Now())
+	require.NoError(t, cc.addOrderedResponseToCache(verifiedMessageID(mid), 1, cachedResponse))
 	cc.ReleaseMessage(cachedResponse)
 
 	retransmittedRequest := cc.AcquireMessage(context.Background())
 	retransmittedRequest.SetMessage(outerRequest)
 	localAddress := net.ParseIP("203.0.113.42").To4()
 	retransmittedRequest.SetControlMessage(&coapNet.ControlMessage{Dst: localAddress, IfIndex: 9})
-	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest, false))
+	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest, *received))
 	cc.ReleaseMessage(retransmittedRequest)
 
 	got := session.lastWritten()
@@ -3215,7 +3216,7 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	}
 	request.SetControlMessage(requestControl)
 
-	responded, err := cc.respondToOSCOREProcessingError(request, verifiedMessageID(request.MessageID()), oscore.ErrNoSecurityContext)
+	responded, err := cc.respondToOSCOREProcessingError(request, receipt{id: verifiedMessageID(request.MessageID())}, oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 
@@ -3255,7 +3256,7 @@ func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
 	request.SetMessageID(42)
 	request.ResetOptionsTo(message.Options{{ID: message.OSCORE}})
 	request.SetControlMessage(forged)
-	responded, err := cc.respondToOSCOREProcessingError(request, verifiedMessageID(request.MessageID()), oscore.ErrNoSecurityContext)
+	responded, err := cc.respondToOSCOREProcessingError(request, receipt{id: verifiedMessageID(request.MessageID())}, oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 	requireLastWrittenOn("processing-error response")
@@ -3274,10 +3275,13 @@ func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
 	response.SetCode(codes.Changed)
 	response.SetType(message.Acknowledgement)
 	response.SetMessageID(44)
-	require.NoError(t, cc.addResponseToCache(verifiedMessageID(44), response))
+	received := &udpOSCOREMessage{mid: 44, arrival: 1, replied: true, cached: true}
+	cc.oscoreRequests.add(received)
+	cc.oscoreRequests.keep(received, time.Now())
+	require.NoError(t, cc.addOrderedResponseToCache(verifiedMessageID(44), 1, response))
 	cc.ReleaseMessage(response)
 	request.SetMessageID(44)
-	require.NoError(t, cc.retransmitOSCOREResponse(request, false))
+	require.NoError(t, cc.retransmitOSCOREResponse(request, *received))
 	requireLastWrittenOn("cached response")
 	require.Equal(t, codes.Changed, session.lastWritten().Code())
 }
