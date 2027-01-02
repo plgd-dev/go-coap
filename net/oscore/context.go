@@ -24,9 +24,12 @@ const (
 	aeadNonceSize                 = 13
 	maxPartialIV                  = uint64(1<<40 - 1)
 	maxIdentifierSize             = 7
-	replayRecoveryChallengeLimit  = 8
+	replayRecoveryChallengeLimit  = 8 // of one peer
 	replayRecoveryChallengeWindow = time.Second
-	replayRecoveryPeerLimit       = 1024
+	// replayRecoveryContextLimit is the limit of all peers together, without the
+	// first challenge of each.
+	replayRecoveryContextLimit = 2 * replayRecoveryChallengeLimit
+	replayRecoveryPeerLimit    = 1024
 )
 
 // AEADAlgorithm identifies a COSE AEAD algorithm supported by OSCORE.
@@ -166,7 +169,11 @@ type Context struct {
 	replay                   *ReplayWindow
 	// freshResponseNonce reports that the nonce of a request must not protect
 	// its response (see needsFreshResponseNonce).
-	freshResponseNonce       bool
+	freshResponseNonce bool
+	// replayRecoveryBuild is held while a challenge is built, so that copies of
+	// a request that arrive at the same time share one. It is taken before
+	// replayRecoveryMu and the lock of the sender sequence.
+	replayRecoveryBuild      sync.Mutex
 	replayRecoveryMu         sync.Mutex
 	replayRecoveryEcho       []byte
 	replayRecoveryPending    bool
@@ -206,6 +213,10 @@ func (c *Context) ReplayMessagesRejectedBelowCutoff() uint64 {
 	return c.replay.RejectedBelowCutoff()
 }
 
+// allowReplayRecoveryChallengeForPeer charges a new challenge to the budget of the
+// peer and, unless it is the first one of the peer in its window, to that of the
+// context. So requests of others, sent again from other addresses, use up few
+// sender sequence numbers, but do not keep the legitimate peer from a challenge.
 func (c *Context) allowReplayRecoveryChallengeForPeer(peer string) error {
 	c.replayRecoveryMu.Lock()
 	defer c.replayRecoveryMu.Unlock()
@@ -213,18 +224,24 @@ func (c *Context) allowReplayRecoveryChallengeForPeer(peer string) error {
 	if c.replayRecoveryNow != nil {
 		now = c.replayRecoveryNow()
 	}
-	if peer != "" {
-		return c.allowPeerReplayRecoveryChallenge(peer, now)
-	}
 	if c.replayRecoveryWindow.IsZero() ||
 		now.Sub(c.replayRecoveryWindow) >= replayRecoveryChallengeWindow {
 		c.replayRecoveryWindow = now
 		c.replayRecoveryCount = 0
 	}
-	if c.replayRecoveryCount >= replayRecoveryChallengeLimit {
+	state := c.replayRecoveryPeer(peer, now)
+	if state != nil && state.count >= replayRecoveryChallengeLimit {
 		return ErrReplayRecoveryRateLimited
 	}
-	c.replayRecoveryCount++
+	if state == nil || state.count > 0 {
+		if c.replayRecoveryCount >= replayRecoveryContextLimit {
+			return ErrReplayRecoveryRateLimited
+		}
+		c.replayRecoveryCount++
+	}
+	if state != nil {
+		state.count++
+	}
 	return nil
 }
 
@@ -289,40 +306,24 @@ func (c *Context) recordReplayRecoveryChallenge(partialIV []byte, challenge mess
 	return err
 }
 
-func (c *Context) allowPeerReplayRecoveryChallenge(peer string, now time.Time) error {
+// replayRecoveryPeer returns the challenge count of the peer in its window. It
+// returns nil for a new peer when there are too many: to forget another one
+// instead would give that one a new budget.
+func (c *Context) replayRecoveryPeer(peer string, now time.Time) *replayRecoveryPeerState {
 	state := c.replayRecoveryPeers[peer]
-	if state == nil {
-		state = c.newReplayRecoveryPeerState(peer, now)
+	if state != nil && now.Sub(state.window) < replayRecoveryChallengeWindow {
+		return state
 	}
-	if state.window.IsZero() || now.Sub(state.window) >= replayRecoveryChallengeWindow {
-		state.window = now
-		state.count = 0
+	maps.DeleteFunc(c.replayRecoveryPeers, func(_ string, existing *replayRecoveryPeerState) bool {
+		return now.Sub(existing.window) >= replayRecoveryChallengeWindow
+	})
+	if len(c.replayRecoveryPeers) >= replayRecoveryPeerLimit {
+		return nil
 	}
-	if state.count >= replayRecoveryChallengeLimit {
-		return ErrReplayRecoveryRateLimited
-	}
-	state.count++
-	return nil
-}
-
-func (c *Context) newReplayRecoveryPeerState(peer string, now time.Time) *replayRecoveryPeerState {
 	if c.replayRecoveryPeers == nil {
 		c.replayRecoveryPeers = make(map[string]*replayRecoveryPeerState)
 	}
-	oldestKey, oldestWindow := "", time.Time{}
-	for key, existing := range c.replayRecoveryPeers {
-		if now.Sub(existing.window) >= replayRecoveryChallengeWindow {
-			delete(c.replayRecoveryPeers, key)
-			continue
-		}
-		if oldestKey == "" || existing.window.Before(oldestWindow) {
-			oldestKey, oldestWindow = key, existing.window
-		}
-	}
-	if len(c.replayRecoveryPeers) >= replayRecoveryPeerLimit {
-		delete(c.replayRecoveryPeers, oldestKey)
-	}
-	state := &replayRecoveryPeerState{}
+	state = &replayRecoveryPeerState{window: now}
 	c.replayRecoveryPeers[peer] = state
 	return state
 }

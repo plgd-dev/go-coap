@@ -687,10 +687,18 @@ the context. The first valid response to the challenge seeds the replay window
 conservatively, rejecting every sequence up to and including the recovery
 request, and newer requests that were answered with a challenge. A newer
 request that got no challenge, as the budget was used up, is not rejected by
-this and can still be accepted once. Challenges are random and specific to each `Context`, and a context
-limits new challenge responses to eight per peer in a one-second window. A copy of a request
-that was challenged gets the same challenge again, which is not counted. A request that is
-too old for the replay window, compared to the newest one that needed a challenge, gets none. After successful
+this and can still be accepted once. Challenges are random and specific to each
+`Context`. In a one-second window, a context sends at most eight new challenge
+responses per peer (address and port), and 16 to all of them together, not
+counting the first one of each peer. So requests that someone else recorded and
+sends again from other addresses do not keep the legitimate peer from getting a
+challenge; only ones that carry its own address and port use up its eight. A
+context counts up to 1024 peers at once; above that, a new one shares the 16. Each
+new challenge uses a sender sequence number, so in the worst case these are about
+1040 per second, which needs that many different requests from as many addresses or
+ports. A copy of a request that was challenged gets the same challenge again,
+which is not counted. A request that is too old for the replay window, compared
+to the newest one that needed a challenge, gets none. After successful
 recovery the Echo value may be reused on a fresh, authenticated request; normal
 Partial IV replay checks still reject a repeated request. This mode is mutually exclusive with
 `ReplayWindowStore`; after another restart, it must be enabled again if the

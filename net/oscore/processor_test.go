@@ -322,7 +322,12 @@ func (r echoRecovery) refuse(request message.Message) error {
 // challenge builds the response to a request that the server refused with err.
 func (r echoRecovery) challenge(err, want error) {
 	r.t.Helper()
-	_, handled, challengeErr := ProtectReplayRecoveryResponseForPeer(err, message.Message{}, "peer")
+	r.challengePeer("peer", err, want)
+}
+
+func (r echoRecovery) challengePeer(peer string, err, want error) {
+	r.t.Helper()
+	_, handled, challengeErr := ProtectReplayRecoveryResponseForPeer(err, message.Message{}, peer)
 	if !handled || !errors.Is(challengeErr, want) {
 		r.t.Fatalf("challenge: handled=%t, error = %v, want %v", handled, challengeErr, want)
 	}
@@ -464,6 +469,123 @@ func TestEchoRecoveryRepeatsChallenge(t *testing.T) {
 	r.receive(r.request(true), nil)
 	if kept := len(r.server.replayRecoveryChallenges); kept != 0 {
 		t.Fatalf("%d challenges are kept after the recovery, want none", kept)
+	}
+}
+
+// So do copies that arrive at the same time.
+func TestEchoRecoveryRepeatsChallengeOfConcurrentCopies(t *testing.T) {
+	r := newEchoRecovery(t)
+	r.server.replayRecoveryNow = func() time.Time {
+		// The other copies arrive while this one is charged.
+		time.Sleep(20 * time.Millisecond)
+		return time.Now()
+	}
+	request := r.request(false)
+	const copies = 2 * replayRecoveryChallengeLimit
+	payloads := make(chan []byte, copies)
+	start := make(chan struct{})
+	for range copies {
+		err := r.refuse(request)
+		go func() {
+			<-start
+			challenge, _, errC := ProtectReplayRecoveryResponseForPeer(err, message.Message{}, "peer")
+			if errC != nil {
+				t.Errorf("challenge: %v", errC)
+			}
+			payloads <- challenge.Payload
+		}()
+	}
+	close(start)
+	first := <-payloads
+	for range copies - 1 {
+		if payload := <-payloads; !bytes.Equal(payload, first) {
+			t.Errorf("challenge = %x, want that of the other copies %x", payload, first)
+		}
+	}
+	if used := r.server.senderSequence.next; used != 1 {
+		t.Fatalf("challenges used %d sender sequence numbers, want 1", used)
+	}
+}
+
+// Requests of the client that did not arrive, sent again by others from the oldest
+// to the newest, do not keep the client from getting its challenge.
+func TestEchoRecoveryChallengesClientBesideRepeatedRequests(t *testing.T) {
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	for range 20 {
+		for i := range 2 * replayRecoveryChallengeLimit {
+			r.challengePeer(fmt.Sprintf("other-%d", i%2), r.refuse(r.request(false)), nil)
+		}
+		r.challengePeer("client", r.refuse(r.request(false)), nil)
+		now = now.Add(replayRecoveryChallengeWindow)
+	}
+	r.receive(r.request(true), nil)
+}
+
+// A request that arrives after a newer one gets its challenge like any other.
+func TestEchoRecoveryChallengesOlderRequest(t *testing.T) {
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	older := r.request(false)
+	for i := range 2 * replayRecoveryChallengeLimit {
+		r.challengePeer(fmt.Sprintf("other-%d", i%2), r.refuse(r.request(false)), nil)
+	}
+	r.challengePeer("client", r.refuse(older), nil)
+}
+
+// However many addresses requests come from, the challenges for them are limited,
+// and the client gets one in the next window at the latest.
+func TestEchoRecoveryLimitsChallengesOfAllPeers(t *testing.T) {
+	const limit = replayRecoveryPeerLimit + replayRecoveryContextLimit
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	for i := range 2 * limit {
+		want := error(nil)
+		if i >= limit {
+			want = ErrReplayRecoveryRateLimited
+		}
+		r.challengePeer(fmt.Sprintf("other-%d", i), r.refuse(r.request(false)), want)
+	}
+	if used := r.server.senderSequence.next; used != limit {
+		t.Fatalf("challenges used %d sender sequence numbers, want %d", used, limit)
+	}
+	now = now.Add(replayRecoveryChallengeWindow)
+	r.challengePeer("client", r.refuse(r.request(false)), nil)
+	r.receive(r.request(true), nil)
+}
+
+// A few peers share the budget of the context after the first challenge of each.
+func TestEchoRecoveryPeersShareBudgetOfContext(t *testing.T) {
+	const peers = 4
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	for i := range peers * replayRecoveryChallengeLimit {
+		want := error(nil)
+		if i >= peers+replayRecoveryContextLimit {
+			want = ErrReplayRecoveryRateLimited
+		}
+		r.challengePeer(fmt.Sprintf("peer-%d", i%peers), r.refuse(r.request(false)), want)
+	}
+}
+
+// A request refused for the budget of its peer is not charged to all of them.
+func TestEchoRecoveryPeerOverBudgetIsNotChargedToContext(t *testing.T) {
+	r := newEchoRecovery(t)
+	now := time.Unix(1_800_000_000, 0)
+	r.server.replayRecoveryNow = func() time.Time { return now }
+	for i := range 2 * replayRecoveryContextLimit {
+		want := error(nil)
+		if i >= replayRecoveryChallengeLimit {
+			want = ErrReplayRecoveryRateLimited
+		}
+		r.challenge(r.refuse(r.request(false)), want)
+	}
+	for range replayRecoveryChallengeLimit {
+		r.challengePeer("other", r.refuse(r.request(false)), nil)
 	}
 }
 

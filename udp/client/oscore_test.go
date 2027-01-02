@@ -2298,28 +2298,29 @@ func TestOSCOREReplayRecoveryChallengeIsRepeatedWithoutCache(t *testing.T) {
 			cfg.OSCOREErrorResponses = true
 			cache := &forgettingCache{MessageCache: newMessageCache(), keeps: evicts}
 			cc, session := newCustomCacheConn(t, &cfg, cache)
-			receive := func(typ message.Type, mid int32, options message.Options) (func(), oscore.Exchange) {
+			receive := func(typ message.Type, mid int32, options message.Options) (func(handled bool), oscore.Exchange) {
 				protected, exchange, errP := clientContext.ProtectRequest(message.Message{
 					Code: codes.GET, Token: message.Token{0x48}, Options: options,
 					Type: typ, MessageID: mid,
 				})
 				require.NoError(t, errP)
-				return func() {
+				return func(handled bool) {
 					request := cc.AcquireMessage(context.Background())
 					defer cc.ReleaseMessage(request)
 					request.SetMessage(protected)
-					_, errP := cc.processIncomingOSCORERequest(request, protected.Payload)
+					got, errP := cc.processIncomingOSCORERequest(request, protected.Payload)
 					require.NoError(t, errP)
+					require.Equal(t, handled, got)
 				}, exchange
 			}
 			send, exchange := receive(message.Confirmable, 1, nil)
 
 			session.setWriteError(errors.New("write failed"))
-			send()
+			send(true)
 			session.setWriteError(nil)
 			require.Zero(t, session.writtenCount())
 			if evicts {
-				send()
+				send(true)
 				require.Equal(t, 1, session.writtenCount())
 				cache.keeps = false
 				cache.evict()
@@ -2329,7 +2330,7 @@ func TestOSCOREReplayRecoveryChallengeIsRepeatedWithoutCache(t *testing.T) {
 			// More than the budget of a peer.
 			const copies = 20
 			for i := range copies {
-				send()
+				send(true)
 				require.Equal(t, before+i+1, session.writtenCount())
 				response, errR := udpPoolMessageToOSCOREMessage(session.lastWritten())
 				require.NoError(t, errR)
@@ -2349,24 +2350,24 @@ func TestOSCOREReplayRecoveryChallengeIsRepeatedWithoutCache(t *testing.T) {
 
 			// A Non-confirmable request is not retransmitted: a copy is ignored.
 			sendNon, _ := receive(message.NonConfirmable, 3, nil)
-			sendNon()
+			sendNon(true)
 			before++
 			require.Equal(t, before+copies, session.writtenCount())
-			sendNon()
+			sendNon(true)
 			require.Equal(t, before+copies, session.writtenCount(), "a copy of a Non-confirmable request was answered")
 
 			// It is cached again when the cache keeps it.
 			cache.keeps = true
-			send()
+			send(true)
 			recovery, _ := receive(message.Confirmable, 2, message.Options{{ID: message.Echo, Value: bytes.Clone(echo)}})
-			recovery()
-			send()
+			recovery(false)
+			send(true)
 			require.Equal(t, before+copies+2, session.writtenCount())
 			response, err := udpPoolMessageToOSCOREMessage(session.lastWritten())
 			require.NoError(t, err)
 			require.Equal(t, first, response.Payload)
 			cache.evict()
-			send()
+			send(true)
 			require.Equal(t, before+copies+2, session.writtenCount(), "a request was answered after the recovery")
 		})
 	}

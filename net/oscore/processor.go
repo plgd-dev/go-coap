@@ -57,7 +57,8 @@ func ProtectReplayRecoveryResponse(err error, response message.Message) (message
 }
 
 // ProtectReplayRecoveryResponseForPeer applies the replay-recovery challenge
-// budget independently to the supplied peer identity. A copy of a request that
+// budget independently to the supplied peer identity. All peers together are
+// limited too, except for the first challenge of each. A copy of a request that
 // was challenged before gets the same challenge again and is not charged.
 func ProtectReplayRecoveryResponseForPeer(
 	err error,
@@ -72,6 +73,8 @@ func ProtectReplayRecoveryResponseForPeer(
 		return message.Message{}, true, ErrInvalidContext
 	}
 	state := recoveryErr.exchange.responseState
+	state.context.replayRecoveryBuild.Lock()
+	defer state.context.replayRecoveryBuild.Unlock()
 	repeated, ok, err := state.context.repeatedReplayRecoveryChallenge(state.requestPartialIV)
 	if err != nil {
 		return message.Message{}, true, err
