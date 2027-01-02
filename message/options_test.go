@@ -30,6 +30,7 @@ func TestSetPathFailurePreservesOptions(t *testing.T) {
 		}{
 			{name: "buffer too small", path: "/new/path", err: ErrTooSmall},
 			{name: "invalid segment", path: "/" + strings.Repeat("x", 256), err: ErrInvalidValueLength},
+			{name: "too many segments", path: strings.Repeat("/", maxPathSegments+1), err: ErrTooManyOptions},
 		} {
 			t.Run(tt.name+"/"+failure.name, func(t *testing.T) {
 				opts := make(Options, 0, 8)
@@ -103,6 +104,101 @@ func TestResetOptionsToManyOptionsWithSameID(t *testing.T) {
 		minLarge = min(minLarge, large())
 	}
 	require.Less(t, minLarge, maxRatio*minSmall, "small=%v large=%v", minSmall, minLarge)
+}
+
+// An option slice does not keep the values of options that were removed or
+// replaced alive in the rest of its array.
+func TestShrinkingClearsFreedOptions(t *testing.T) {
+	opt := func(id OptionID, value string) Option {
+		return Option{ID: id, Value: []byte(value)}
+	}
+	reset := func(options, in Options) Options {
+		options, _, err := options.ResetOptionsTo(make([]byte, 8), in)
+		require.NoError(t, err)
+		return options
+	}
+	mixed := Options{opt(ETag, "a"), opt(ETag, "b"), opt(URIPath, "c"), opt(URIPath, "d"), opt(URIQuery, "e"), opt(URIQuery, "f")}
+	for _, tt := range []struct {
+		name    string
+		options Options
+		shrink  func(Options) Options
+		want    Options
+	}{
+		{
+			name: "ResetOptionsTo", options: mixed,
+			shrink: func(o Options) Options { return reset(o, Options{opt(ETag, "z")}) },
+			want:   Options{opt(ETag, "z")},
+		},
+		{
+			name: "ResetOptionsTo nil", options: mixed,
+			shrink: func(o Options) Options { return reset(o, nil) },
+			want:   Options{},
+		},
+		{
+			name: "ResetOptionsTo its own tail", options: mixed,
+			shrink: func(o Options) Options { return reset(o, o[4:]) },
+			want:   mixed[4:],
+		},
+		{
+			name: "ResetOptionsTo more options", options: mixed[:1],
+			shrink: func(o Options) Options { return reset(o, mixed) },
+			want:   mixed,
+		},
+		{
+			name: "Remove first", options: mixed,
+			shrink: func(o Options) Options { return o.Remove(ETag) },
+			want:   mixed[2:],
+		},
+		{
+			name: "Remove last", options: mixed,
+			shrink: func(o Options) Options { return o.Remove(URIQuery) },
+			want:   mixed[:4],
+		},
+		{
+			name: "Set first", options: mixed,
+			shrink: func(o Options) Options { return o.Set(opt(ETag, "z")) },
+			want:   append(Options{opt(ETag, "z")}, mixed[2:]...),
+		},
+		{
+			name: "Set middle", options: mixed,
+			shrink: func(o Options) Options { return o.Set(opt(URIPath, "z")) },
+			want:   Options{mixed[0], mixed[1], opt(URIPath, "z"), mixed[4], mixed[5]},
+		},
+		{
+			name: "Set last", options: mixed,
+			shrink: func(o Options) Options { return o.Set(opt(URIQuery, "z")) },
+			want:   append(slices.Clone(mixed[:4]), opt(URIQuery, "z")),
+		},
+		{
+			name: "Set all", options: mixed[:2],
+			shrink: func(o Options) Options { return o.Set(opt(ETag, "z")) },
+			want:   Options{opt(ETag, "z")},
+		},
+	} {
+		for _, spare := range []int{0, 2} {
+			t.Run(fmt.Sprintf("%s/spare=%d", tt.name, spare), func(t *testing.T) {
+				options := append(make(Options, 0, len(tt.options)+spare), tt.options...)
+				got := tt.shrink(options)
+				require.Equal(t, tt.want, got)
+				for _, freed := range got[len(got):cap(got)] {
+					require.Zero(t, freed)
+				}
+			})
+		}
+	}
+}
+
+// Changing the options of a slice with room for them does not allocate.
+func TestOptionChangesDoNotAllocate(t *testing.T) {
+	in := Options{{ID: ETag, Value: []byte("a")}, {ID: URIPath, Value: []byte("b")}, {ID: URIPath, Value: []byte("c")}}
+	options := make(Options, 0, len(in)+1)
+	buf := make([]byte, 8)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		options, _, _ = options.ResetOptionsTo(buf, in)
+		options = options.Set(Option{ID: URIPath, Value: in[0].Value})
+		options = options.Remove(ETag)
+		options = options.Set(Option{ID: URIPath, Value: in[1].Value})
+	}))
 }
 
 func testFindPositionBytesOption(t *testing.T, options Options, id OptionID, prepend bool, expectedIdx int) int {
@@ -249,6 +345,38 @@ func TestGetPathBufferSizeLongPaths(t *testing.T) {
 		_, used, err := options.SetPath(make([]byte, len(path)), path)
 		require.NoError(t, err)
 		require.Equal(t, used, size)
+	}
+}
+
+// TestSetPathSegmentLimit checks that a path of maxPathSegments segments is
+// stored, and that a longer one is refused before its segments are split.
+func TestSetPathSegmentLimit(t *testing.T) {
+	for _, path := range []string{
+		strings.Repeat("/", maxPathSegments),
+		"a" + strings.Repeat("/", maxPathSegments-1),
+		strings.Repeat("/a", maxPathSegments),
+	} {
+		size, err := GetPathBufferSize(path)
+		require.NoError(t, err)
+		options, _, err := Options{}.SetPath(make([]byte, size), path)
+		require.NoError(t, err)
+		require.Len(t, options, maxPathSegments)
+	}
+
+	for _, path := range []string{
+		strings.Repeat("/", maxPathSegments+1),
+		"a" + strings.Repeat("/", maxPathSegments),
+		strings.Repeat("/a", maxPathSegments+1),
+		strings.Repeat("/a/..", maxPathSegments),
+	} {
+		buf := make([]byte, len(path))
+		allocs := testing.AllocsPerRun(1, func() {
+			_, err := GetPathBufferSize(path)
+			require.ErrorIs(t, err, ErrTooManyOptions)
+			_, _, err = Options{}.SetPath(buf, path)
+			require.ErrorIs(t, err, ErrTooManyOptions)
+		})
+		require.Less(t, allocs, float64(100))
 	}
 }
 

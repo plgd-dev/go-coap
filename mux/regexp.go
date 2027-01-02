@@ -38,6 +38,9 @@ import (
 	"strings"
 )
 
+// defaultVarPattern is the pattern of a variable without one of its own.
+const defaultVarPattern = "[^/]+"
+
 func newRouteRegexp(path string) (*routeRegexp, error) {
 	// Check if it is well-formed.
 	idxs, errBraces := braceIndices(path)
@@ -47,7 +50,6 @@ func newRouteRegexp(path string) (*routeRegexp, error) {
 	// Backup the original.
 	template := path
 	// Now let's parse it.
-	defaultPattern := "[^/]+"
 	varsN := make([]string, len(idxs)/2)
 	varsR := make([]*regexp.Regexp, len(idxs)/2)
 	pattern := bytes.NewBufferString("")
@@ -63,7 +65,7 @@ func newRouteRegexp(path string) (*routeRegexp, error) {
 		end = idxs[i+1]
 		parts := strings.SplitN(path[idxs[i]+1:end-1], ":", 2)
 		name := parts[0]
-		patt := defaultPattern
+		patt := defaultVarPattern
 		if len(parts) == 2 {
 			patt = parts[1]
 		}
@@ -80,7 +82,7 @@ func newRouteRegexp(path string) (*routeRegexp, error) {
 
 		// Append variable name and compiled pattern.
 		varsN[i/2] = name
-		varsR[i/2], err = regexp.Compile(fmt.Sprintf("^%s$", patt))
+		varsR[i/2], err = regexp.Compile(varRegexp(patt))
 		if err != nil {
 			return nil, err
 		}
@@ -153,6 +155,11 @@ func varGroupName(idx int) string {
 	return "v" + strconv.Itoa(idx)
 }
 
+// varRegexp builds the regexp that validates the value of a variable.
+func varRegexp(pattern string) string {
+	return "^" + pattern + "$"
+}
+
 // braceIndices returns the first level curly brace indices from a string.
 // It returns an error in case of unbalanced braces.
 func braceIndices(s string) ([]int, error) {
@@ -176,6 +183,28 @@ func braceIndices(s string) ([]int, error) {
 		return nil, fmt.Errorf("mux: unbalanced braces in %q", s)
 	}
 	return idxs, nil
+}
+
+// hasDotSegment reports whether a variable would get the path segment "." or
+// ".." from path, alone or in a value of several segments. A variable with its
+// own pattern may still be a single ".", as for the separator {sep:[.-]}.
+func (route *routeRegexp) hasDotSegment(path string) bool {
+	if !strings.Contains(path, ".") {
+		return false
+	}
+	matches := route.regexp.FindStringSubmatchIndex(path)
+	for i, validator := range route.varsR {
+		value := path[matches[2*i+2]:matches[2*i+3]]
+		if value == "." && validator.String() != varRegexp(defaultVarPattern) {
+			continue
+		}
+		for segment := range strings.SplitSeq(value, "/") {
+			if segment == "." || segment == ".." {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (route *routeRegexp) extractRouteParams(path string, routeParams *RouteParams) {

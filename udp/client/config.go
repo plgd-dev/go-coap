@@ -1,7 +1,6 @@
 package client
 
 import (
-	"fmt"
 	"net"
 	"time"
 
@@ -52,9 +51,8 @@ var DefaultConfig = func() Config {
 		}
 		switch r.Code() {
 		case codes.GET, codes.POST, codes.PUT, codes.DELETE, codes.FETCH, codes.PATCH, codes.IPATCH:
-			if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
-				opts.Errors(fmt.Errorf("udp client: cannot set response: %w", err))
-			}
+			// This fails only when No-Response suppresses the response, as the peer asked.
+			_ = w.SetResponse(codes.NotFound, message.TextPlain, nil)
 		}
 	}
 	return opts

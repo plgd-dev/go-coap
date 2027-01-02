@@ -916,7 +916,12 @@ the package does not log. Applications can use the callback with their own
 logging framework.
 The round tripper receives the context, parsed target, and a copied
 CoAP message whose OSCORE option and ciphertext are unchanged. It should use a
-fresh connection per request unless it safely handles token collisions.
+fresh connection per request unless it safely handles token collisions. The
+Message ID of that message is unset (-1), as the ID of the client belongs to its
+own hop only. `Do` of a client connection assigns a new one; a round tripper that
+encodes UDP datagrams itself must set one. If clients share a connection to the
+target, they also share its Message IDs and its limits on parallel requests, so
+use `RateLimit` to bound what one client can take.
 Register `Forwarder.ServeCOAP` as a mux handler, for example as the router's
 default handler. The errors of the forwarder have no payload, except for the proxy
 identifier in 5.08 Hop Limit Reached.

@@ -255,3 +255,22 @@ func TestParseProxyURIAuthorityRoundTrips(t *testing.T) {
 		})
 	}
 }
+
+func TestParseProxyURIComponentLimit(t *testing.T) {
+	for _, tt := range []struct {
+		separator string
+		uri       string
+	}{
+		{separator: "/", uri: testOriginAuthority + strings.Repeat("/", maxProxyURIComponents)},
+		{separator: "&", uri: testOriginAuthority + "?" + strings.Repeat("&", maxProxyURIComponents-1)},
+	} {
+		target, err := ParseProxyURI(tt.uri)
+		if err != nil || len(target.Path)+len(target.Query) != maxProxyURIComponents {
+			t.Fatalf("%q: %d components, error = %v", tt.separator, len(target.Path)+len(target.Query), err)
+		}
+		_, err = ParseProxyURI(tt.uri + tt.separator)
+		if !errors.Is(err, ErrInvalidOSCOREMessage) || !errors.Is(err, message.ErrTooManyOptions) {
+			t.Fatalf("%q: error = %v, want ErrTooManyOptions", tt.separator, err)
+		}
+	}
+}

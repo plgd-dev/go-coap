@@ -143,7 +143,9 @@ func TestClosedConnectionDuringTransfer(t *testing.T) {
 			done := c.start(0x01, upload, c.do)
 			c.replyBlock(c.written(1), upload)
 			require.NoError(t, c.cc.Close())
-			require.EqualError(t, c.result(done), "connection was closed: context canceled")
+			// The request may see the end of the connection while it still waits
+			// for its acknowledgement, which adds to the message.
+			require.ErrorContains(t, c.result(done), "connection was closed: context canceled")
 		})
 	}
 }

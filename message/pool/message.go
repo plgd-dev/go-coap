@@ -346,7 +346,8 @@ func (r *Message) Options() message.Options {
 // (URI-Path segments must have maximal length of 255) the internal
 // buffer is expanded.
 // If the path is too long, but not valid then the function returns
-// ErrInvalidValueLength error.
+// ErrInvalidValueLength error. A path of more than 8192 segments returns
+// message.ErrTooManyOptions.
 func (r *Message) SetPath(p string) error {
 	r.prepareOptions()
 	// The segments of p never need more bytes than p itself, so make room up

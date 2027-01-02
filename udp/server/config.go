@@ -1,7 +1,6 @@
 package server
 
 import (
-	"fmt"
 	"reflect"
 	"time"
 
@@ -222,9 +221,8 @@ var DefaultConfig = func() Config {
 			w.Message().SetType(message.Reset)
 			return
 		}
-		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
-			opts.Errors(fmt.Errorf("udp server: cannot set response: %w", err))
-		}
+		// This fails only when No-Response suppresses the response, as the peer asked.
+		_ = w.SetResponse(codes.NotFound, message.TextPlain, nil)
 	}
 	return opts
 }()

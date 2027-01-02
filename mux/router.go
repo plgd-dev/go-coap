@@ -9,6 +9,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
@@ -51,6 +52,8 @@ func (f HandlerFunc) ServeCOAP(w ResponseWriter, r *Message) {
 // The request path is matched exactly as message.Options.Path returns it,
 // so empty segments are significant: "/a/" and "/a//b" do not match the
 // patterns "/a" and "/a/b".
+// A request whose variables would contain the path segment "." or ".." is not
+// matched, see RouteParams.
 // Router is also safe for concurrent access from multiple goroutines.
 type Router struct {
 	m              *sync.RWMutex
@@ -90,7 +93,8 @@ func NewRouter() *Router {
 			w.Message().SetType(message.Reset)
 			return
 		}
-		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
+		// A response that No-Response suppresses is no error: the peer asked for it.
+		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil && !errors.Is(err, noresponse.ErrMessageNotInterested) {
 			router.m.RLock()
 			errorHandler := router.errors
 			router.m.RUnlock()
@@ -158,6 +162,11 @@ func (r *Router) matchLocked(path string) (matchedRoute *Route, matchedPattern s
 			matchedRoute = &r
 			matchedPattern = pattern
 		}
+	}
+	// This is checked only for the selected route: a less specific one must not
+	// serve the request instead.
+	if matchedRoute != nil && matchedRoute.regexMatcher.hasDotSegment(path) {
+		return nil, ""
 	}
 	return matchedRoute, matchedPattern
 }

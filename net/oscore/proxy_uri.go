@@ -22,8 +22,13 @@ type ProxyTarget struct {
 	Query  []string
 }
 
+// maxProxyURIComponents is the maximum number of path segments and of query
+// components of a Proxy-Uri, as each of them becomes an option.
+const maxProxyURIComponents = 8 * message.MaxDecodedOptions
+
 // ParseProxyURI parses a coap or coaps Proxy-Uri and decomposes its path and
-// query into the components used by OSCORE and CoAP proxy processing.
+// query into the components used by OSCORE and CoAP proxy processing. More than
+// 8192 path segments or query components return message.ErrTooManyOptions.
 func ParseProxyURI(value string) (ProxyTarget, error) {
 	uri, err := url.Parse(value)
 	if err != nil {
@@ -105,6 +110,9 @@ func parseProxyPath(uri *url.URL) ([]string, []string, error) {
 	if escapedPath == "" {
 		escapedPath = uri.EscapedPath()
 	}
+	if strings.Count(escapedPath, "/") > maxProxyURIComponents {
+		return nil, nil, fmt.Errorf("%w: Proxy-Uri path: %w", ErrInvalidOSCOREMessage, message.ErrTooManyOptions)
+	}
 	if escapedPath != "" && escapedPath != "/" {
 		segments := strings.Split(strings.TrimPrefix(escapedPath, "/"), "/")
 		path := make([]string, 0, len(segments))
@@ -156,6 +164,9 @@ func removeDotSegments(segments []string) []string {
 }
 
 func parseProxyQuery(uri *url.URL) ([]string, error) {
+	if strings.Count(uri.RawQuery, "&") >= maxProxyURIComponents {
+		return nil, fmt.Errorf("%w: Proxy-Uri query: %w", ErrInvalidOSCOREMessage, message.ErrTooManyOptions)
+	}
 	if uri.RawQuery != "" {
 		queries := strings.Split(uri.RawQuery, "&")
 		decodedQueries := make([]string, 0, len(queries))

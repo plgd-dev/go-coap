@@ -1,7 +1,6 @@
 package server
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
@@ -57,9 +56,8 @@ var DefaultConfig = func() Config {
 		WriteTimeout:         5 * time.Second,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
-		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
-			opts.Errors(fmt.Errorf("server handler: cannot set response: %w", err))
-		}
+		// This fails only when No-Response suppresses the response, as the peer asked.
+		_ = w.SetResponse(codes.NotFound, message.TextPlain, nil)
 	}
 	return opts
 }()

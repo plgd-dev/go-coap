@@ -79,6 +79,62 @@ func TestRouterDoesNotMatchDotPathSegments(t *testing.T) {
 	}
 }
 
+// TestRouterVariablesHoldNoDotSegment checks that a variable of a part of a
+// segment gets neither "." nor ".." as a path segment, and that the request
+// then goes to the default handler instead of a less specific route.
+func TestRouterVariablesHoldNoDotSegment(t *testing.T) {
+	const (
+		fallback = "/{rest:.*}"
+		device   = "/dev-{id}/{resource}"
+	)
+	tests := []struct {
+		pattern string
+		path    string
+		vars    map[string]string // nil when the route must not match
+	}{
+		{pattern: device, path: "/dev-../keys"},
+		{pattern: device, path: "/dev-./keys"},
+		{pattern: "/dev-{id:.*}", path: "/dev-.."},
+		{pattern: "/{name}.d/{file}", path: "/...d/keys"},
+		{pattern: "/static{rest:.*}", path: "/static../a/b"},
+		{pattern: "/static{rest:.*}", path: "/static./a/b"},
+		{pattern: "/{first:.*}-end", path: "/a/..-end"},
+		{pattern: "/{x}{y}-end", path: "/..-end"},
+
+		{pattern: device, path: "/dev-1.2/..keys", vars: map[string]string{"id": "1.2", "resource": "..keys"}},
+		{pattern: device, path: "/dev-.../k", vars: map[string]string{"id": "...", "resource": "k"}},
+		{pattern: "/{a:[0-9]+}{sep:[.-]}{b:[0-9]+}", path: "/1.2", vars: map[string]string{"a": "1", "sep": ".", "b": "2"}},
+		{pattern: "/{a:[0-9]+}{sep:[.-]}{b:[0-9]+}", path: "/1-2", vars: map[string]string{"a": "1", "sep": "-", "b": "2"}},
+		{pattern: "/fixed../{file}", path: "/fixed../a", vars: map[string]string{"file": "a"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.pattern+" "+tt.path, func(t *testing.T) {
+			r := mux.NewRouter()
+			var handler string
+			r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) { handler = "default" })
+			r.HandleFunc(tt.pattern, func(mux.ResponseWriter, *mux.Message) { handler = tt.pattern })
+			r.HandleFunc(fallback, func(mux.ResponseWriter, *mux.Message) { handler = fallback })
+			wantHandler, wantPattern := tt.pattern, tt.pattern
+			if tt.vars == nil {
+				wantHandler, wantPattern = "default", ""
+			}
+
+			var params mux.RouteParams
+			route, pattern := r.Match(tt.path, &params)
+			require.Equal(t, tt.vars != nil, route != nil)
+			require.Equal(t, wantPattern, pattern)
+			require.Equal(t, tt.vars, params.Vars)
+
+			msg := pool.NewMessage(context.Background())
+			msg.MustSetPath(tt.path)
+			req := &mux.Message{Message: msg, RouteParams: new(mux.RouteParams)}
+			r.ServeCOAP(nil, req)
+			require.Equal(t, wantHandler, handler)
+			require.Equal(t, tt.vars, req.RouteParams.Vars)
+		})
+	}
+}
+
 func TestRouterInvalidPathMiddlewareCanReject(t *testing.T) {
 	r := mux.NewRouter()
 	r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) { t.Error("default handler should not run") })
