@@ -270,6 +270,11 @@ type replayHighWaterPendingFile struct {
 // directory that contains an allowed symlink, and an allowed symlink must be
 // owned by the current user or root.
 //
+// A lock file that group or others can open, or that another user owns, is
+// rejected, unless the store directory denies them search access. The store
+// sets the mode itself, but a file system such as vfat ignores that and must be
+// mounted with a private mask, such as umask=0077.
+//
 // A group-writable ancestor extends trust to every member of its group when
 // that group is the effective or a supplementary group of the process, such
 // as staff on macOS, the primary group of every local user. Members of such a

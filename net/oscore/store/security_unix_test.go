@@ -1704,3 +1704,68 @@ func TestNewHighWaterFileStoreRejectsMissingAllowedSymlink(t *testing.T) {
 		t.Fatalf("status of the symlink path = %v, want not exist", err)
 	}
 }
+
+func TestCheckPrivateStoreLock(t *testing.T) {
+	const euid, other = 1000, 1001
+	for _, tt := range []struct {
+		name    string
+		uid     uint32
+		mode    os.FileMode
+		wantErr string
+	}{
+		{name: "private lock", uid: euid, mode: 0o600},
+		{name: "lock of root", uid: 0, mode: 0o700},
+		{name: "lock of another user", uid: other, mode: 0o600, wantErr: "is not owned by"},
+		{name: "readable by group", uid: euid, mode: 0o640, wantErr: "0640"},
+		{name: "readable by others", uid: euid, mode: 0o604, wantErr: "0604"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkPrivateStoreLock("/lock", tt.uid, tt.mode, euid)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkPrivateStoreLock(%d, %v) error = %v, want nil", tt.uid, tt.mode, err)
+				}
+				return
+			}
+			requireErrorContains(t, err, `"/lock"`, tt.wantErr)
+		})
+	}
+}
+
+// TestHighWaterFileStoreLockOnFileSystemThatIgnoresChmod uses lock files whose
+// mode stays 0644 after a chmod that reports success, as on vfat.
+func TestHighWaterFileStoreLockOnFileSystemThatIgnoresChmod(t *testing.T) {
+	chmodStoreLock = func(file *os.File, _ os.FileMode) error { return file.Chmod(0o644) }
+	t.Cleanup(func() { chmodStoreLock = (*os.File).Chmod })
+	for _, tt := range []struct {
+		name    string
+		dirMode os.FileMode
+		wantErr bool
+	}{
+		{name: "private directory", dirMode: 0o700},
+		{name: "directory that others can only list", dirMode: 0o744},
+		{name: "directory that the group can enter", dirMode: 0o710, wantErr: true},
+		{name: "directory that others can enter", dirMode: 0o701, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := privateTempDir(t)
+			if err := os.Chmod(dir, tt.dirMode); err != nil {
+				t.Fatal(err)
+			}
+			store, err := NewHighWaterFileStore(dir, "lock-mode")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, sequenceErr := store.Reserve()
+			_, _, replayErr := store.LoadHighWater()
+			if !tt.wantErr {
+				if sequenceErr != nil || replayErr != nil {
+					t.Fatalf("Reserve error = %v, LoadHighWater error = %v, want nil", sequenceErr, replayErr)
+				}
+				return
+			}
+			requireErrorContains(t, sequenceErr, store.sequenceLock, "0644")
+			requireErrorContains(t, replayErr, store.replayLock, "0644")
+		})
+	}
+}

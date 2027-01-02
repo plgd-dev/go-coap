@@ -763,8 +763,11 @@ from the store path is an error; no directory is created in its place. In a
 Linux user namespace, all users and groups without a mapping share one overflow
 ID, so for a process that runs with that user or group these checks cannot tell
 it from other unmapped ones: map its IDs to others, or keep the store below
-directories that only root and the application can write. Windows rejects all
-reparse points. For Windows filesystem operations, each path ancestor is opened without
+directories that only root and the application can write. On Unix-like systems,
+a store is also rejected when other users can open its lock files. A file system
+that ignores `chmod`, such as vfat, must therefore be mounted with a private
+mask, such as `umask=0077`. Windows rejects all reparse points. For Windows
+filesystem operations, each path ancestor is opened without
 delete sharing and its ACL is checked while state files, lock files, temporary
 files, and renames are accessed. This blocks path-component replacement by
 untrusted principals during an operation. Trusted administrators and the
