@@ -111,6 +111,8 @@ type Config struct {
 	// LegacyACKBlock2Continuation is off by default; see
 	// options.WithLegacyACKBlock2Continuation.
 	LegacyACKBlock2Continuation bool
+	// MessageIDReuse is off by default; see options.WithMessageIDReuse.
+	MessageIDReuse bool
 	// QBlockwiseMode is Disabled by default. QBlockwiseSecure is set by the DTLS
 	// client integration and must not be set for a plain UDP transport.
 	QBlockwiseMode   blockwise.QBlockwiseMode

@@ -446,6 +446,9 @@ The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Set
 `options.WithUnmatchedResponseHandler` to claim them instead.
 
+A DTLS connection does not use a message ID again early either, see
+[Message ID reuse](../udp/udp.md#message-id-reuse).
+
 The UDP server's endpoint message ID cache does not apply to DTLS. A reconnect
 establishes a new DTLS session and CoAP connection, so the prior connection's
 duplicate-response cache is not retained; this does not imply MID reuse is

@@ -387,12 +387,12 @@ func TestConnPendingMessagesBoundAndExpire(t *testing.T) {
 	cc := NewConnWithOpts(session, &cfg)
 	now := time.Now()
 	for mid := int32(0); mid < int32(cfg.MaxPendingMessages); mid++ {
-		duplicate, err := cc.addPendingMessage(mid, uint64(mid)+1, now)
+		duplicate, err := cc.addPendingMessage(mid, uint64(mid)+1, 0, now)
 		require.NoError(t, err)
 		require.False(t, duplicate)
 	}
 	require.Equal(t, int(cfg.MaxPendingMessages), pendingMessageCount(cc))
-	duplicate, err := cc.addPendingMessage(0, 2000, now.Add(time.Second))
+	duplicate, err := cc.addPendingMessage(0, 2000, 0, now.Add(time.Second))
 	require.NoError(t, err)
 	require.True(t, duplicate, "duplicates must still be suppressed at capacity")
 
@@ -417,17 +417,17 @@ func TestConnPendingMessagesBoundAndExpire(t *testing.T) {
 	cc.CheckExpirations(now.Add(ExchangeLifetime))
 	require.Zero(t, pendingMessageCount(cc))
 
-	duplicate, err = cc.addPendingMessage(42, 2001, now)
+	duplicate, err = cc.addPendingMessage(42, 2001, 0, now)
 	require.NoError(t, err)
 	require.False(t, duplicate)
-	duplicate, err = cc.addPendingMessage(42, 2002, now.Add(ExchangeLifetime))
+	duplicate, err = cc.addPendingMessage(42, 2002, 0, now.Add(ExchangeLifetime))
 	require.NoError(t, err)
 	require.False(t, duplicate, "admission must reclaim expired state without a periodic runner")
 	cc.deletePendingMessage(42, 2001)
 	require.Equal(t, 1, pendingMessageCount(cc), "stale cleanup must preserve a reused MID")
 	cc.deletePendingMessage(42, 2002)
 	require.Zero(t, pendingMessageCount(cc))
-	_, err = cc.addPendingMessage(42, 2003, now)
+	_, err = cc.addPendingMessage(42, 2003, 0, now)
 	require.NoError(t, err)
 	require.NoError(t, cc.Close())
 	require.Zero(t, pendingMessageCount(cc))
@@ -436,17 +436,17 @@ func TestConnPendingMessagesBoundAndExpire(t *testing.T) {
 func TestConnPendingMessagesPruneOnlyAtCapacity(t *testing.T) {
 	cc := &Conn{maxPendingMessages: 2}
 	now := time.Now()
-	duplicate, err := cc.addPendingMessage(1, 1, now)
+	duplicate, err := cc.addPendingMessage(1, 1, 0, now)
 	require.NoError(t, err)
 	require.False(t, duplicate)
 
 	later := now.Add(ExchangeLifetime)
-	duplicate, err = cc.addPendingMessage(2, 2, later)
+	duplicate, err = cc.addPendingMessage(2, 2, 0, later)
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	require.Equal(t, 2, pendingMessageCount(cc), "below capacity admission must not scan expired entries")
 
-	duplicate, err = cc.addPendingMessage(3, 3, later)
+	duplicate, err = cc.addPendingMessage(3, 3, 0, later)
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	require.Equal(t, 2, pendingMessageCount(cc))
@@ -537,7 +537,7 @@ func testConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T, typ message.Ty
 
 	// The original of message 42 is still being processed; its response has
 	// been handed to the cache.
-	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	duplicate, err := cc.addPendingMessage(42, originalSequence, 0, time.Now())
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	resp := cc.AcquireMessage(context.Background())
@@ -672,7 +672,7 @@ func testConnCachedDuplicateNotProcessedAfterEviction(t *testing.T, typ message.
 
 	// The original of message 42 is still being processed; its response has
 	// been cached.
-	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	duplicate, err := cc.addPendingMessage(42, originalSequence, 0, time.Now())
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	resp := cc.AcquireMessage(context.Background())
@@ -717,7 +717,7 @@ func TestConnCachedDuplicateMarkNotInherited(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 
 	// An in-flight duplicate of message 42 whose response is cached.
-	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	duplicate, err := cc.addPendingMessage(42, originalSequence, 0, time.Now())
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	resp := cc.AcquireMessage(context.Background())
@@ -768,7 +768,7 @@ func TestConnPendingMessagesDisabled(t *testing.T) {
 	defer func() { require.NoError(t, session.Close()) }()
 	cc := NewConnWithOpts(session, &cfg)
 	for i := 0; i < 3; i++ {
-		duplicate, err := cc.addPendingMessage(42, uint64(i), time.Now())
+		duplicate, err := cc.addPendingMessage(42, uint64(i), 0, time.Now())
 		require.NoError(t, err)
 		require.False(t, duplicate)
 	}
@@ -924,7 +924,7 @@ func TestConnCachedDuplicateWaitsForOriginalLock(t *testing.T) {
 
 	// The original of message 42 has cached its piggybacked response and still
 	// holds the lock of its message ID.
-	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	duplicate, err := cc.addPendingMessage(42, originalSequence, 0, time.Now())
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	resp := cc.AcquireMessage(context.Background())
@@ -1349,4 +1349,153 @@ func TestConnNonRequestProcessedWhenCustomCacheDroppedResponse(t *testing.T) {
 			require.Equal(t, message.Reset, session.lastWritten().Type())
 		})
 	}
+}
+
+// The cached response is repeated only to a copy of the request it answers.
+// Another request with the same Message ID is neither answered nor handled.
+func TestConnCachedResponseIsRepeatedOnlyToCopyOfRequest(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	var handlerCalls atomic.Int32
+	completed := make(chan struct{}, 1)
+	cfg := DefaultConfig
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handlerCalls.Add(1)
+		if r.Code() == codes.DELETE {
+			return // answered with an Empty ACK
+		}
+		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(make([]byte, 1000))))
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	post := func(typ, fill byte) []byte {
+		return append([]byte{typ, 0x02, 0x30, 0x01, 0xff}, bytes.Repeat([]byte{fill}, 400)...)
+	}
+	const con, non = 0x40, 0x50
+	processAndWait(t, cc, completed, post(non, 'a'))
+	require.Equal(t, 1, session.writtenCount())
+
+	for _, other := range [][]byte{
+		{non, 0x02, 0x30, 0x01},
+		{con, 0x01, 0x30, 0x01},
+		post(non, 'b'),
+	} {
+		require.NoError(t, cc.Process(nil, other))
+		waitForNoPendingMessages(t, cc)
+		require.Empty(t, completed)
+		require.Equal(t, 1, session.writtenCount())
+	}
+
+	processAndWait(t, cc, completed, post(non, 'a'))
+	require.Equal(t, 2, session.writtenCount())
+	processAndWait(t, cc, completed, post(con, 'a')) // a copy sent as CON
+	require.Equal(t, 3, session.writtenCount())
+	require.Equal(t, int32(1), handlerCalls.Load())
+
+	// A CON response with that Message ID is acknowledged, as any duplicate that
+	// is not a request.
+	processAndWait(t, cc, completed, marshalNonRequest(t, message.Confirmable, codes.Content, 0x3001))
+	require.Equal(t, 4, session.writtenCount())
+	requireEmptyAck(t, session.lastWritten(), 0x3001)
+
+	// An Empty ACK is repeated only to a copy too: with it, the sender of
+	// another request would wait for a response that never comes.
+	processAndWait(t, cc, completed, []byte{con, 0x04, 0x30, 0x02, 0xff, 'a'})
+	require.NoError(t, cc.Process(nil, []byte{con, 0x04, 0x30, 0x02}))
+	waitForNoPendingMessages(t, cc)
+	require.Empty(t, completed)
+	require.Equal(t, 5, session.writtenCount())
+	processAndWait(t, cc, completed, []byte{con, 0x04, 0x30, 0x02, 0xff, 'a'})
+	require.Equal(t, 6, session.writtenCount())
+	requireEmptyAck(t, session.lastWritten(), 0x3002)
+	require.Equal(t, int32(2), handlerCalls.Load())
+}
+
+// Only the type may differ in a copy: the first byte also has the token length.
+func TestRequestDigestCoversTokenLength(t *testing.T) {
+	con := []byte{0x40, 0x01, 0x12, 0x34, 0xb1, 0x61}
+	non := append([]byte{0x50}, con[1:]...)
+	withToken := append([]byte{0x42}, con[1:]...)
+	require.Equal(t, requestDigest(con), requestDigest(non))
+	require.NotEqual(t, requestDigest(con), requestDigest(withToken))
+	require.Zero(t, requestDigest(nil))
+}
+
+// storeAfterReadCache runs store after the first read of the response state.
+type storeAfterReadCache struct {
+	*messageCache
+	store func()
+}
+
+func (c *storeAfterReadCache) answeredRequest(key string, now time.Time) (responseState, uint64) {
+	state, request := c.messageCache.answeredRequest(key, now)
+	if store := c.store; store != nil {
+		c.store = nil
+		store()
+	}
+	return state, request
+}
+
+// The response to a request may be cached while another request with its
+// Message ID is admitted. The other request still does not get it.
+func TestConnResponseCachedDuringAdmissionOfAnotherRequest(t *testing.T) {
+	const mid = 0x3001
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &DefaultConfig)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	sequence := cc.Sequence()
+	_, err := cc.addPendingMessage(mid, sequence, requestDigest([]byte{0x40, 0x02, 0x30, 0x01, 0xff, 'a'}), time.Now())
+	require.NoError(t, err)
+	cc.responseMsgCache = &storeAfterReadCache{messageCache: newMessageCache(), store: func() {
+		resp := pool.NewMessage(context.Background())
+		resp.SetType(message.Acknowledgement)
+		resp.SetCode(codes.Content)
+		resp.SetMessageID(mid)
+		assert.NoError(t, cc.addResponseToCache(mid, resp))
+	}}
+
+	other := []byte{0x40, 0x02, 0x30, 0x01, 0xff, 'b'}
+	req := cc.AcquireMessage(context.Background())
+	_, err = req.UnmarshalWithDecoder(coder.DefaultCoder, other)
+	require.NoError(t, err)
+	require.False(t, cc.admitDuplicate(req, requestDigest(other), true))
+	cc.ReleaseMessage(req)
+	require.True(t, cc.hasCachedResponse(mid))
+}
+
+// Connections made with the same WithMessageIDCounter option share the counter,
+// but each knows only its own uses of the IDs.
+func TestMessageIDCounterOptionKeepsUsesPerConnection(t *testing.T) {
+	cfg := DefaultConfig
+	option := WithMessageIDCounter(new(atomic.Uint32))
+	newConn := func() *Conn {
+		session := newRecordingSession()
+		cc := NewConnWithOpts(session, &cfg, option)
+		t.Cleanup(func() {
+			require.NoError(t, cc.Close())
+			require.NoError(t, session.Close())
+		})
+		return cc
+	}
+	first, second := newConn(), newConn()
+	for range 1 << 16 {
+		first.GetMessageID()
+	}
+	write := func(cc *Conn) error {
+		req := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetToken(message.Token{1})
+		req.SetType(message.NonConfirmable)
+		return cc.WriteMessage(req)
+	}
+	require.ErrorIs(t, write(first), ErrMessageIDsInUse)
+	require.NoError(t, write(second))
 }

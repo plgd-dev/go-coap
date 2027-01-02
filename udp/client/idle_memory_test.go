@@ -57,7 +57,7 @@ func TestCheckExpirationsReleasesEmptyPendingMessages(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 	now := time.Now()
 
-	_, err := cc.addPendingMessage(7, 1, now)
+	_, err := cc.addPendingMessage(7, 1, 0, now)
 	require.NoError(t, err)
 	cc.CheckExpirations(now)
 	require.Equal(t, 1, pendingMessageCount(cc))
@@ -69,7 +69,7 @@ func TestCheckExpirationsReleasesEmptyPendingMessages(t *testing.T) {
 	cc.pendingMessagesMutex.Unlock()
 	require.True(t, released)
 
-	duplicate, err := cc.addPendingMessage(7, 2, now)
+	duplicate, err := cc.addPendingMessage(7, 2, 0, now)
 	require.NoError(t, err)
 	require.False(t, duplicate)
 	require.Equal(t, 1, pendingMessageCount(cc))

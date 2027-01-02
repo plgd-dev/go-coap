@@ -461,15 +461,15 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			cc.oscoreRequests.add(&udpOSCOREMessage{mid: mid, expires: time.Now().Add(time.Minute)})
 		}},
 		{name: "Message ID of a message being handled", setup: func(cc *Conn, _ *pool.Message) {
-			_, err := cc.addPendingMessage(mid, 1, time.Now())
+			_, err := cc.addPendingMessage(mid, 1, 0, time.Now())
 			require.NoError(t, err)
 		}},
 		{name: "Message ID of a verified response being handled", setup: func(cc *Conn, _ *pool.Message) {
-			_, err := cc.addPendingMessage(verifiedResponseID(mid), 1, time.Now())
+			_, err := cc.addPendingMessage(verifiedResponseID(mid), 1, 0, time.Now())
 			require.NoError(t, err)
 		}},
 		{name: "Message ID of a verified request being handled", setup: func(cc *Conn, _ *pool.Message) {
-			_, err := cc.addPendingMessage(verifiedMessageID(mid), 1, time.Now())
+			_, err := cc.addPendingMessage(verifiedMessageID(mid), 1, 0, time.Now())
 			require.NoError(t, err)
 		}},
 		{name: "Message ID of an answered verified response", setup: func(cc *Conn, _ *pool.Message) {
@@ -827,7 +827,7 @@ func TestPlaintextResponseWithMessageIDOfVerifiedResponseIsNotReset(t *testing.T
 					require.Equal(t, message.Reset, receiveConfirmablePlaintext(t, cc, token, mid, test.block2).Type())
 					return
 				}
-				_, err := cc.addPendingMessage(verifiedResponseID(mid), 1, time.Now())
+				_, err := cc.addPendingMessage(verifiedResponseID(mid), 1, 0, time.Now())
 				require.NoError(t, err)
 				session, ok := cc.session.(*recordingSession)
 				require.True(t, ok)

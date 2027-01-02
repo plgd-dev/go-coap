@@ -51,13 +51,17 @@ func isEmptyAckState(state responseState) bool {
 // recognise a duplicate whose response was evicted (RFC 7252 §4.5) and
 // anchor the lifetime of a response at the receipt of its request.
 type responseTracker interface {
-	responseState(key string, now time.Time) responseState
+	// answeredRequest returns the state of the response, and the digest of the
+	// request that it answers. The digest is zero if it is not known, or if no
+	// response is cached.
+	answeredRequest(key string, now time.Time) (responseState, uint64)
 	// storeReceived stores msg as Store does, but it expires ExchangeLifetime
 	// after receivedAt, the time the request was received; zero means now. It
 	// takes the place of a response stored earlier with the same or a lower
 	// order, unless order is zero. It reports whether msg was stored: not when
 	// it keeps the earlier response, or when msg has expired already.
-	storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) (bool, error)
+	// request is the digest of the request, zero if it is not known.
+	storeReceived(key string, msg *pool.Message, receivedAt time.Time, order, request uint64) (bool, error)
 }
 
 type messageCacheEntry struct {
@@ -67,6 +71,7 @@ type messageCacheEntry struct {
 	expires    time.Time
 	order      uint64
 	emptyAck   bool
+	request    uint64 // digest of the request, zero if not known
 	prev, next *messageCacheEntry
 }
 
@@ -139,11 +144,11 @@ func (m *messageCache) Load(key string, msg *pool.Message) (bool, error) {
 // Store stores a message in the cache. The first response stored for a key
 // is kept until it expires.
 func (m *messageCache) Store(key string, msg *pool.Message) error {
-	_, err := m.storeReceived(key, msg, time.Time{}, 0)
+	_, err := m.storeReceived(key, msg, time.Time{}, 0, 0)
 	return err
 }
 
-func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt time.Time, order uint64) (bool, error) {
+func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt time.Time, order, request uint64) (bool, error) {
 	marshaledResp, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return false, err
@@ -178,7 +183,7 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 	copy(cacheMsg, marshaledResp)
 	// Insert first: the response of a late store may itself be the one that
 	// expires first, and then it is the one evicted.
-	m.insert(&messageCacheEntry{key: key, data: cacheMsg, options: len(msg.Options()), expires: expires, order: order, emptyAck: emptyAck})
+	m.insert(&messageCacheEntry{key: key, data: cacheMsg, options: len(msg.Options()), expires: expires, order: order, emptyAck: emptyAck, request: request})
 	for uint64(len(m.entries)) > uint64(m.maxEntries) {
 		evicted := m.front
 		m.remove(evicted)
@@ -250,22 +255,27 @@ func (m *messageCache) addTombstone(entry *messageCacheEntry, now time.Time) {
 // responseState reports whether a response to the message ID key is cached,
 // or was evicted before it expired and its tombstone is still live.
 func (m *messageCache) responseState(key string, now time.Time) responseState {
+	state, _ := m.answeredRequest(key, now)
+	return state
+}
+
+func (m *messageCache) answeredRequest(key string, now time.Time) (responseState, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if entry, ok := m.entries[key]; ok && !isExpired(entry.expires, now) {
 		if entry.emptyAck {
-			return responseCachedEmptyAck
+			return responseCachedEmptyAck, entry.request
 		}
-		return responseCached
+		return responseCached, entry.request
 	}
 	if m.tombstones == nil {
-		return responseUnknown
+		return responseUnknown, 0
 	}
 	mid, err := strconv.ParseUint(key, 10, 16)
 	if err != nil {
-		return responseUnknown
+		return responseUnknown, 0
 	}
-	return m.tombstones.state(uint16(mid), now)
+	return m.tombstones.state(uint16(mid), now), 0
 }
 
 // CheckExpirations removes expired responses and tombstones.

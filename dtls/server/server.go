@@ -367,6 +367,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.MaxPendingMessages = s.cfg.MaxPendingMessages
 	cfg.ResponseMessageCacheMaxEntries = s.cfg.ResponseMessageCacheMaxEntries
 	cfg.LegacyACKBlock2Continuation = s.cfg.LegacyACKBlock2Continuation
+	cfg.MessageIDReuse = s.cfg.MessageIDReuse
 	cfg.QBlockwiseMode = s.cfg.QBlockwiseMode
 	cfg.QBlockwiseConfig = s.cfg.QBlockwiseConfig
 	cfg.QBlockwiseSecure = true

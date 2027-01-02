@@ -118,6 +118,8 @@ type Config struct {
 	// LegacyACKBlock2Continuation is off by default; see
 	// options.WithLegacyACKBlock2Continuation.
 	LegacyACKBlock2Continuation bool
+	// MessageIDReuse is off by default; see options.WithMessageIDReuse.
+	MessageIDReuse bool
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
 	// QBlockwiseMode is Disabled by default.

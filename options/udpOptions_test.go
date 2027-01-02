@@ -74,6 +74,22 @@ func TestLegacyACKBlock2ContinuationOption(t *testing.T) {
 	require.True(t, dtlsCfg.LegacyACKBlock2Continuation)
 }
 
+func TestMessageIDReuseOption(t *testing.T) {
+	clientCfg := client.DefaultConfig
+	udpCfg := udpServer.DefaultConfig
+	dtlsCfg := dtlsServer.DefaultConfig
+	require.False(t, clientCfg.MessageIDReuse)
+	require.False(t, udpCfg.MessageIDReuse)
+	require.False(t, dtlsCfg.MessageIDReuse)
+	opt := options.WithMessageIDReuse()
+	opt.UDPClientApply(&clientCfg)
+	opt.UDPServerApply(&udpCfg)
+	opt.DTLSServerApply(&dtlsCfg)
+	require.True(t, clientCfg.MessageIDReuse)
+	require.True(t, udpCfg.MessageIDReuse)
+	require.True(t, dtlsCfg.MessageIDReuse)
+}
+
 func TestUDPServerEvictIdleConnectionsOption(t *testing.T) {
 	cfg := udpServer.DefaultConfig
 	require.Equal(t, udpServer.DefaultEvictIdleConnectionsAfter, cfg.EvictIdleConnectionsAfter)

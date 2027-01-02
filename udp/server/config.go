@@ -298,6 +298,8 @@ type Config struct {
 	// LegacyACKBlock2Continuation is off by default; see
 	// options.WithLegacyACKBlock2Continuation.
 	LegacyACKBlock2Continuation bool
+	// MessageIDReuse is off by default; see options.WithMessageIDReuse.
+	MessageIDReuse bool
 	// EvictIdleConnectionsAfter lets a server at MaxConnections admit a new peer
 	// by evicting a connection that has neither received nor sent a datagram for
 	// this long and has no work in flight: no active handler, no received
@@ -325,7 +327,8 @@ type Config struct {
 	// EndpointMessageIDCache configures retained per-peer outgoing MID sequences.
 	// Active peers and peers whose last connection closed less than
 	// client.ExchangeLifetime ago cannot be evicted.
-	// MID wraparound, caller-assigned IDs and process restarts are not tracked.
+	// Caller-assigned IDs and process restarts are not tracked. Replies and pings
+	// may repeat an ID early, see client.ErrMessageIDsInUse.
 	EndpointMessageIDCache EndpointMessageIDCacheConfig
 	// ClosingConnectionsLimit bounds admission of new connections while closed
 	// connections are still closing (see ClosingConnectionsLimitConfig).

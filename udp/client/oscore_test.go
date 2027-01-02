@@ -2373,6 +2373,99 @@ func TestOSCOREReplayRecoveryChallengeIsRepeatedWithoutCache(t *testing.T) {
 	}
 }
 
+// The Echo challenge answers a request reassembled from Outer Block-wise
+// blocks. A retransmission of the last block gets it again, until the lifetime
+// of the last block ends.
+func TestReassembledOSCOREReplayRecoveryChallengeIsRepeatedToLastBlock(t *testing.T) {
+	const firstMID, lastMID = 0x4322, 0x4323
+	masterSecret := []byte("reassembled OSCORE replay-recovery challenge")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		RequireEchoRecovery:          true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+	require.NoError(t, err)
+
+	session := newRecordingSession()
+	defer session.Close()
+	completed := make(chan struct{}, 1)
+	const waited = 100 * time.Second
+	var expires time.Time
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.OSCOREOuterBlockwise = true
+	cfg.Errors = nil
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		// The message waited in the receive queue.
+		cc.pendingMessagesMutex.Lock()
+		pending := cc.pendingMessages[req.MessageID()]
+		pending.expires = pending.expires.Add(-waited)
+		cc.pendingMessages[req.MessageID()] = pending
+		expires = pending.expires
+		cc.pendingMessagesMutex.Unlock()
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(error) {}, nil)
+	}))
+	defer cc.Close()
+
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.POST, Token: message.Token{0x44}, Payload: make([]byte, 100),
+		Type: message.Confirmable, MessageID: firstMID,
+	})
+	require.NoError(t, err)
+	block := func(mid int32, num int64, more bool, payload []byte) []byte {
+		value, errB := blockwise.EncodeBlockOption(blockwise.SZX64, num, more)
+		require.NoError(t, errB)
+		m := pool.NewMessage(context.Background())
+		m.SetMessage(protected)
+		m.SetMessageID(mid)
+		m.SetOptionUint32(message.Block1, value)
+		m.SetBody(bytes.NewReader(payload))
+		datagram, errB := m.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errB)
+		return datagram
+	}
+	challenges := func(mid int32) int {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		count := 0
+		for _, m := range session.written {
+			if m.HasOption(message.OSCORE) && m.MessageID() == mid {
+				count++
+			}
+		}
+		return count
+	}
+	processAndWait(t, cc, completed, block(firstMID, 0, true, protected.Payload[:64]))
+	require.Zero(t, challenges(firstMID))
+	require.Zero(t, challenges(lastMID))
+	last := block(lastMID, 1, false, protected.Payload[64:])
+	processAndWait(t, cc, completed, last)
+	require.Equal(t, 1, challenges(lastMID))
+	cache, ok := cc.responseMsgCache.(*messageCache)
+	require.True(t, ok)
+	require.Equal(t, expires, entryExpiration(cache, strconv.Itoa(lastMID)),
+		"the challenge expires with the last block, not later by the time that block waited")
+	require.NoError(t, cc.Process(nil, last))
+	require.Eventually(t, func() bool { return challenges(lastMID) == 2 }, time.Second, time.Millisecond)
+	require.Zero(t, challenges(firstMID))
+}
+
 func TestDuplicateOSCOREProcessingErrorRetransmitsCachedResponse(t *testing.T) {
 	const mid = 0x4324
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
