@@ -75,6 +75,7 @@ type Conn struct {
 	tcpSignalReceivedHandler        TCPSignalReceivedHandler
 	handlerMutex                    sync.RWMutex
 	peerBlockWiseTranferEnabled     atomic.Bool
+	maxUnsplitBodySize              int64
 
 	receivedMessageReader *client.ReceivedMessageReader[*Conn]
 
@@ -532,6 +533,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreErrorResponses:            cfg.OSCOREErrorResponses,
 		oscoreMaxObservations:           cfg.OSCOREMaxObservations,
 		oscoreExchangeTimeout:           cfg.OSCOREExchangeTimeout,
+		maxUnsplitBodySize:              cfg.MaxUnsplitBodySize,
 		oscoreExchanges:                 oscore.NewExchangeTracker[tcpOSCOREExchange](),
 		oscoreRequiredResponses:         oscore.NewResponseRequirements(),
 		oscoreObservations:              make(map[string]tcpOSCORERequestContext),
@@ -557,6 +559,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		closeSocket: cfg.CloseSocket, inactivityMonitor: cfgOpts.InactivityMonitor,
 		requestMonitor: cfgOpts.RequestMonitor, connectionCacheSize: cfg.ConnectionCacheSize,
 		messagePool: cfg.MessagePool, writeTimeout: cfg.WriteTimeout,
+		requirePeerCSM: cfg.RequirePeerCSM,
 	})
 	cc.session = session
 	if cc.processReceivedMessage == nil {
@@ -674,6 +677,9 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	if err := cc.checkUnsplitBodySize(req); err != nil {
+		return nil, &client.RequestNotSentError{Err: err}
+	}
 	if cc.blockWise == nil {
 		return cc.doInternal(req)
 	}
@@ -691,6 +697,83 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 		return cc.blockWise.DoUnsplit(req, cc.RemoteAddr(), cc.doInternal)
 	}
 	return cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.maxMessageSize, cc.RemoteAddr(), cc.doInternal)
+}
+
+// sendsBlocks reports whether a large body is sent in blocks: block-wise
+// transfer is enabled and the peer announced it in its CSM (RFC 8323 section
+// 5.3.2).
+func (cc *Conn) sendsBlocks() bool {
+	return cc.blockWise != nil && cc.peerBlockWiseTranferEnabled.Load()
+}
+
+// checkUnsplitBodySize returns an error that wraps
+// blockwise.ErrRequestEntityTooLarge when msg would be sent whole although its
+// body is over the limit for that.
+func (cc *Conn) checkUnsplitBodySize(msg *pool.Message) error {
+	if cc.sendsBlocks() {
+		return nil
+	}
+	return cc.checkWholeBodySize(msg)
+}
+
+// checkWholeBodySize is checkUnsplitBodySize for msg that is not split any more.
+// The body of a request with Block1, or of a response with Block2, is a block,
+// sent to a peer that asked for blocks without having announced them. The other
+// option of the two tells nothing about the body of msg (RFC 7959 section 2.1).
+func (cc *Conn) checkWholeBodySize(msg *pool.Message) error {
+	block := message.Block2
+	if codes.IsRequestClassCode(msg.Code()) {
+		block = message.Block1
+	}
+	if cc.maxUnsplitBodySize <= 0 || msg.HasOption(block) {
+		return nil
+	}
+	size, err := msg.BodySize()
+	if err != nil {
+		return fmt.Errorf("cannot get size of body: %w", err)
+	}
+	if size > cc.maxUnsplitBodySize {
+		return fmt.Errorf("%w: body of %d bytes cannot be sent in blocks and is over the limit of %d", blockwise.ErrRequestEntityTooLarge, size, cc.maxUnsplitBodySize)
+	}
+	return nil
+}
+
+// refuseWholeReply reports the message that a handler set in w if it is sent
+// whole and is over the limit of checkWholeBodySize, and replaces a response with
+// 5.00 (Internal Server Error); a request, which only the handler of a response
+// sends, is dropped. It runs before the message is protected, so its body is never
+// copied. A message that is not written anyway (see shouldWriteHandlerMessage) is
+// left alone.
+//
+// The message itself tells whether block-wise split it, as one that it splits
+// carries a Block option: the CSM of the peer may have arrived only while the
+// handler ran, and a handler that a processor passes may not use block-wise at
+// all.
+func (cc *Conn) refuseWholeReply(w *responsewriter.ResponseWriter[*Conn], reqIsRequest bool) {
+	msg := w.Message()
+	if cc.maxUnsplitBodySize <= 0 || !msg.IsModified() ||
+		reqIsRequest && !codes.IsResponseClassCode(msg.Code()) ||
+		!reqIsRequest && !codes.IsRequestClassCode(msg.Code()) {
+		return
+	}
+	if cc.sendsBlocks() {
+		if size, err := msg.BodySize(); err == nil && size <= cc.blockwiseSZX.Size() {
+			// It fits in one block, so block-wise does not split it either.
+			return
+		}
+	}
+	err := cc.checkWholeBodySize(msg)
+	if err == nil {
+		return
+	}
+	cc.Session().errors(fmt.Errorf("cannot write response to %v: %w", cc.RemoteAddr(), err))
+	if !reqIsRequest {
+		msg.SetModified(false)
+		return
+	}
+	// An error only tells that the No-Response option of the request suppresses
+	// the 5.00: nothing is sent then.
+	_ = w.SetResponse(codes.InternalServerError, message.TextPlain, nil)
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
@@ -2215,7 +2298,10 @@ func (cc *Conn) WriteMessage(req *pool.Message) error {
 	if cc.isOSCOREResponse(req) && req.HasOption(message.OSCORE) {
 		return &client.RequestNotSentError{Err: oscore.ErrNestedOSCOREOption}
 	}
-	if !cc.peerBlockWiseTranferEnabled.Load() || cc.blockWise == nil {
+	if err := cc.checkUnsplitBodySize(req); err != nil {
+		return &client.RequestNotSentError{Err: err}
+	}
+	if !cc.sendsBlocks() {
 		if cc.isOSCOREResponse(req) {
 			return cc.writeResponseCopy(req)
 		}
@@ -2798,6 +2884,8 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 	if reqIsRequest {
 		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), cc.session.errors)
 	}
+	// Also for a response that such a handler sets.
+	cc.refuseWholeReply(w, reqIsRequest)
 	defer cc.ReleaseMessage(w.Message())
 	cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	// A response with code Empty is no response: over TCP nothing is sent,

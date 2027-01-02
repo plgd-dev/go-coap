@@ -365,7 +365,7 @@ func TestServerKeepAliveMonitor(t *testing.T) {
 
 	data, err := p.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	_, err = cc.Write(data)
+	_, err = cc.Write(append(emptyCSM(), data...))
 	require.NoError(t, err)
 
 	err = checkClose.Acquire(ctx, 1)

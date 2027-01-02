@@ -52,8 +52,16 @@ type Config struct {
 	DisablePeerTCPSignalMessageCSMs bool
 	CloseSocket                     bool
 	DisableTCPSignalMessageCSM      bool
-	CSMExchangeTimeout              time.Duration
-	OSCOREExchangeTimeout           time.Duration
+	// RequirePeerCSM aborts the connection when the first message of the peer
+	// is not a CSM (RFC 8323 section 5.3). The server sets it, unless
+	// DisablePeerTCPSignalMessageCSMs is set.
+	RequirePeerCSM        bool
+	CSMExchangeTimeout    time.Duration
+	OSCOREExchangeTimeout time.Duration
+	// MaxUnsplitBodySize limits the body of a message that is sent whole
+	// because it cannot be sent in blocks; nonpositive values, the default,
+	// disable the limit. See options.WithMaxUnsplitBodySize.
+	MaxUnsplitBodySize int64
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	// On TCP and TLS it bounds waiting for other writes and for the TLS
 	// handshake, and then the write of the message from its start, so one

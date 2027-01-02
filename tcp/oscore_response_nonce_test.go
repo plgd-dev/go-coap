@@ -79,7 +79,7 @@ func TestOSCORETCPResponseNonceAfterRestart(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = conn.Close() }()
 		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
-		_, err = conn.Write(frame)
+		_, err = conn.Write(append(emptyCSM(), frame...))
 		require.NoError(t, err)
 		var received []byte
 		buf := make([]byte, 1024)

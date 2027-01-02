@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
+	"github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +73,92 @@ func readFramesUntilClose(t *testing.T, conn net.Conn, deadline time.Time) ([]co
 	data, readErr := readUntilClose(conn, deadline)
 	gotCodes, payloads := decodeFrames(t, data, readErr)
 	return gotCodes, payloads, readErr
+}
+
+// emptyCSM returns the CSM that a client has to send first, without options.
+func emptyCSM() []byte {
+	return []byte{0x00, byte(codes.CSM)}
+}
+
+// The first message of a client must be a CSM, over TCP and TLS. Otherwise the
+// server sends an Abort and its handler gets nothing.
+func TestServerRequiresCSMFirst(t *testing.T) {
+	get := []byte{0x00, byte(codes.GET)}
+	for _, tt := range []struct {
+		name    string
+		data    []byte
+		opts    []server.Option
+		handled bool
+		// silent tells that the server closes the connection without an Abort.
+		silent bool
+	}{
+		{name: "CSM", data: append(emptyCSM(), get...), handled: true},
+		{name: "request", data: get},
+		{name: "empty message", data: slices.Concat([]byte{0x00, byte(codes.Empty)}, emptyCSM(), get)},
+		{name: "ping", data: slices.Concat([]byte{0x00, byte(codes.Ping)}, emptyCSM(), get)},
+		{name: "abort", data: slices.Concat([]byte{0x00, byte(codes.Abort)}, emptyCSM(), get), silent: true},
+		// It decodes as a message with code 2.21 and one option.
+		{name: "HTTP", data: append([]byte("PUT /pu"), get...)},
+		{
+			name: "request to a server that ignores the CSM", data: get,
+			opts: []server.Option{options.WithDisablePeerTCPSignalMessageCSMs()}, handled: true,
+		},
+	} {
+		for _, secure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/TLS=%t", tt.name, secure), func(t *testing.T) {
+				testServerFirstMessage(t, tt.data, secure, tt.opts, tt.handled, tt.silent)
+			})
+		}
+	}
+}
+
+func testServerFirstMessage(t *testing.T, data []byte, secure bool, opts []server.Option, handled, silent bool) {
+	var listener server.Listener
+	var addr net.Addr
+	serverCfg, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	if secure {
+		l, errL := coapNet.NewTLSListener("tcp4", "127.0.0.1:0", serverCfg)
+		require.NoError(t, errL)
+		listener, addr = l, l.Addr()
+	} else {
+		l, errL := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
+		require.NoError(t, errL)
+		listener, addr = l, l.Addr()
+	}
+	var requests atomic.Int32
+	s := tcp.NewServer(append(opts, options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		requests.Add(1)
+		assert.NoError(t, w.Conn().Close())
+	}))...)
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	defer func() {
+		s.Stop()
+		require.NoError(t, <-served)
+	}()
+
+	conn, err := net.Dial("tcp4", addr.String())
+	require.NoError(t, err)
+	if secure {
+		conn = tls.Client(conn, clientCfg)
+	}
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Write(data)
+	require.NoError(t, err)
+	gotCodes, payloads, _ := readFramesUntilClose(t, conn, time.Now().Add(8*time.Second))
+	if handled {
+		require.EqualValues(t, 1, requests.Load())
+		require.NotContains(t, gotCodes, codes.Abort)
+		return
+	}
+	require.Zero(t, requests.Load())
+	if silent {
+		require.Equal(t, []codes.Code{codes.CSM}, gotCodes)
+		return
+	}
+	require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
+	require.Equal(t, "first message is not a CSM", string(payloads[1]))
 }
 
 func TestServerSendsAbortOnMalformedMessage(t *testing.T) {

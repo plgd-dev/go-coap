@@ -42,7 +42,10 @@ type Session struct {
 	connectionCacheSize        uint16
 	disableTCPSignalMessageCSM bool
 	closeSocket                bool
-	writeTimeout               time.Duration
+	// expectCSM is set until the first message of the peer, which must be a CSM,
+	// is received. Only Run uses it.
+	expectCSM    bool
+	writeTimeout time.Duration
 	// abortTimeout bounds each step of rejecting a malformed message; zero
 	// means defaultAbortTimeout.
 	abortTimeout time.Duration
@@ -79,6 +82,7 @@ type sessionConfig struct {
 	connectionCacheSize        uint16
 	messagePool                *pool.Pool
 	writeTimeout               time.Duration
+	requirePeerCSM             bool
 }
 
 func newSession(cfg sessionConfig) *Session {
@@ -111,6 +115,7 @@ func newSession(cfg sessionConfig) *Session {
 		connectionCacheSize:        cfg.connectionCacheSize,
 		messagePool:                cfg.messagePool,
 		writeTimeout:               cfg.writeTimeout,
+		expectCSM:                  cfg.requirePeerCSM,
 	}
 
 	if !cfg.disableTCPSignalMessageCSM {
@@ -473,6 +478,25 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize
 	return false, nil
 }
 
+// checkFirstMessage returns an error if the peer must send a CSM first (RFC 8323
+// section 5.3) and req is its first message and another one. The bytes of a
+// client of another protocol, such as HTTP, may also form valid messages, and
+// must not reach the handler.
+func (s *Session) checkFirstMessage(req *pool.Message) error {
+	if !s.expectCSM {
+		return nil
+	}
+	s.expectCSM = false
+	if req.Code() == codes.CSM {
+		return nil
+	}
+	return &malformedMessageError{
+		err:        fmt.Errorf("first message is %v, not a CSM", req.Code()),
+		code:       req.Code(),
+		diagnostic: "first message is not a CSM",
+	}
+}
+
 func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	for buffer.Len() > 0 {
 		req, requestSize, ready, err := s.decodeMessageFromBuffer(buffer)
@@ -482,7 +506,13 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 		if !ready {
 			return nil
 		}
+		// Before the message is handled, which may take long.
+		shrinkBufferIfNecessary(buffer, s.connectionCacheSize)
 
+		if err = s.checkFirstMessage(req); err != nil {
+			s.messagePool.ReleaseMessage(req)
+			return err
+		}
 		drop, err := s.handleReceivedRequest(cc, req, requestSize)
 		if err != nil {
 			s.messagePool.ReleaseMessage(req)
@@ -597,11 +627,26 @@ func (s *Session) sendCSM() error {
 	return s.WriteMessage(req)
 }
 
-func shrinkBufferIfNecessary(buffer *bytes.Buffer, maxCap uint16) *bytes.Buffer {
-	if buffer.Len() == 0 && buffer.Cap() > int(maxCap) {
-		buffer = bytes.NewBuffer(make([]byte, 0, maxCap))
+// maxGrownBufferFactor is how many times larger than the connection cache size
+// the buffer may stay while it holds the start of the next message. One read
+// into a buffer that is not empty grows it about three times, so messages that
+// follow one another do not reallocate it on every read.
+const maxGrownBufferFactor = 4
+
+// shrinkBufferIfNecessary replaces the storage of buffer, grown by a large
+// message, once the unread rest fits into maxCap. A peer may always send the
+// start of the next message too, so an empty buffer is not waited for.
+func shrinkBufferIfNecessary(buffer *bytes.Buffer, maxCap uint16) {
+	limit := int(maxCap)
+	if buffer.Len() > limit {
+		return
 	}
-	return buffer
+	if buffer.Len() > 0 {
+		limit *= maxGrownBufferFactor
+	}
+	if buffer.Cap() > limit {
+		*buffer = *bytes.NewBuffer(append(make([]byte, 0, maxCap), buffer.Bytes()...))
+	}
 }
 
 // Run reads and process requests from a connection, until the connection is not closed.
@@ -632,7 +677,6 @@ func (s *Session) Run(cc *Conn) (err error) {
 				return err
 			}
 		}
-		buffer = shrinkBufferIfNecessary(buffer, s.connectionCacheSize)
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
 			if pending != nil {

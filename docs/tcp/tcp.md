@@ -31,6 +31,21 @@ The 4.02 Bad Option diagnostic for a request is limited so the reply is no
 larger than the triggering message. The diagnostic option list may therefore
 be truncated (marked with `,...`) or omitted.
 
+## First message of a client
+
+The first message on a connection must be a CSM (RFC 8323 section 5.3). A server
+checks this on TCP and TLS. When the first message of a client is another one,
+also an Empty message or a Ping, the server sends an Abort, closes the connection
+and reports an error. This keeps a client of another protocol, whose bytes may
+form valid CoAP messages, from reaching the handlers. A TLS certificate does not
+tell which protocol a client meant to speak.
+
+Clients of this library send a CSM unless they are created with
+`options.WithDisableTCPSignalMessageCSM`. To serve such clients, use
+`options.WithDisablePeerTCPSignalMessageCSMs` on the server. It turns the check
+off and ignores the CSM of every client, so the server does not learn which
+clients support block-wise transfer.
+
 ## Server handshake limits
 
 TCP-TLS servers allow at most 1,024 concurrent handshakes by default, with a
@@ -85,6 +100,30 @@ That the server is full is reported through the error callback with
 Deployments that serve more than 4,096 clients at once must raise the limit.
 A connection keeps its slot until it closes, so an inactivity monitor or
 keepalive whose callback does not close the connection keeps it counted.
+
+## Bodies sent in one piece
+
+A body is sent in blocks only when the CSM of the peer announced
+Block-Wise-Transfer (RFC 8323, Section 5.3.2). Otherwise it is sent in one message,
+whatever its size, and the connection holds that message in memory until it is
+written. go-coap itself does not announce Block-Wise-Transfer, so this is also
+how two go-coap peers exchange bodies over 64 KiB.
+
+A server that has large resources and does not know its clients can limit such
+bodies. The limit is off by default.
+
+```go
+server := tcp.NewServer(options.WithMaxUnsplitBodySize(1 << 20))
+```
+
+A response of a handler over the limit is replaced with 5.00 (Internal Server
+Error) and reported through the error callback. `Do` and `WriteMessage` return an
+error that wraps `blockwise.ErrRequestEntityTooLarge`, and send nothing. Messages
+sent in blocks are not limited, also when the peer asks for blocks with Block2
+without having announced them. A function set with
+`options.WithProcessReceivedMessageFunc` may answer without the handler it was
+given: nothing splits its response, so the limit applies to it also when the peer
+announced blocks, unless the body fits in one block.
 
 ## Handlers that wait for the peer
 

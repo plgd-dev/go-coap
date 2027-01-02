@@ -160,8 +160,8 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 }
 
 // The Block option of a message, not the CSM of its peer, tells that it is
-// only a part of a transfer.
-func TestServerRefusesContinuationOfNoTransferWithoutPeerCSM(t *testing.T) {
+// only a part of a transfer. This CSM does not announce block-wise transfer.
+func TestServerRefusesContinuationOfNoTransferWithoutPeerBlockwise(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() { _ = l.Close() }()
@@ -177,6 +177,9 @@ func TestServerRefusesContinuationOfNoTransferWithoutPeerCSM(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
 	c := &rawTCPClient{t: t, conn: conn}
+	csm := pool.NewMessage(context.Background())
+	csm.SetCode(codes.CSM)
+	c.write(csm)
 	block, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 1, false)
 	require.NoError(t, err)
 	for _, option := range []message.OptionID{message.Block1, message.Block2} {

@@ -43,7 +43,7 @@ func TestHandlerAddOnCloseAfterPeerDisconnect(t *testing.T) {
 	require.NoError(t, req.SetPath("/resource"))
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	_, err = conn.Write(data)
+	_, err = conn.Write(append(emptyCSM(), data...))
 	require.NoError(t, err)
 	select {
 	case <-started:
@@ -87,7 +87,7 @@ func TestOnCloseWaitsForActiveHandlerAfterPeerDisconnect(t *testing.T) {
 	require.NoError(t, req.SetPath("/resource"))
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	_, err = conn.Write(data)
+	_, err = conn.Write(append(emptyCSM(), data...))
 	require.NoError(t, err)
 	done := <-handlerDone
 	require.NoError(t, conn.Close())
