@@ -285,6 +285,10 @@ type Config struct {
 	// so a sender that forges the address of a host can use up its slots; see
 	// docs/udp/udp.md.
 	MaxConnectionsPerHost uint32
+	// HostIPv6PrefixLength is the number of leading bits of an IPv6 address that
+	// identify a host for MaxConnectionsPerHost, see
+	// options.WithHostIPv6PrefixLength; zero means the whole address.
+	HostIPv6PrefixLength uint8
 	// ResponseMessageCacheMaxEntries limits the responses retained per
 	// connection to answer duplicate requests (RFC 7252 §4.5). Zero selects
 	// the default limit of 1024: unlike MaxPendingMessages and

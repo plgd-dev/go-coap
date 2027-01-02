@@ -181,7 +181,8 @@ Before choosing a limit, consider that:
   `client.ExchangeLifetime`, so such a host can also fill the
   [cache](#server-message-ids) that holds these;
 - an IPv6 host can use many addresses of its network, and each has a limit of
-  its own;
+  its own. With `options.WithHostIPv6PrefixLength(64)`, all addresses of a /64
+  network share one limit. This does not apply to link-local addresses;
 - plain UDP does not verify source addresses: a sender that forges the address
   of a host can use up the slots of that host, whose new peers are then refused,
   and one that forges many addresses can still fill the server. With DTLS a

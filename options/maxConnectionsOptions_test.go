@@ -30,3 +30,20 @@ func TestMaxConnectionsPerHostOption(t *testing.T) {
 	require.Equal(t, tcpServer.DefaultMaxConnections, tcpCfg.MaxConnections)
 	require.Equal(t, dtlsServer.DefaultMaxConnections, dtlsCfg.MaxConnections)
 }
+
+func TestHostIPv6PrefixLengthOption(t *testing.T) {
+	udpCfg := udpServer.DefaultConfig
+	tcpCfg := tcpServer.DefaultConfig
+	dtlsCfg := dtlsServer.DefaultConfig
+	require.Zero(t, udpCfg.HostIPv6PrefixLength)
+	require.Zero(t, tcpCfg.HostIPv6PrefixLength)
+	require.Zero(t, dtlsCfg.HostIPv6PrefixLength)
+
+	opt := options.WithHostIPv6PrefixLength(64)
+	opt.UDPServerApply(&udpCfg)
+	opt.TCPServerApply(&tcpCfg)
+	opt.DTLSServerApply(&dtlsCfg)
+	require.Equal(t, uint8(64), udpCfg.HostIPv6PrefixLength)
+	require.Equal(t, uint8(64), tcpCfg.HostIPv6PrefixLength)
+	require.Equal(t, uint8(64), dtlsCfg.HostIPv6PrefixLength)
+}

@@ -147,6 +147,15 @@ func TestServerMaxConnectionsPerHost(t *testing.T) {
 	s.requireRefused(t, s.connect(t, hostA, 5))
 }
 
+// With a prefix length, an IPv6 host cannot get around its limit with another
+// address of its network.
+func TestServerMaxConnectionsPerHostIPv6PrefixLength(t *testing.T) {
+	s := newPerHostServer(t, options.WithMaxConnectionsPerHost(1), options.WithHostIPv6PrefixLength(64))
+	s.requireServed(t, s.connect(t, "2001:db8:0:1::1", 1))
+	s.requireRefused(t, s.connect(t, "2001:db8:0:1::2", 1))
+	s.requireServed(t, s.connect(t, "2001:db8:0:2::1", 1))
+}
+
 // Without the option a host is only bound by the server-wide limit.
 func TestServerMaxConnectionsPerHostIsOffByDefault(t *testing.T) {
 	const conns = 64

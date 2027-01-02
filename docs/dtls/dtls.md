@@ -292,7 +292,8 @@ callbacks and the report of its error have returned; one whose client has
 disappeared is closed by the inactivity monitor, by default after at least 16
 seconds. A client that reconnects before that needs a second slot, so leave room
 for it. An IPv6 host can use many addresses of its network, and each has a limit
-of its own.
+of its own. With `options.WithHostIPv6PrefixLength(64)`, all addresses of a /64
+network share one limit. This does not apply to link-local addresses.
 
 ## Incoming option limit
 

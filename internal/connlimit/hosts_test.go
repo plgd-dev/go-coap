@@ -27,7 +27,32 @@ func TestHostOf(t *testing.T) {
 		{name: "no port", addr: &net.UnixAddr{Name: "/run/coap.sock", Net: "unix"}, want: "/run/coap.sock"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, HostOf(tt.addr.String()))
+			require.Equal(t, tt.want, HostOf(tt.addr.String(), 0))
+			require.Equal(t, tt.want, HostOf(tt.addr.String(), 128))
+		})
+	}
+}
+
+func TestHostOfIPv6Prefix(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		address string
+		prefix  uint8
+		want    string
+	}{
+		{name: "64", address: "[2001:db8:0:1:2:3:4:5]:1", prefix: 64, want: "2001:db8:0:1::/64"},
+		{name: "56", address: "[2001:db8:0:1ff::1]:1", prefix: 56, want: "2001:db8:0:100::/56"},
+		{name: "IPv4", address: "198.51.100.1:1", prefix: 64, want: "198.51.100.1"},
+		{name: "IPv4-mapped", address: "[::ffff:192.0.2.1]:1", prefix: 64, want: "::ffff:192.0.2.1"},
+		// The UDP server adds the interface to an IPv4 link-local address.
+		{name: "IPv4 link-local", address: "169.254.0.1%2:1", prefix: 64, want: "169.254.0.1%2"},
+		// All hosts of a link have the same prefix.
+		{name: "link-local", address: "[fe80::1%eth0]:1", prefix: 64, want: "fe80::1%eth0"},
+		{name: "link-local without zone", address: "[fe80::1]:1", prefix: 64, want: "fe80::1"},
+		{name: "no port", address: "/run/app.sock", prefix: 64, want: "/run/app.sock"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, HostOf(tt.address, tt.prefix))
 		})
 	}
 }
@@ -68,7 +93,7 @@ func acquire(h *Hosts, conn net.Conn, server *Limiter) (release func()) {
 
 func TestHosts(t *testing.T) {
 	var reported reports
-	h := NewHosts(1, reported.add)
+	h := NewHosts(1, 0, reported.add)
 	server := New(0, reported.add)
 	first, _ := newRemoteConn(t, "192.0.2.1", 1)
 	require.True(t, admit(h, first))
@@ -111,7 +136,7 @@ func TestHosts(t *testing.T) {
 }
 
 func TestHostsReportsAgainAfterAMinute(t *testing.T) {
-	h := NewHosts(1, nil)
+	h := NewHosts(1, 0, nil)
 	now := time.Now()
 	require.True(t, h.shouldReport(now))
 	require.False(t, h.shouldReport(now.Add(time.Minute-time.Nanosecond)))
@@ -119,7 +144,7 @@ func TestHostsReportsAgainAfterAMinute(t *testing.T) {
 }
 
 func TestHostsZeroDisablesLimit(t *testing.T) {
-	h := NewHosts(0, nil)
+	h := NewHosts(0, 0, nil)
 	server := New(0, nil)
 	for i := range 10 {
 		conn, _ := newRemoteConn(t, "192.0.2.1", i+1)
@@ -153,7 +178,7 @@ func activeConns(l *Limiter) uint64 {
 func TestHostsAcquireAtOnceTakesNoMoreThanTheLimit(t *testing.T) {
 	const limit, parallel, rounds = 2, 16, 500
 	for range rounds {
-		h := NewHosts(limit, func(error) {})
+		h := NewHosts(limit, 0, func(error) {})
 		server := New(0, func(error) {})
 		var taken atomic.Uint32
 		var wg sync.WaitGroup
@@ -178,7 +203,7 @@ func TestHostsAcquireAtOnceTakesNoMoreThanTheLimit(t *testing.T) {
 // Freeing the slot of the server may let the next connection of the same host
 // in, so the slot of the host is freed first.
 func TestHostsReleaseFreesTheHostFirst(t *testing.T) {
-	h := NewHosts(1, func(error) {})
+	h := NewHosts(1, 0, func(error) {})
 	server := New(1, func(error) {})
 	release := acquire(h, hostAddrConn("192.0.2.1"), server)
 	require.NotNil(t, release)

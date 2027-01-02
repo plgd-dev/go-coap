@@ -57,6 +57,9 @@ type Limits struct {
 	// MaxConnectionsPerHost bounds the connections of one remote host served at
 	// once; zero means no limit.
 	MaxConnectionsPerHost uint32
+	// HostIPv6PrefixLength is the number of leading bits of an IPv6 address that
+	// identify a host; zero means the whole address.
+	HostIPv6PrefixLength uint8
 }
 
 // Action is what Run does after an accept.
@@ -129,7 +132,7 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 		wg:      wg,
 		cfg:     cfg,
 		pending: handshake.NewPending(cfg.MaxPendingHandshakes),
-		hosts:   connlimit.NewHosts(cfg.MaxConnectionsPerHost, cfg.Errors),
+		hosts:   connlimit.NewHosts(cfg.MaxConnectionsPerHost, cfg.HostIPv6PrefixLength, cfg.Errors),
 		limit:   connlimit.New(cfg.MaxConnections, cfg.Errors),
 	}
 	for state.acceptOne(ctx, waitCtx, l) {

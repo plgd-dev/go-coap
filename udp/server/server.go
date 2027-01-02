@@ -1342,6 +1342,12 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 	return atomic.NewUint32(initial()), false, warn, nil
 }
 
+// hostOf returns the host that MaxConnectionsPerHost counts a connection of the
+// peer with the given endpoint key for.
+func (s *Server) hostOf(endpoint string) string {
+	return connlimit.HostOf(endpoint, s.cfg.HostIPv6PrefixLength)
+}
+
 // admitNewConnLocked reports whether a new connection may be created for the
 // peer at raddr, whose endpoint key is endpoint; now is the time of
 // evictionClock. At MaxConnections it evicts an
@@ -1360,7 +1366,7 @@ func (s *Server) admitNewConnLocked(raddr *net.UDPAddr, endpoint string, now tim
 	}
 	// Checked before eviction as well: a peer refused for its host does not
 	// cost another host an idle connection.
-	if limit := s.cfg.MaxConnectionsPerHost; limit != 0 && int64(s.openHosts[connlimit.HostOf(endpoint)]) >= int64(limit) {
+	if limit := s.cfg.MaxConnectionsPerHost; limit != 0 && int64(s.openHosts[s.hostOf(endpoint)]) >= int64(limit) {
 		return nil, ErrMaxConnectionsPerHostReached
 	}
 	// Closed connections leave s.conns as soon as their close starts; those
@@ -1473,7 +1479,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		s.peerConns[midEndpoint] = append(s.peerConns[midEndpoint], pc)
 	}
 	s.openPeers[endpoint]++
-	s.openHosts[connlimit.HostOf(endpoint)]++
+	s.openHosts[s.hostOf(endpoint)]++
 	if lookup.received {
 		closer.lastReceived = now
 		s.evictionElems[cc] = s.evictionOrder.PushFront(closer)
@@ -1604,7 +1610,7 @@ func (c *connCloser) startLocked() bool {
 	c.started = true
 	s := c.s
 	decrementPeer(s.openPeers, c.endpoint)
-	decrementPeer(s.openHosts, connlimit.HostOf(c.endpoint))
+	decrementPeer(s.openHosts, s.hostOf(c.endpoint))
 	s.closingPeers[c.endpoint]++
 	s.closingTotal++
 	s.pendingCloses[c.closeDone] = struct{}{}
