@@ -51,8 +51,6 @@ func TestBlock1TransferIndexTracksIdentityOffsetAndExpiration(t *testing.T) {
 	key, matches = r.bw.block1Transfers.find(protectedPosition)
 	require.Equal(t, 1, matches)
 	require.Equal(t, protectedKey, key)
-	_, matches = r.bw.block1Positions.find(block1PositionWithoutIdentity{matchingKey: matchingKey, received: testBlock1Size})
-	require.Equal(t, 2, matches)
 
 	r.token = message.Token{3}
 	require.Equal(t, codes.Continue, r.send(1, true).code)
@@ -65,7 +63,6 @@ func TestBlock1TransferIndexTracksIdentityOffsetAndExpiration(t *testing.T) {
 	r.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
 	require.Zero(t, r.bw.receivingMessagesCache.Length())
 	require.Zero(t, r.bw.block1Transfers.length())
-	require.Zero(t, r.bw.block1Positions.length())
 }
 
 func TestBlock1TransferIndexTracksOffsetDuringUpdate(t *testing.T) {
@@ -79,9 +76,6 @@ func TestBlock1TransferIndexTracksOffsetDuringUpdate(t *testing.T) {
 	position := func(received int64) block1Position {
 		return block1Position{matchingKey: guard.matchingKey, received: received, identity: guard.identity}
 	}
-	positionWithoutIdentity := func(received int64) block1PositionWithoutIdentity {
-		return block1PositionWithoutIdentity{matchingKey: guard.matchingKey, received: received}
-	}
 	requireIndexedAt := func(received int64) {
 		t.Helper()
 		// Look up the new offset first: an entry left under the old one
@@ -89,12 +83,7 @@ func TestBlock1TransferIndexTracksOffsetDuringUpdate(t *testing.T) {
 		key, matches := r.bw.block1Transfers.find(position(received))
 		require.Equal(t, 1, matches)
 		require.Equal(t, exchangeKey, key)
-		key, matches = r.bw.block1Positions.find(positionWithoutIdentity(received))
-		require.Equal(t, 1, matches)
-		require.Equal(t, exchangeKey, key)
 		_, matches = r.bw.block1Transfers.find(position(received - testBlock1Size))
-		require.Zero(t, matches)
-		_, matches = r.bw.block1Positions.find(positionWithoutIdentity(received - testBlock1Size))
 		require.Zero(t, matches)
 	}
 

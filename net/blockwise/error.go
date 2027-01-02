@@ -41,7 +41,11 @@ var (
 	ErrBlock2ETagMismatch = fmt.Errorf("%w: Block2 response blocks of different representations", ErrRequestEntityIncomplete)
 
 	// ErrMixedProtectionBlock1Transfer indicates that a Block1 transfer mixes
-	// protected and plaintext request blocks.
+	// protected and plaintext request blocks. A later request block of the other
+	// kind finds no transfer and is reported as ErrRequestEntityIncomplete, or as
+	// ErrRequestEntityTooLarge when it exceeds the size limit, and a first one
+	// starts its own transfer. Handle reports this error only if that lookup
+	// fails to keep them apart.
 	ErrMixedProtectionBlock1Transfer = errors.New("Block1 transfer mixes protected and plaintext messages")
 
 	// ErrMixedProtectionBlock2Transfer indicates that a response received in
@@ -50,7 +54,8 @@ var (
 	ErrMixedProtectionBlock2Transfer = fmt.Errorf("%w: Block2 transfer mixes protected and plaintext messages", ErrRequestEntityIncomplete)
 
 	// ErrBlock1TransferIdentityMismatch indicates that a Block1 transfer mixes
-	// requests authenticated under different OSCORE identities.
+	// requests authenticated under different OSCORE identities. Like
+	// ErrMixedProtectionBlock1Transfer it guards against a wrong lookup.
 	ErrBlock1TransferIdentityMismatch = errors.New("Block1 transfer uses different OSCORE identities")
 
 	// ErrBlock2TransferIdentityMismatch indicates that a Block2 continuation
