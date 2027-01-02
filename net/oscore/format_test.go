@@ -94,6 +94,28 @@ func TestContextConfigFormatTellsEmptyFromSet(t *testing.T) {
 	}
 }
 
+// Contexts that differ only in the ID Context are told apart, also an absent one
+// from an empty one.
+func TestFormatTellsIDContext(t *testing.T) {
+	for want, idContext := range map[string][]byte{
+		"IDContext=[absent]": nil,
+		"IDContext= ":        {},
+		"IDContext=aabb ":    {0xaa, 0xbb},
+	} {
+		cfg := formatTestConfig()
+		cfg.IDContext = idContext
+		ctx, err := NewContext(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, output := range []string{fmt.Sprint(cfg), fmt.Sprint(ctx)} {
+			if !strings.Contains(output, want) {
+				t.Errorf("output lacks %q: %s", want, output)
+			}
+		}
+	}
+}
+
 func TestContextFormatLeavesOutDerivedState(t *testing.T) {
 	cfg := formatTestConfig()
 	cfg.AcceptReplayStateLoss = false
