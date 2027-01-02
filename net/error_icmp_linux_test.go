@@ -186,20 +186,32 @@ func TestUDPConnSkipsRetryWhenContextEnded(t *testing.T) {
 // TestConnsRetryMessageSizeWriteError checks that a datagram write that fails
 // with EMSGSIZE, which a connected socket reports for an ICMP "fragmentation
 // needed" or "packet too big" left pending by an earlier datagram, is retried
-// once, and that a datagram that is itself too large fails the retry too.
+// once, and that a retry that fails too is a lost datagram only for a message
+// that is small enough to be sent.
 func TestConnsRetryMessageSizeWriteError(t *testing.T) {
+	check := func(t *testing.T, failures int, write func(data []byte) error) {
+		if failures == 1 {
+			require.NoError(t, write([]byte("message")))
+			return
+		}
+		err := write(make([]byte, maxFittingMessageSize))
+		require.True(t, IsMessageSizeError(err), "%v", err)
+		require.True(t, IsLostDatagramError(err), "%v", err)
+		err = write(make([]byte, maxFittingMessageSize+1))
+		require.True(t, IsMessageSizeError(err), "%v", err)
+		require.False(t, IsLostDatagramError(err), "%v", err)
+	}
 	for _, failures := range []int{1, 2} {
 		t.Run(fmt.Sprintf("dtls/failures=%d", failures), func(t *testing.T) {
 			underlying := &peerUnreachableWriteConn{failures: failures, pionErr: true, errno: syscall.EMSGSIZE}
 			conn := NewDTLSClientConn(underlying, nil)
 			defer conn.Close()
-			err := conn.WriteWithContext(context.Background(), []byte("message"))
-			require.Equal(t, 2, underlying.writes)
-			if failures == 1 {
-				require.NoError(t, err)
-			} else {
-				require.True(t, IsMessageSizeError(err), "%v", err)
-			}
+			check(t, failures, func(data []byte) error {
+				underlying.writes = 0
+				err := conn.WriteWithContext(context.Background(), data)
+				require.Equal(t, 2, underlying.writes)
+				return err
+			})
 			require.False(t, conn.closed.Load())
 		})
 		t.Run(fmt.Sprintf("udp/failures=%d", failures), func(t *testing.T) {
@@ -216,16 +228,15 @@ func TestConnsRetryMessageSizeWriteError(t *testing.T) {
 				}
 				return len(buffer), nil
 			}
-			err := conn.writeWithCfg([]byte("message"), UDPWriteCfg{
-				Ctx:        context.Background(),
-				RemoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+			check(t, failures, func(data []byte) error {
+				writes = 0
+				err := conn.writeWithCfg(data, UDPWriteCfg{
+					Ctx:        context.Background(),
+					RemoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+				})
+				require.Equal(t, 2, writes)
+				return err
 			})
-			require.Equal(t, 2, writes)
-			if failures == 1 {
-				require.NoError(t, err)
-			} else {
-				require.True(t, IsMessageSizeError(err), "%v", err)
-			}
 		})
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -44,10 +46,11 @@ var (
 
 // IsLostDatagramError reports whether a datagram write failed in a way that
 // CoAP over UDP or DTLS handles as a lost datagram (RFC 7252 §4.2): a
-// transient local send error (IsTransientSendError) or a peer-unreachable
-// error that the write retry did not clear (IsPeerUnreachableError). The
-// session stays usable; a confirmable message is retransmitted, and the
-// exchange fails only after MAX_RETRANSMIT, as for a loss.
+// transient local send error (IsTransientSendError), or a peer-unreachable
+// error that the write retry did not clear (IsPeerUnreachableError), or a
+// message size error of a message too small to cause it. The session stays
+// usable; a confirmable message is retransmitted, and the exchange fails only
+// after MAX_RETRANSMIT, as for a loss.
 //
 // A write that was not sent because its context ended (a canceled request, a
 // closing session or an expired write timeout) is never a lost datagram, even
@@ -57,14 +60,42 @@ func IsLostDatagramError(err error) bool {
 	if err == nil || isNotSentError(err) {
 		return false
 	}
-	return IsTransientSendError(err) || IsPeerUnreachableError(err)
+	var pending *pendingSizeError
+	return IsTransientSendError(err) || IsPeerUnreachableError(err) || errors.As(err, &pending)
+}
+
+// maxFittingMessageSize is the size up to which a message is taken to fit in a
+// datagram, also with the overhead of DTLS: the upper bound that RFC 7252 §4.6
+// recommends when nothing is known of the path. On a path with a smaller MTU the
+// system fragments such a datagram, unless the application forbids it on the
+// socket. Then the exchange fails after MAX_RETRANSMIT instead of at once.
+const maxFittingMessageSize = 1152
+
+// pendingSizeError is the message size error of a message that is small
+// enough to be sent. One more ICMP "fragmentation needed" or "packet too big",
+// which are not authenticated (RFC 8085 §5.2), has failed the write retry.
+type pendingSizeError struct {
+	err error
+}
+
+func (e *pendingSizeError) Error() string { return e.err.Error() }
+
+func (e *pendingSizeError) Unwrap() error { return e.err }
+
+// retriedDatagramWriteError returns err, the result of the retry of a datagram
+// write, and marks a message size error that the size of the message, in bytes,
+// does not explain.
+func retriedDatagramWriteError(err error, size int) error {
+	if size <= maxFittingMessageSize && IsMessageSizeError(err) {
+		return &pendingSizeError{err: err}
+	}
+	return err
 }
 
 // IsDroppedResponseError reports whether a response write failed in a way
 // that keeps the connection: a lost datagram (IsLostDatagramError) or a
-// message size error. The write retry clears an EMSGSIZE left pending by an
-// ICMP "fragmentation needed" or "packet too big" for an earlier datagram, so
-// a message size error that remains means the response itself is too large.
+// message size error, which for any but a small message (see
+// IsLostDatagramError) means that the response itself is too large.
 // Its peer retransmits the request and gets the cached response, which fails
 // again, until the peer's retransmission limit ends the exchange (RFC 7252
 // §4.2); closing the connection would also end its other exchanges.
@@ -92,6 +123,44 @@ func isNotSentError(err error) bool {
 // retry the same way and nothing is sent.
 func isRetriableDatagramWriteError(err error) bool {
 	return IsPeerUnreachableError(err) || IsMessageSizeError(err)
+}
+
+// isNotPollableError reports whether the Go runtime refused a read without a
+// system call, because the last event of the socket was an error and nothing
+// else. On Linux this happens to a connected UDP socket that gets an ICMP error
+// while half of its send buffer is in use and no datagram waits to be read. The
+// next event of the socket ends that state; on other systems nothing is bound to
+// end it, so the error is not matched there. The runtime does not export the
+// error (internal/poll.ErrNotPollable), so its text is compared.
+func isNotPollableError(err error) bool {
+	if err == nil || (runtime.GOOS != "linux" && runtime.GOOS != "android") {
+		return false
+	}
+	for next := errors.Unwrap(err); next != nil; next = errors.Unwrap(err) {
+		err = next
+	}
+	return err.Error() == "not pollable"
+}
+
+// notPollableRetryInterval is the pause between two reads of readDatagram.
+const notPollableRetryInterval = 10 * time.Millisecond
+
+// readDatagram calls read, and repeats it while the runtime refuses to read
+// after an ICMP error (see isNotPollableError). A refused read returns at once,
+// so it is repeated with a pause. A closed socket or an expired deadline gives
+// another error, which ends the loop, as the end of ctx does.
+func readDatagram(ctx context.Context, read func() error) error {
+	for {
+		err := read()
+		if !isNotPollableError(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(notPollableRetryInterval):
+		}
+	}
 }
 
 func IsCancelOrCloseError(err error) bool {

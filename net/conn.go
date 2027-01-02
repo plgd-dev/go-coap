@@ -538,7 +538,7 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 			return transportErr
 		}
 		written, started, transportErr = c.writeAll(ctx, nil, data)
-		return transportErr
+		return retriedDatagramWriteError(transportErr, len(data))
 	})
 	if notSent || (err != nil && !started && ctx.Err() != nil) {
 		// Neither write function retires the connection for an error of a
@@ -664,5 +664,13 @@ func (c *Conn) ReadWithContext(ctx context.Context, buffer []byte) (int, error) 
 	if err := c.handshake(ctx); err != nil {
 		return -1, err
 	}
-	return c.connection.Read(buffer)
+	if !c.dtlsDatagram {
+		return c.connection.Read(buffer)
+	}
+	var n int
+	err := readDatagram(ctx, func() (err error) {
+		n, err = c.connection.Read(buffer)
+		return err
+	})
+	return n, err
 }
