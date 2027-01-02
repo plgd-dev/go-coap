@@ -151,6 +151,18 @@ func (p *oscoreObservePeer) outerBlocks(t *testing.T, datagram []byte) [][]byte 
 	return blocks
 }
 
+// waitAnswered waits until the exchange of the refresh got its final response.
+// A response in outer blocks is verified by the goroutine that handles its last
+// block, after process returned.
+func (p *oscoreObservePeer) waitAnswered(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		p.cc.oscoreMu.Lock()
+		defer p.cc.oscoreMu.Unlock()
+		return p.cc.oscoreExchanges[oscore.ExchangeTrackerKey(p.token)].answered
+	}, 10*time.Second, time.Millisecond, "the refusal of the refresh was not handled")
+}
+
 func withoutBlockwise(cfg *Config) { cfg.BlockwiseEnable = false }
 
 func withOuterBlockwise(cfg *Config) {
@@ -206,6 +218,7 @@ func TestOSCORESeparateRefusalOfRefreshDoesNotAnswerDeregistration(t *testing.T)
 				}
 				require.True(t, wire.HasOption(message.Block2), "the rest of the refusal was not requested")
 				p.process(t, blocks[1])
+				p.waitAnswered(t)
 			},
 		},
 		{name: "Q-Block", configure: withQBlockwise, refuse: whole, qBlock2: true},

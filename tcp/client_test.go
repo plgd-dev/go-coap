@@ -1295,6 +1295,11 @@ func TestConnWithCSMExchangeTimeout(t *testing.T) {
 				_ = cc.Close()
 				<-cc.Done()
 			}()
+			// The system accepts the connection before Serve runs: wait until it
+			// does, as Serve fails on a server that was stopped before.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, cc.Ping(ctx))
 		})
 	}
 }
