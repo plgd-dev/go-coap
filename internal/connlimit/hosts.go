@@ -17,8 +17,8 @@ import (
 // server, which counts its connections itself, uses HostOf too.
 //
 // If ipv6Prefix is less than 128, the host of an IPv6 address is the network with
-// this prefix length. Zero means the whole address. A link-local address is never
-// shortened, because all hosts of a link have the same prefix.
+// this prefix length. Zero means the whole address. Only global unicast addresses
+// are shortened: all hosts of a link have the same link-local prefix.
 func HostOf(address string, ipv6Prefix uint8) string {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -28,10 +28,10 @@ func HostOf(address string, ipv6Prefix uint8) string {
 		return host
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil || !addr.Is6() || addr.Is4In6() || addr.IsLinkLocalUnicast() {
+	if err != nil || !addr.Is6() || addr.Is4In6() || !addr.IsGlobalUnicast() {
 		return host
 	}
-	// Without the zone, which the system reports for link-local peers only.
+	// Without the zone, which has no meaning for a global address.
 	prefix, err := addr.Prefix(int(ipv6Prefix))
 	if err != nil {
 		return host
