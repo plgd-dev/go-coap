@@ -1360,6 +1360,7 @@ func (cc *Conn) SendQBlockAsync(msg *pool.Message, done func(error)) error {
 // tells of msg only: earlier messages of its body may have been sent.
 // With OSCORE a response is replaced by its protected form.
 func (cc *Conn) SendQBlock(msg *pool.Message) error {
+	defer keepControlMessage(msg)()
 	if err := cc.prepareQBlock(msg); err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}

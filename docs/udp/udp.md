@@ -490,6 +490,12 @@ connection sent earlier from the system-picked address then reaches a new
 connection. Give `Server.NewConn` a local address from the start when the
 source matters.
 
+A connection sends a message with its own interface and source address, unless
+the application set a control message for sending in it. It does not leave them
+in the message, so the message can be sent on another connection. The control
+message of a received message tells how that message came, and is not used when
+the message is forwarded.
+
 ### Link-local exchanges
 
 An exchange is link-local when the peer, or the local address it sends to, is a

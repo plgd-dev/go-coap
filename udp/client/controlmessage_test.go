@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
@@ -925,4 +927,68 @@ func TestIsQMulticastRequestCoversBroadcast(t *testing.T) {
 	require.True(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 255).To4(), Group: true}))
 	require.False(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 1).To4()}))
 	require.False(t, isQMulticastRequest(req, nil))
+}
+
+// The interface and the source address of a connection do not stay in the message
+// that it sent, so another connection sends it with its own ones.
+func TestReusedMessageUsesControlMessageOfItsConnection(t *testing.T) {
+	local := net.IPv4(192, 0, 2, 1).To4()
+	for name, send := range map[string]func(cc *Conn, msg *pool.Message) error{
+		"Do": func(cc *Conn, msg *pool.Message) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			msg.SetContext(ctx)
+			if _, err := cc.Do(msg); !errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("unexpected result of Do: %w", err)
+			}
+			return nil
+		},
+		"write": (*Conn).WriteMessage,
+		"SendQBlock": func(cc *Conn, msg *pool.Message) error {
+			cc.blockWise = blockwise.New(cc, time.Second, func(error) {}, nil)
+			cc.qBlockwiseMode = blockwise.QBlockwiseAuto
+			return cc.SendQBlock(msg)
+		},
+	} {
+		for messageName, controlMessage := range map[string]*coapNet.ControlMessage{
+			"new": nil,
+			// The control message of a received message tells how it came.
+			"received": {Dst: net.IPv4(192, 0, 2, 9), Src: net.IPv4(192, 0, 2, 8), IfIndex: 4},
+		} {
+			t.Run(name+"/"+messageName, func(t *testing.T) {
+				pinned, pinnedSession := newTestConnWithSession(t)
+				pinned.interfaceIndex.Store(3)
+				routed, routedSession := newTestConnWithSession(t)
+				routed.setControlInformation(&coapNet.ControlMessage{Dst: local, IfIndex: 2})
+
+				msg := pool.NewMessage(context.Background())
+				msg.SetType(message.NonConfirmable)
+				msg.SetCode(codes.GET)
+				msg.SetToken(message.Token{1})
+				msg.SetControlMessage(controlMessage)
+				for _, cc := range []*Conn{pinned, routed} {
+					require.NoError(t, send(cc, msg))
+					require.Equal(t, controlMessage, msg.ControlMessage())
+				}
+
+				require.Equal(t, &coapNet.ControlMessage{IfIndex: 3}, pinnedSession.lastWritten().ControlMessage())
+				require.Equal(t, &coapNet.ControlMessage{Src: local}, routedSession.lastWritten().ControlMessage())
+			})
+		}
+	}
+}
+
+// The interface and the source address that the caller chose are kept.
+func TestWriteMessageKeepsControlMessageOfCaller(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	cc.interfaceIndex.Store(3)
+	chosen := &coapNet.ControlMessage{Src: net.IPv4(192, 0, 2, 7), IfIndex: 5}
+	msg := pool.NewMessage(context.Background())
+	msg.SetType(message.NonConfirmable)
+	msg.SetCode(codes.GET)
+	msg.SetToken(message.Token{1})
+	msg.SetControlMessage(chosen)
+	require.NoError(t, cc.WriteMessage(msg))
+	require.Equal(t, chosen, session.lastWritten().ControlMessage())
+	require.Equal(t, chosen, msg.ControlMessage())
 }
