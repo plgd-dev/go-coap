@@ -44,10 +44,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Go 1.27.4
+      - name: Set up Go 1.27.5
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Install libcoap build dependencies
         run: |
@@ -133,10 +133,10 @@ jobs:
         with:
           fetch-depth: 0 # Full clone for SonarCloud
 
-      - name: Set up Go 1.27.4
+      - name: Set up Go 1.27.5
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - run: go version
 
@@ -272,7 +272,7 @@ jobs:
           directory: .tmp/
 
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@v8
+        uses: SonarSource/sonarqube-scan-action@v9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
