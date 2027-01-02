@@ -108,7 +108,7 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 	part.Remove(message.Block1)
 	part.Remove(message.Block2)
 	part.SetOptionUint32(message.QBlock1, value)
-	q2, _ := EncodeQBlockOption(s.szx, 0, true)
+	q2, _ := EncodeQBlockOption(s.responseSZX(), 0, true)
 	part.SetOptionUint32(message.QBlock2, q2)
 	part.SetOptionUint32(message.Size1, s.size)
 	if tagErr := part.SetRequestTag(s.tag); tagErr != nil {
@@ -116,6 +116,21 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 	}
 	part.SetBody(bytes.NewReader(payload))
 	return sendRequest(s.exchange, part, s.sentRequests > 1)
+}
+
+// responseSZX returns the block size to ask for the response and notifications:
+// that of the upload, or the smaller one that the request asks for, as its
+// observation takes no larger blocks.
+func (s *q1BodySender[C]) responseSZX() SZX {
+	value, err := s.request.GetOptionUint32(message.QBlock2)
+	if err != nil {
+		return s.szx
+	}
+	szx, _, _, err := DecodeQBlockOption(value)
+	if err != nil {
+		return s.szx
+	}
+	return min(s.szx, szx)
 }
 
 // sendRequest sends part, a request of the body of exchange. later tells that

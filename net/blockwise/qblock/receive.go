@@ -1013,17 +1013,24 @@ func (b *Engine[C]) completeQ1Response(w *responsewriter.ResponseWriter[C], r *p
 ) error {
 	q2Request, claim := q2.request, q2.claim
 	defer b.releaseUnlessHijacked(q2Request, q2Request.Generation())
-	responseSize, sizeErr := w.Message().BodySize()
 	b.ensureQBlock2Capability(q2Request, transfer.szx)
-	if sizeErr == nil && responseSize > transfer.szx.Size() {
+	if b.splitsQ1Response(w.Message(), transfer.szx, maxSZX) {
 		if err := b.prepareQBlock2Response(w, r, q2Request, maxSZX, remoteAddr, claim, next); err != nil {
 			return err
 		}
 	}
-	if err := b.registerCompletedQ1Observation(w, q2Request, transfer, remoteAddr, claim); err != nil {
-		return err
+	return b.registerCompletedQ1Observation(w, q2Request, maxSZX, remoteAddr, claim)
+}
+
+// splitsQ1Response reports whether the response to a Q-Block1 body sent at szx
+// needs Q-Block2. One that fits whole in a datagram of the connection stays
+// whole, even when it is larger than maxSZX, so that it can be repeated whole.
+func (b *Engine[C]) splitsQ1Response(response *pool.Message, szx, maxSZX SZX) bool {
+	size, err := response.BodySize()
+	if err != nil {
+		return false
 	}
-	return nil
+	return size > szx.Size() || size > maxSZX.Size() && b.q2OverDatagramBudget(response)
 }
 
 func (b *Engine[C]) ensureQBlock2Capability(request *pool.Message, szx SZX) {
@@ -1062,7 +1069,7 @@ func (b *Engine[C]) prepareQBlock2Response(
 }
 
 func (b *Engine[C]) registerCompletedQ1Observation(
-	w *responsewriter.ResponseWriter[C], q2Request *pool.Message, transfer *q1ReceiveTransfer, remoteAddr net.Addr,
+	w *responsewriter.ResponseWriter[C], q2Request *pool.Message, maxSZX SZX, remoteAddr net.Addr,
 	claim *qObservationClaim,
 ) error {
 	if !w.Message().HasOption(message.Observe) || !q2Request.HasOption(message.Observe) {
@@ -1075,7 +1082,13 @@ func (b *Engine[C]) registerCompletedQ1Observation(
 	if observe != 0 {
 		return nil
 	}
-	return b.registerQObservation(q2Request, remoteAddr, transfer.szx, claim)
+	// The notifications are sent at the size of a Q-Block2 response, not at
+	// that of the upload, which may not fit in a datagram of this connection.
+	szx, err := b.q2ResponseSZX(q2Request, maxSZX)
+	if err != nil {
+		return err
+	}
+	return b.registerQObservation(q2Request, remoteAddr, szx, claim)
 }
 
 func (b *Engine[C]) storeQ1Response(w *responsewriter.ResponseWriter[C], r *pool.Message, key string,
