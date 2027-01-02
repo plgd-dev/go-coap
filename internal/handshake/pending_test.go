@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -132,6 +133,10 @@ func TestEvictionClosesStalledConnectionAndPreservesError(t *testing.T) {
 }
 
 func TestPendingEvictionFIFO(t *testing.T) {
+	synctest.Test(t, testPendingEvictionFIFO)
+}
+
+func testPendingEvictionFIFO(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pending := NewPending(2)
@@ -185,6 +190,80 @@ func TestAdmitCanceledWhileWaiting(t *testing.T) {
 	require.ErrorIs(t, readResult(t, result), ErrTooManyPending)
 }
 
+// TestAdmitEvictsNextWhileOldestDoesNotEnd checks that Admit gets the slot of
+// an idle handshake when the oldest one does not end, and that one admission
+// evicts only a few handshakes when none of them ends.
+func TestAdmitEvictsNextWhileOldestDoesNotEnd(t *testing.T) {
+	t.Run("next ends", func(t *testing.T) { synctest.Test(t, testAdmitEvictsNext) })
+	t.Run("none ends", func(t *testing.T) { synctest.Test(t, testAdmitEvictsFew) })
+}
+
+// admitBusy admits a handshake that, as one that verifies a certificate, does
+// not watch its context and ends only once release is closed.
+func admitBusy(t *testing.T, pending *Pending, release <-chan struct{}) *testConn {
+	t.Helper()
+	conn := newTestConn(t, func(context.Context) error {
+		<-release
+		return context.Canceled
+	})
+	attempt := pending.Admit(t.Context(), conn)
+	require.NotNil(t, attempt)
+	go func() { _ = run(attempt, 0) }()
+	return conn
+}
+
+func testAdmitEvictsNext(t *testing.T) {
+	pending := NewPending(4)
+	release := make(chan struct{})
+	defer close(release)
+	admitBusy(t, pending, release)
+	admitBusy(t, pending, release)
+	results := make([]chan error, 2)
+	for i := range results {
+		attempt := pending.Admit(t.Context(), newTestConn(t, func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}))
+		require.NotNil(t, attempt)
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- run(attempt, 0) }()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), DefaultTimeout)
+	defer cancel()
+	next := pending.Admit(ctx, newTestConn(t, func(context.Context) error { return nil }))
+	require.NotNil(t, next)
+	require.ErrorIs(t, readResult(t, results[0]), ErrTooManyPending)
+	synctest.Wait()
+	require.Empty(t, results[1], "a handshake was evicted without need")
+	require.NoError(t, run(next, 0))
+}
+
+func testAdmitEvictsFew(t *testing.T) {
+	const limit = 64
+	pending := NewPending(limit)
+	release := make(chan struct{})
+	defer close(release)
+	conns := make([]*testConn, limit)
+	for i := range conns {
+		conns[i] = admitBusy(t, pending, release)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), DefaultTimeout)
+	defer cancel()
+	require.Nil(t, pending.Admit(ctx, newTestConn(t, nil)))
+	synctest.Wait()
+	evicted := 0
+	for _, conn := range conns {
+		select {
+		case <-conn.closed:
+			evicted++
+		default:
+		}
+	}
+	require.Greater(t, evicted, 1)
+	require.Less(t, evicted, limit/4)
+}
+
 type blockingCloseConn struct {
 	*testConn
 	closeStarted chan struct{}
@@ -201,6 +280,10 @@ func (c *blockingCloseConn) Close() error {
 }
 
 func TestAdmitWakesWhenAnotherHandshakeReleasesSlot(t *testing.T) {
+	synctest.Test(t, testAdmitWakesWhenAnotherHandshakeReleasesSlot)
+}
+
+func testAdmitWakesWhenAnotherHandshakeReleasesSlot(t *testing.T) {
 	pending := NewPending(2)
 	releaseOldest := make(chan struct{})
 	var releaseOnce sync.Once

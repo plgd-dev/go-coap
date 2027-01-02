@@ -102,7 +102,7 @@ func Dial[T DTLSClientConfig](target string, cfg T, opts ...udp.Option) (*udpCli
 		return nil, err
 	}
 
-	conn, err := newClientConn(c, cfg, serverName)
+	conn, err := newClientConn(c, cfg, serverName, defaultCfg.MTU)
 	if err != nil {
 		_ = c.Close()
 		return nil, err
@@ -138,13 +138,33 @@ func clientConfigError[T DTLSClientConfig](cfg T) error {
 	return nil
 }
 
-func newClientConn[T DTLSClientConfig](c net.Conn, cfg T, serverName string) (net.Conn, error) {
+// maxReceiveBufferSize is the largest size that piondtlsv4.WithReceiveBufferSize
+// takes.
+const maxReceiveBufferSize = 65535
+
+// receiveBufferSize returns the size of the buffer that pion/dtls v4 needs for
+// a datagram of a peer whose MTU is mtu. It may hold several records, and one
+// with mtu bytes of data adds at most a header of 13 bytes, a connection ID of 255
+// bytes and, for encryption, 2048 bytes (RFC 6347 section 4.1, RFC 9146 section 4).
+func receiveBufferSize(mtu uint16) int {
+	return min(int(mtu)+13+255+2048, maxReceiveBufferSize)
+}
+
+// defaultReceiveBufferSize is the default of piondtlsv4.WithReceiveBufferSize.
+const defaultReceiveBufferSize = 8192
+
+func newClientConn[T DTLSClientConfig](c net.Conn, cfg T, serverName string, mtu uint16) (net.Conn, error) {
 	switch v := any(cfg).(type) {
 	case DTLSv4ClientOptions:
 		// The server name is applied after the caller's options, so a
 		// piondtlsv4.WithServerName among them, empty or not, can neither
 		// replace it nor turn the hostname check off.
-		clientOpts := make([]piondtlsv4.ClientOption, 0, len(v.opts)+1)
+		clientOpts := make([]piondtlsv4.ClientOption, 0, len(v.opts)+2)
+		// pion/dtls drops a datagram that does not fit its buffer without an
+		// error. A size among the caller's options replaces this one.
+		if size := receiveBufferSize(mtu); size > defaultReceiveBufferSize {
+			clientOpts = append(clientOpts, piondtlsv4.WithReceiveBufferSize(size))
+		}
 		clientOpts = append(clientOpts, v.opts...)
 		switch {
 		case v.skipHostnameVerification:

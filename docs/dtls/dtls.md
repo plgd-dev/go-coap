@@ -222,6 +222,13 @@ canceled and its connection starts closing. A new handshake is admitted when
 any pending handshake releases a slot; the evicted handshake remains counted
 until its cleanup finishes.
 
+A handshake that verifies the certificate of a client ends only after that, also
+when it is canceled. When no slot is released for 10 ms, the next oldest
+handshake is canceled too, and so on, each time after twice the wait. This does
+not help while most slots verify certificates: where unknown hosts can reach a
+server that requires client certificates, limit the connections per address in
+front of it, for example in a firewall.
+
 `options.WithMaxPendingHandshakes` and `options.WithHandshakeTimeout` configure
 these settings; a zero limit removes the bound and a nonpositive timeout
 disables the timeout. Unlimited handshakes can exhaust server resources.
@@ -378,7 +385,15 @@ handled as a lost datagram too. It can still be too large for a path with a
 smaller MTU when the application forbids fragmentation on the socket: a
 confirmable request then fails after `MAX_RETRANSMIT`. A larger one is taken to
 be too large: a request, or the block-wise request that it continues, fails at
-once, and a failed response write does not close the session.
+once, and a failed response write does not close the session. A message larger
+than one DTLS record (16 KiB), which pion/dtls v4 refuses to write, is handled
+the same way.
+
+For clients that `dtls.Dial` creates with pion/dtls/v4, each datagram is sent
+once more after a peer-unreachable or message size error of the socket, also one
+that pion sends on its own, as for a DTLS 1.3 key update. When that fails too
+for a datagram of pion's own, for example while many ICMP errors arrive, pion
+ends a DTLS 1.3 association.
 
 A block-wise request fails as any other one, also after its first block: when
 the peer does not acknowledge the request with, or for, the next block after its
@@ -406,6 +421,16 @@ requests keep failing.
 DTLS sessions also report and discard DTLS records larger than the read
 buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;
 these conditions do not close the session.
+
+pion/dtls reads a datagram into a buffer of its own, 8192 bytes by default, and
+drops a larger one without a report. With pion/dtls v4, `dtls.Dial` enlarges
+that buffer when `options.WithMTU` needs it, unless the pion options set
+`piondtls.WithReceiveBufferSize`. A listener does not know the `MTU` of its
+server: for one above 5876 bytes, pass
+`piondtls.WithReceiveBufferSize(MTU + 2316)`, or 65535 if that is less, to
+`net.NewDTLSv4ServerOptions`,
+or to the options of a connection given to `dtls.ClientV4`. The buffer of
+pion/dtls v3 cannot be enlarged.
 
 ## Protocol diagnostics
 

@@ -314,7 +314,8 @@ func TestClientV4RetransmitsAfterPendingMessageSizeError(t *testing.T) {
 			}()
 			require.NoError(t, cc.Ping(ctx))
 
-			socket.failures.Store(2)
+			// packetconn repeats each of the two writes once.
+			socket.failures.Store(4)
 			resp, err := cc.Post(ctx, "/a", message.AppOctets, bytes.NewReader(make([]byte, 1024)))
 			require.NoError(t, err)
 			require.Equal(t, codes.Content, resp.Code())

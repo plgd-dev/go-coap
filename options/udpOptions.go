@@ -366,7 +366,10 @@ func (o MTUOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.MTU = o.mtu
 }
 
-// Setup MTU unit
+// WithMTU sets the size of the largest datagram that a UDP client connection or
+// a DTLS connection processes. A DTLS listener needs a larger receive buffer
+// for an MTU above 5876 bytes, see piondtls.WithReceiveBufferSize of
+// pion/dtls v4; dtls.Dial sets it.
 func WithMTU(mtu uint16) MTUOpt {
 	return MTUOpt{
 		mtu: mtu,

@@ -2905,6 +2905,31 @@ func TestHandlerResponseAfterAbortKeepsConnectionForDrain(t *testing.T) {
 	require.Empty(t, reported)
 }
 
+// A request that was given up because of a failed write on another connection
+// does not end the connection that its next block was not written to.
+func TestContinuationOfRequestEndedByOtherWriteKeepsConnection(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	reported := make(chan error, 8)
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.CloseSocket = true
+	cfg.Errors = func(err error) { reported <- err }
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	defer cc.Close()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(fmt.Errorf("other connection: %w", coapNet.ErrWriteTimeout))
+
+	continuation := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(continuation)
+	continuation.SetCode(codes.GET)
+	continuation.SetToken(message.Token{1})
+	cc.writeHandlerMessage(continuation, false, false)
+
+	require.NoError(t, cc.Context().Err(), "the connection was closed")
+	require.Empty(t, reported)
+}
+
 func TestInvalidHeaderLeavesNoReadDeadlineOnAnOwnedSocket(t *testing.T) {
 	local, peer := net.Pipe()
 	defer local.Close()

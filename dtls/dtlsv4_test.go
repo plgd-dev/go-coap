@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
 	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/recordlayer"
 	"github.com/plgd-dev/go-coap/v3/dtls"
 	dtlsServer "github.com/plgd-dev/go-coap/v3/dtls/server"
 	"github.com/plgd-dev/go-coap/v3/examples/dtls/pki"
@@ -484,6 +486,87 @@ func TestServerV4DropsRecordLargerThanMTU(t *testing.T) {
 			resp, err := cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 16)))
 			require.NoError(t, err)
 			require.Equal(t, codes.Changed, resp.Code())
+		})
+	}
+}
+
+// TestDTLSv4OversizedMessageKeepsAssociation checks that pion/dtls/v4
+// refusing to write a request, or a response, larger than one DTLS record
+// fails that message only: the association serves the next request.
+func TestDTLSv4OversizedMessageKeepsAssociation(t *testing.T) {
+	const segments = 66 // 252 bytes each as an option: more than the 16384 bytes of a record
+	segment := strings.Repeat("a", 250)
+	for _, version := range v4Versions {
+		t.Run(version.name, func(t *testing.T) {
+			opts := append([]piondtlsv4.Option{v4PSK()}, version.opts...)
+			var serverErrors errorRecorder
+			addr := serveDTLSv4(t, v4ServerOptions(opts...),
+				options.WithErrors(serverErrors.record),
+				options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+					if err := w.SetResponse(codes.Content, message.TextPlain, nil); err != nil {
+						t.Errorf("cannot set response: %v", err)
+					}
+					if path, _ := r.Options().Path(); path == "/big" {
+						for range segments {
+							if err := w.Message().AddOptionString(message.LocationPath, segment); err != nil {
+								t.Errorf("cannot add option: %v", err)
+							}
+						}
+					}
+				}),
+			)
+			cc, err := dtls.Dial(addr, v4ClientOptions(opts...))
+			require.NoError(t, err)
+			defer closeClient(t, cc)
+			get := func(path string, timeout time.Duration) error {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+				_, err := cc.Get(ctx, path)
+				return err
+			}
+
+			require.ErrorIs(t, get(strings.Repeat("/"+segment, segments), Timeout), recordlayer.ErrInvalidPacketLength)
+			require.NoError(t, get("/a", Timeout))
+
+			require.ErrorIs(t, get("/big", 500*time.Millisecond), context.DeadlineExceeded)
+			require.Eventually(t, func() bool {
+				return serverErrors.is(recordlayer.ErrInvalidPacketLength)
+			}, Timeout, time.Millisecond)
+			require.NoError(t, get("/a", Timeout))
+		})
+	}
+}
+
+// TestDTLSv4ReceivesRecordUpToMTU exchanges requests larger than the default
+// receive buffer of pion/dtls/v4, which the MTU allows, in both directions. The
+// listener does not know the MTU, so its buffer is set by the application.
+func TestDTLSv4ReceivesRecordUpToMTU(t *testing.T) {
+	const mtu = 1 << 14
+	// About 8500 bytes, as macOS sends no datagram above 9216 bytes by default. Options
+	// are not split into blocks.
+	path := strings.Repeat("/"+strings.Repeat("a", 255), 33)
+	for _, version := range v4Versions {
+		t.Run(version.name, func(t *testing.T) {
+			opts := append([]piondtlsv4.Option{v4PSK()}, version.opts...)
+			serverOpts := append([]piondtlsv4.Option{piondtlsv4.WithReceiveBufferSize(mtu + 2316)}, opts...)
+			handler := options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+				assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+			})
+			accepted := make(chan *client.Conn, 1)
+			addr := serveDTLSv4(t, v4ServerOptions(serverOpts...), options.WithMTU(mtu), handler,
+				options.WithOnNewConn(func(cc *client.Conn) { accepted <- cc }))
+			cc, err := dtls.Dial(addr, v4ClientOptions(opts...), options.WithMTU(mtu), handler)
+			require.NoError(t, err)
+			defer closeClient(t, cc)
+
+			ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+			defer cancel()
+			resp, err := cc.Get(ctx, path)
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, resp.Code())
+			resp, err = (<-accepted).Get(ctx, path)
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, resp.Code())
 		})
 	}
 }

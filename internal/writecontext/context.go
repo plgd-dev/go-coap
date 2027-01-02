@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
@@ -126,7 +128,7 @@ func newWithDeadline(request, closeCtx context.Context, timeout time.Duration, d
 		if closeCtx.Err() != nil {
 			cancellation.cancelWith(context.Canceled, net.ErrClosed)
 		} else {
-			cancellation.cancelWith(request.Err(), context.Cause(request))
+			cancellation.cancelWith(request.Err(), requestCause(request))
 		}
 	}
 	stopRequest := context.AfterFunc(request, cancelRequest)
@@ -281,7 +283,52 @@ func (c requestDeadline) endNow() {
 	}
 }
 
-// Error joins a context's cancellation and cause, preserving both identities.
+// writeOutcomes are the errors that tell, beside requestnotsent.Error, how a
+// write ended.
+var writeOutcomes = []error{ErrWriteTimeout, ErrFrameTimeout, net.ErrClosed}
+
+// requestCauseError is the cause of a request context that wraps one of the
+// writeOutcomes or a requestnotsent.Error. The cause may be about another
+// write, e.g. on another connection, so it does not match these errors. It has
+// no Unwrap, which would show them.
+type requestCauseError struct {
+	err error
+}
+
+func (e *requestCauseError) Error() string {
+	return e.err.Error()
+}
+
+func (e *requestCauseError) Is(target error) bool {
+	return !slices.Contains(writeOutcomes, target) && errors.Is(e.err, target)
+}
+
+func (e *requestCauseError) As(target any) bool {
+	if _, ok := target.(**requestnotsent.Error); ok {
+		return false
+	}
+	return errors.As(e.err, target)
+}
+
+// requestCause returns the cause of the end of request, for the error of a
+// write with it; see requestCauseError. The cause of a context created by New
+// or Frame is taken as it is, as they know who set it.
+func requestCause(request context.Context) error {
+	cause := context.Cause(request)
+	if _, ok := request.(requestDeadline); ok {
+		return cause
+	}
+	var notSent *requestnotsent.Error
+	if errors.As(cause, &notSent) ||
+		slices.ContainsFunc(writeOutcomes, func(outcome error) bool { return errors.Is(cause, outcome) }) {
+		return &requestCauseError{err: cause}
+	}
+	return cause
+}
+
+// Error joins a context's cancellation and cause, preserving both identities,
+// but a cause that the application gave its request does not match the errors
+// that tell how this write ended (see requestCauseError).
 // An expired external deadline, and the end of the request or the session of
 // a context created by New or Frame, are reported without waiting for their
 // cancellation.
@@ -293,14 +340,14 @@ func Error(ctx context.Context) error {
 		c.endNow()
 	}
 	if err := ctx.Err(); err != nil {
-		return errors.Join(err, context.Cause(ctx))
+		return errors.Join(err, requestCause(ctx))
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Now().Before(deadline) {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
-		return errors.Join(err, context.Cause(ctx))
+		return errors.Join(err, requestCause(ctx))
 	}
 	c, ok := ctx.(requestDeadline)
 	if !ok {

@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -89,6 +92,36 @@ func TestNewPreservesRequestDeadlineCause(t *testing.T) {
 	require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
 }
 
+// The cause of a request may be the error of another write. It keeps its text
+// and what the application put there, but tells nothing about this write.
+func TestErrorHidesWriteOutcomeOfRequestCause(t *testing.T) {
+	own := &fs.PathError{Op: "relay", Path: "upstream", Err: errors.New("failed")}
+	for _, outcome := range append(slices.Clone(writeOutcomes), &requestnotsent.Error{Err: errors.New("not sent")}) {
+		request, cancelRequest := context.WithCancelCause(context.Background())
+		ctx, cancel := New(request, context.Background(), time.Hour)
+		exchange, _, stop, ok := Frame(ctx)
+		require.True(t, ok)
+		cause := fmt.Errorf("other connection: %w: %w", own, outcome)
+		cancelRequest(cause)
+		for name, writeCtx := range map[string]context.Context{"plain": request, "New": ctx, "Frame": exchange} {
+			t.Run(outcome.Error()+"/"+name, func(t *testing.T) {
+				err := Error(writeCtx)
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, cause.Error())
+				var path *fs.PathError
+				require.ErrorAs(t, err, &path)
+				require.ErrorIs(t, err, own)
+				require.False(t, slices.Contains(writeOutcomes, outcome) && errors.Is(err, outcome))
+				var notSent *requestnotsent.Error
+				require.NotErrorAs(t, err, &notSent)
+				require.True(t, ExchangeEnded(request, &requestnotsent.Error{Err: err}))
+			})
+		}
+		stop()
+		cancel()
+	}
+}
+
 func TestNewWriteTimeoutPrecedesRequestDeadline(t *testing.T) {
 	cause := errors.New("request deadline")
 	request, cancelRequest := context.WithTimeoutCause(context.Background(), 5*time.Second, cause)
@@ -115,7 +148,8 @@ func TestNewFirstCancellationRemainsStable(t *testing.T) {
 				name = "session close first"
 			}
 			t.Run(timeout.String()+"/"+name, func(t *testing.T) {
-				request, cancelRequest := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, net.ErrClosed)
+				cause := errors.New("request deadline")
+				request, cancelRequest := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, cause)
 				defer cancelRequest()
 				session, closeSession := context.WithCancel(context.Background())
 				defer closeSession()
@@ -130,12 +164,12 @@ func TestNewFirstCancellationRemainsStable(t *testing.T) {
 				case <-time.After(2 * time.Second):
 					t.Fatal("write context did not finish")
 				}
-				wantErr := context.DeadlineExceeded
+				wantErr, wantCause, otherCause := context.DeadlineExceeded, cause, net.ErrClosed
 				if sessionFirst {
-					wantErr = context.Canceled
+					wantErr, wantCause, otherCause = context.Canceled, net.ErrClosed, cause
 				}
 				require.Equal(t, wantErr, ctx.Err())
-				require.ErrorIs(t, Error(ctx), net.ErrClosed)
+				require.ErrorIs(t, Error(ctx), wantCause)
 				if sessionFirst {
 					<-request.Done()
 				} else {
@@ -143,7 +177,8 @@ func TestNewFirstCancellationRemainsStable(t *testing.T) {
 				}
 				require.Equal(t, wantErr, ctx.Err())
 				require.ErrorIs(t, Error(ctx), wantErr)
-				require.ErrorIs(t, Error(ctx), net.ErrClosed)
+				require.ErrorIs(t, Error(ctx), wantCause)
+				require.NotErrorIs(t, Error(ctx), otherCause)
 				if sessionFirst {
 					require.NotErrorIs(t, Error(ctx), context.DeadlineExceeded)
 				}

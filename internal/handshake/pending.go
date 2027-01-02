@@ -15,6 +15,11 @@ const (
 	DefaultLimit = 1024
 	// DefaultTimeout is the default TLS/DTLS handshake timeout.
 	DefaultTimeout = 30 * time.Second
+
+	// evictionGrace is how long Admit waits for a slot before it evicts one
+	// more attempt. It doubles for each further one, so that one admission
+	// evicts only a few attempts, however long they take to end.
+	evictionGrace = 10 * time.Millisecond
 )
 
 // ErrTooManyPending indicates that a handshake was evicted to admit another.
@@ -53,8 +58,11 @@ func NewPending(limit uint32) *Pending {
 }
 
 // Admit registers conn or cancels and closes the oldest attempt. It waits for
-// any slot to be released, and returns nil if ctx is canceled.
+// any slot to be released, and returns nil if ctx is canceled. An attempt that
+// verifies a certificate ends only after that, so when no slot is released for
+// a while, Admit evicts the next attempt too.
 func (p *Pending) Admit(ctx context.Context, conn Conn) *Attempt {
+	grace := evictionGrace
 	for {
 		p.mu.Lock()
 		if ctx.Err() != nil {
@@ -74,20 +82,46 @@ func (p *Pending) Admit(ctx context.Context, conn Conn) *Attempt {
 			p.mu.Unlock()
 			return a
 		}
-		oldest := p.first
-		if !oldest.evicting {
-			oldest.evicting = true
-			oldest.cancel(ErrTooManyPending)
-			oldest.startClose()
-		}
+		p.first.evict()
 		released := p.released
 		p.mu.Unlock()
 		select {
 		case <-released:
+		case <-time.After(grace):
+			grace *= 2
+			p.evictNext()
 		case <-ctx.Done():
 			return nil
 		}
 	}
+}
+
+// evictNext evicts the oldest attempt that is not evicted yet, if all slots are
+// still taken.
+func (p *Pending) evictNext() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.count < p.limit {
+		return
+	}
+	a := p.first
+	for a != nil && a.evicting {
+		a = a.next
+	}
+	if a != nil {
+		a.evict()
+	}
+}
+
+// evict cancels and closes the attempt once. The caller holds the lock of
+// pending.
+func (a *Attempt) evict() {
+	if a.evicting {
+		return
+	}
+	a.evicting = true
+	a.cancel(ErrTooManyPending)
+	a.startClose()
 }
 
 func (p *Pending) unlink(a *Attempt) {
@@ -160,6 +194,7 @@ func (a *Attempt) Run(timeout time.Duration, failed func(error)) bool {
 	defer a.pending.remove(a)
 	a.startClose()
 	<-a.closed
+	err = BoundMessage(err)
 	if cause := context.Cause(a.ctx); errors.Is(cause, ErrTooManyPending) {
 		if !errors.Is(err, ErrTooManyPending) {
 			// Do not wrap cancellation or close errors: server callbacks filter them.
