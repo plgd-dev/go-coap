@@ -454,7 +454,9 @@ processed again once its message ID is no longer remembered.
 The limit counts responses, not bytes. A response is cached as it is sent, so
 the worst case is the limit times the largest response the handlers send. A
 UDP datagram carries at most about 64 KiB, so with the default limit that is
-at most 1024 × 64 KiB = 64 MiB per connection. With blockwise transfer, each
+at most 1024 × 64 KiB = 64 MiB per connection. A larger response cannot be
+sent and is not cached; only its message ID is remembered, as for an evicted
+response, so a duplicate of its request is ignored. With blockwise transfer, each
 response holds at most one block, about 1 KiB plus options, so the default limit takes
 about 1 MiB. This per-connection limit does not impose a process-wide memory
 budget: multiply it by the connection limit.
@@ -468,7 +470,10 @@ verified. A response stored under a key that is in use is to take the place of
 the earlier one. To recognise a non-confirmable message that is not a request
 but reuses the Message ID of a request, the connection looks up such a custom
 cache for every one of them, such as every non-confirmable notification and
-Q-Block2 block.
+Q-Block2 block. When its lookup
+fails with `message.ErrTooManyOptions`, as `UnmarshalWithDecoder` does for a
+response with more than 1024 options, the connection stays open and the
+duplicate is not answered. The default cache repeats such a response.
 
 ## Interface selection
 

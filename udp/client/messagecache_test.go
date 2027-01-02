@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
+	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,6 +181,33 @@ func TestMessageCacheKeepsLargeResponse(t *testing.T) {
 	_, hit := loadResponse(t, m, "7")
 	require.True(t, hit)
 	require.False(t, m.evicted("7", time.Now()))
+}
+
+// A response that is too large for a datagram is never sent, so the cache does
+// not hold it. Its message ID is remembered, so a duplicate of the request is
+// not processed again.
+func TestMessageCacheSkipsResponseLargerThanDatagram(t *testing.T) {
+	const overhead = 4 + 1 // header and payload marker
+	for _, tt := range []struct {
+		size int
+		want responseState
+	}{
+		{size: math.MaxUint16, want: responseCached},
+		{size: math.MaxUint16 + 1, want: responseEvicted},
+	} {
+		t.Run(strconv.Itoa(tt.size), func(t *testing.T) {
+			m := newMessageCacheWithLimit(4)
+			msg := pool.NewMessage(context.Background())
+			msg.SetType(message.Acknowledgement)
+			msg.SetMessageID(42)
+			msg.SetCode(codes.Content)
+			msg.SetBody(bytes.NewReader(make([]byte, tt.size-overhead)))
+			require.NoError(t, m.Store("7", msg))
+			require.Equal(t, tt.want, m.responseState("7", time.Now()))
+			_, hit := loadResponse(t, m, "7")
+			require.Equal(t, tt.want == responseCached, hit)
+		})
+	}
 }
 
 // A tombstone never outlives the response it stands for, whenever in the
@@ -604,4 +634,61 @@ func TestConnQueuedDuplicateOfCachedEmptyAckAcknowledged(t *testing.T) {
 	require.Equal(t, codes.Empty, ack.Code())
 	require.Equal(t, message.Acknowledgement, ack.Type())
 	require.Equal(t, int32(1), ack.MessageID())
+}
+
+// A response may have more options than a received message. A duplicate of its
+// request keeps the connection open and is not processed again: the default
+// cache repeats the response, a custom cache that cannot load it leaves the
+// duplicate unanswered.
+func TestConnDuplicateOfResponseOverDecodedOptionLimit(t *testing.T) {
+	relayed := make(message.Options, message.MaxDecodedOptions)
+	for i := range relayed {
+		relayed[i].ID = message.LocationQuery
+	}
+	for _, tc := range []struct {
+		name    string
+		cache   func() MessageCache
+		written int
+	}{
+		{name: "default-cache", cache: func() MessageCache { return newMessageCache() }, written: 2},
+		{name: "custom-cache", cache: func() MessageCache { return newMapResponseCache() }, written: 1},
+	} {
+		for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+			t.Run(tc.name+"/"+typ.String(), func(t *testing.T) {
+				var handlerCalls atomic.Int32
+				completed := make(chan struct{}, 1)
+				cfg := DefaultConfig
+				cfg.Errors = func(error) {}
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					handlerCalls.Add(1)
+					// The body adds Content-Format, the one option too many.
+					assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, bytes.NewReader([]byte("ok")), relayed...))
+				}
+				cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+					cc.ProcessReceivedMessageWithHandler(req, handler)
+					completed <- struct{}{}
+				}
+				cc, session := newCustomCacheConn(t, &cfg, tc.cache())
+
+				processAndWait(t, cc, completed, marshalPOST(t, typ, 1))
+				processAndWait(t, cc, completed, marshalPOST(t, typ, 1))
+				require.NoError(t, cc.Context().Err(), "the duplicate closed the connection")
+				require.Equal(t, int32(1), handlerCalls.Load(), "the duplicate reached the handler")
+				require.Equal(t, tc.written, session.writtenCount())
+				first, last := session.firstWritten(), session.lastWritten()
+				require.Len(t, first.Options(), message.MaxDecodedOptions+1)
+				require.Equal(t, first.String(), last.String())
+				require.Equal(t, first.Options(), last.Options())
+				body, err := last.ReadBody()
+				require.NoError(t, err)
+				require.Equal(t, []byte("ok"), body)
+
+				// An Empty ACK is still sent for a CON response with the same Message ID.
+				processAndWait(t, cc, completed, marshalNonRequest(t, message.Confirmable, codes.Content, 1))
+				require.NoError(t, cc.Context().Err())
+				require.Equal(t, tc.written+1, session.writtenCount())
+				requireEmptyAck(t, session.lastWritten(), 1)
+			})
+		}
+	}
 }

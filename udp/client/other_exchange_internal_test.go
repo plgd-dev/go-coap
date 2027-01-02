@@ -1250,6 +1250,38 @@ func TestQBlockFinalNotificationOverDatagramLimit(t *testing.T) {
 	}
 }
 
+// A response whose options exceed the datagram limit is replaced with 4.13 for a
+// request with Q-Block2, also when it exceeds any datagram. The 4.13 is cached:
+// a duplicate of the request gets it again.
+func TestQBlockResponseOverDatagramLimitIsRepeatedToDuplicate(t *testing.T) {
+	s := newOtherExchangeScope(t, false, true)
+	s.setAlways = true
+	s.set = func() *pool.Message {
+		response := s.newMessage(otherExchangeObserveToken, message.Acknowledgement, -1, []byte("body"))
+		for range 300 {
+			response.AddOptionBytes(message.LocationQuery, make([]byte, 255))
+		}
+		return response
+	}
+	request := s.newMessage(otherExchangeObserveToken, message.Confirmable, -1, nil)
+	defer s.cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetMessageID(77)
+	request.SetOptionUint32(message.QBlock2, uint32(blockwise.SZX1024)|0x8)
+	datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	for n := 1; n <= 3; n++ {
+		require.NoError(t, s.cc.Process(nil, bytes.Clone(datagram)))
+		require.Eventually(t, func() bool { return len(s.written()) == n }, 5*time.Second, time.Millisecond, "response %d was not sent", n)
+		written := s.written()
+		require.Equal(t, codes.RequestEntityTooLarge, written[n-1].Code())
+		require.Equal(t, message.Acknowledgement, written[n-1].Type())
+		require.Equal(t, int32(77), written[n-1].MessageID())
+	}
+	require.Equal(t, 1, s.handled)
+	require.Equal(t, 1, s.errorCount())
+}
+
 // A response written once the connection is closed was not sent.
 func TestResponseOfClosedConnectionNotSent(t *testing.T) {
 	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
