@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 var (
@@ -41,7 +42,8 @@ type ReplayWindowHighWaterStore interface {
 }
 
 // ReplayWindowHighWaterMarginProvider optionally configures the number of
-// accepted sequence advances between durable high-water mark writes.
+// accepted sequence advances between durable high-water mark writes. The distance
+// grows for a peer that skips Partial IVs often.
 type ReplayWindowHighWaterMarginProvider interface {
 	ReplayWindowHighWaterMargin() uint64
 }
@@ -49,6 +51,15 @@ type ReplayWindowHighWaterMarginProvider interface {
 const (
 	DefaultReplayHighWaterMargin = uint64(256)
 	MaxReplayHighWaterMargin     = uint64(1024)
+)
+
+// Limits for the high-water mark saves of a peer that skips Partial IVs; see
+// nextSave.
+const (
+	replaySkipSaveInterval = 200 * time.Millisecond
+	replaySkipSaveBurst    = 8
+	// With this step, a few hundred saves cover all Partial IVs.
+	maxReplaySaveStep = uint64(1) << 32
 )
 
 // ReplayWindow rejects duplicate or stale Partial IV values. Authentication is
@@ -66,6 +77,12 @@ type ReplayWindow struct {
 	recoveryCutoff      uint64
 	recoveryCutoffSet   bool
 	rejectedBelowCutoff uint64
+	// acceptedSinceSave counts the requests accepted since the high-water mark
+	// was saved, with the one that caused it.
+	acceptedSinceSave uint64
+	saveStep          uint64    // distance of the saved mark, see nextSave
+	nextSkipSave      time.Time // see nextSave
+	now               func() time.Time
 }
 
 // NewReplayWindow creates a sliding replay window of 1 to 64 sequence numbers.
@@ -149,6 +166,7 @@ func (w *ReplayWindow) Accept(sequence uint64, verify func() error) error {
 		return err
 	}
 	w.highest, w.bitmap, w.started = next.HighestSequence, next.Bitmap, next.Started
+	w.acceptedSinceSave++
 	return nil
 }
 
@@ -255,13 +273,44 @@ func (w *ReplayWindow) saveState(next ReplayWindowState) error {
 	if err != nil {
 		return err
 	}
-	highWater := min(next.HighestSequence+margin, maxPartialIV+1)
+	step, nextSkipSave := w.nextSave(margin)
+	highWater := min(next.HighestSequence+step, maxPartialIV+1)
 	if err := highWaterStore.SaveHighWater(highWater); err != nil {
 		return err
 	}
 	w.highWater = highWater
 	w.highWaterSet = true
+	w.acceptedSinceSave = 0
+	w.saveStep = step
+	w.nextSkipSave = nextSkipSave
 	return nil
+}
+
+// nextSave returns how far ahead to save the high-water mark now, and the next
+// value of nextSkipSave. A save blocks the goroutine that reads the socket, over
+// UDP for all peers of the server, and a peer that skips Partial IVs, which it may
+// do for its notifications, can need one for each request. So saves take from a
+// budget, and the step doubles while it is used up. The step goes back to the
+// margin while the budget is full. A save is free when at least half of a margin of
+// requests was accepted since the last one, so the step stays at the margin for a
+// peer that does not skip.
+func (w *ReplayWindow) nextSave(margin uint64) (uint64, time.Time) {
+	now := time.Now()
+	if w.now != nil {
+		now = w.now()
+	}
+	step := max(w.saveStep, margin)
+	full := now.Add(-(replaySkipSaveBurst - 1) * replaySkipSaveInterval)
+	switch {
+	case !w.nextSkipSave.After(full):
+		return max(step/2, margin), full.Add(replaySkipSaveInterval)
+	case 2*w.acceptedSinceSave >= margin:
+		return step, w.nextSkipSave
+	case w.nextSkipSave.After(now):
+		return min(2*step, maxReplaySaveStep), w.nextSkipSave
+	default:
+		return step, w.nextSkipSave.Add(replaySkipSaveInterval)
+	}
 }
 
 func validateReplayHighWaterMargin(store ReplayWindowStore) error {

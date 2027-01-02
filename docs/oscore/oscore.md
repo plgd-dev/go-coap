@@ -727,7 +727,7 @@ different margin with `oscorestore.WithReplayHighWaterMargin` (1..1024). A
 smaller margin increases durable-write/fsync frequency but reduces the number of
 legitimate, previously unseen requests rejected after restart; a larger margin
 reduces writes while increasing that rejection range. The margin is a sequence-
-number range, not a count of lost requests: after a high-water write, up to
+number range, not a count of lost requests: after a high-water write, normally up to
 `margin-1` subsequent sequence values can be below the persisted cutoff and
 rejected after a crash, even if those values had not reached the receiver.
 `Context.ReplayMessagesRejectedBelowCutoff()` exposes a counter for messages
@@ -739,6 +739,25 @@ continue using that context without restoring replay protection. Follow RFC
 context.
 With `oscorestore.WithReplayHighWaterMargin(1)`, each accepted request costs
 about ten fsync-class operations to persist the replay cutoff.
+
+A peer may skip Partial IVs: it takes them from the same sequence for its
+notifications, for example. If it skips many, each of its requests can need a new
+cutoff, and over UDP each write stops the server from reading the datagrams of all
+peers meanwhile. No request is refused for that. Instead, a context has a budget of
+eight writes at once and five per second, and each write beyond it doubles the
+distance to the cutoff, which starts at the margin. So the distance grows to about
+the sequence numbers that the peer uses in half a second, and a restart can reject
+that many instead of `margin-1`. It is never more than 2^32, and it goes back to
+the margin step by step while the budget is full. Writes that come after at least
+half a margin of accepted requests are not limited, so a peer that does not skip
+keeps the configured margin.
+
+In the worst case, a peer that always skips as far as it can causes about ten
+writes per second over time, some hundred more once until its sequence numbers are
+used up, and one for each half margin of accepted requests. With margins 1 and 2
+the last means one for each request, so do not use them with peers that you do not
+trust. The budget does not apply to a store that does not implement
+`ReplayWindowHighWaterStore`, as it persists each request anyway.
 
 The `net/oscore/store` package provides `HighWaterFileStore`, which durably
 reserves sender sequence windows of 256 values and atomically persists one
