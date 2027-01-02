@@ -30,12 +30,23 @@ const maxPathValue = 255
 // malformed per the RFCs.
 const MaxDecodedOptions = 1024
 
+// maxPathSegments is the maximum number of segments of a path to encode, as
+// each of them, also an empty one, becomes an option. It is larger than
+// MaxDecodedOptions to leave room to extend the path of a received message. Dot
+// segments count too, so that the path is checked before it is split.
+const maxPathSegments = 8 * MaxDecodedOptions
+
 // GetPathBufferSize gets the size of the buffer required to store path in URI-Path options.
 // Dot segments are resolved first, as SetPath does.
 //
-// If the path cannot be stored an error is returned.
+// If the path cannot be stored an error is returned: ErrInvalidValueLength for
+// a segment longer than 255 bytes and ErrTooManyOptions for a path of more than
+// 8192 segments.
 func GetPathBufferSize(path string) (int, error) {
-	path = removeDotSegments(path)
+	path, err := resolvePath(path)
+	if err != nil {
+		return -1, err
+	}
 	size := 0
 	for start := 0; start < len(path); {
 		subPath := path[start:]
@@ -61,6 +72,10 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 		// "" leaves the path options unchanged, so callers such as
 		// pool.Message.SetupGet keep a path passed in the options.
 		return options, 0, nil
+	}
+	path, err := resolvePath(path)
+	if err != nil {
+		return options, -1, err
 	}
 	if path[0] == '/' {
 		path = path[1:]
@@ -104,7 +119,8 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 // leaves the options unchanged.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
-// On error, the original options remain unchanged.
+// On error, the original options remain unchanged. A path of more than 8192
+// segments returns ErrTooManyOptions.
 //
 // @note the url encoded into URIHost, URIPort, URIPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
@@ -114,7 +130,7 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 // "%2E%2E" is the option value "%2E%2E", not "..". Decode a URI path
 // before passing it, as RFC 7252, Section 6.4, step 8 does.
 func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, URIPath, buf, removeDotSegments(path))
+	return setPath(options, URIPath, buf, path)
 }
 
 // SetLocationPath splits path by '/' to LocationPath options and copies it to buffer.
@@ -122,13 +138,14 @@ func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
 // the options unchanged, as in SetPath.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
-// On error, the original options remain unchanged.
+// On error, the original options remain unchanged. A path of more than 8192
+// segments returns ErrTooManyOptions.
 //
 // @note the url encoded into LocationPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
 // Dot segments are resolved as in SetPath (RFC 7252, Section 5.10.7).
 func (options Options) SetLocationPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, LocationPath, buf, removeDotSegments(path))
+	return setPath(options, LocationPath, buf, path)
 }
 
 func isDotSegment(segment string) bool {
@@ -143,6 +160,15 @@ func verifyStringOptValue(id OptionID, data []byte) bool {
 		return true
 	}
 	return string(data) != "." && string(data) != ".."
+}
+
+// resolvePath resolves the dot segments of a path of at most maxPathSegments
+// segments.
+func resolvePath(path string) (string, error) {
+	if strings.Count(strings.TrimPrefix(path, "/"), "/") >= maxPathSegments {
+		return "", ErrTooManyOptions
+	}
+	return removeDotSegments(path), nil
 }
 
 // removeDotSegments resolves "." and ".." segments of an absolute path as

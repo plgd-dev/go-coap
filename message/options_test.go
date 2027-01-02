@@ -30,6 +30,7 @@ func TestSetPathFailurePreservesOptions(t *testing.T) {
 		}{
 			{name: "buffer too small", path: "/new/path", err: ErrTooSmall},
 			{name: "invalid segment", path: "/" + strings.Repeat("x", 256), err: ErrInvalidValueLength},
+			{name: "too many segments", path: strings.Repeat("/", maxPathSegments+1), err: ErrTooManyOptions},
 		} {
 			t.Run(tt.name+"/"+failure.name, func(t *testing.T) {
 				opts := make(Options, 0, 8)
@@ -344,6 +345,38 @@ func TestGetPathBufferSizeLongPaths(t *testing.T) {
 		_, used, err := options.SetPath(make([]byte, len(path)), path)
 		require.NoError(t, err)
 		require.Equal(t, used, size)
+	}
+}
+
+// TestSetPathSegmentLimit checks that a path of maxPathSegments segments is
+// stored, and that a longer one is refused before its segments are split.
+func TestSetPathSegmentLimit(t *testing.T) {
+	for _, path := range []string{
+		strings.Repeat("/", maxPathSegments),
+		"a" + strings.Repeat("/", maxPathSegments-1),
+		strings.Repeat("/a", maxPathSegments),
+	} {
+		size, err := GetPathBufferSize(path)
+		require.NoError(t, err)
+		options, _, err := Options{}.SetPath(make([]byte, size), path)
+		require.NoError(t, err)
+		require.Len(t, options, maxPathSegments)
+	}
+
+	for _, path := range []string{
+		strings.Repeat("/", maxPathSegments+1),
+		"a" + strings.Repeat("/", maxPathSegments),
+		strings.Repeat("/a", maxPathSegments+1),
+		strings.Repeat("/a/..", maxPathSegments),
+	} {
+		buf := make([]byte, len(path))
+		allocs := testing.AllocsPerRun(1, func() {
+			_, err := GetPathBufferSize(path)
+			require.ErrorIs(t, err, ErrTooManyOptions)
+			_, _, err = Options{}.SetPath(buf, path)
+			require.ErrorIs(t, err, ErrTooManyOptions)
+		})
+		require.Less(t, allocs, float64(100))
 	}
 }
 
