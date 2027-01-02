@@ -92,6 +92,10 @@ type Config struct {
 	// its handshake, so one whose host reaches the limit meanwhile is closed
 	// after it.
 	MaxConnectionsPerHost uint32
+	// HostIPv6PrefixLength is the number of leading bits of an IPv6 address that
+	// identify a host for MaxConnectionsPerHost, see
+	// options.WithHostIPv6PrefixLength; zero means the whole address.
+	HostIPv6PrefixLength uint8
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	// On TCP and TLS it bounds waiting for other writes and for the TLS
 	// handshake, and then the write of the message from its start, so one
@@ -107,6 +111,7 @@ func (cfg *Config) serveConfig() connserver.ServeConfig {
 		HandshakeTimeout:      cfg.HandshakeTimeout,
 		MaxConnections:        cfg.MaxConnections,
 		MaxConnectionsPerHost: cfg.MaxConnectionsPerHost,
+		HostIPv6PrefixLength:  cfg.HostIPv6PrefixLength,
 	}
 	return connserver.ServeConfig{PeriodicRunner: cfg.PeriodicRunner, Errors: cfg.Errors, Limits: limits}
 }

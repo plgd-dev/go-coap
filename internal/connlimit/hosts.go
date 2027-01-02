@@ -3,6 +3,7 @@ package connlimit
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -14,19 +15,36 @@ import (
 // port. An address without a port counts as it is, so connections that have the
 // same one, as all unnamed clients of a Unix socket do, share one limit. The UDP
 // server, which counts its connections itself, uses HostOf too.
-func HostOf(address string) string {
+//
+// If ipv6Prefix is less than 128, the host of an IPv6 address is the network with
+// this prefix length. Zero means the whole address. Only global unicast addresses
+// are shortened: all hosts of a link have the same link-local prefix.
+func HostOf(address string, ipv6Prefix uint8) string {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return address
 	}
-	return host
+	if ipv6Prefix == 0 || ipv6Prefix >= 128 {
+		return host
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is6() || addr.Is4In6() || !addr.IsGlobalUnicast() {
+		return host
+	}
+	// Without the zone, which has no meaning for a global address.
+	prefix, err := addr.Prefix(int(ipv6Prefix))
+	if err != nil {
+		return host
+	}
+	return prefix.String()
 }
 
 // Hosts counts the connections a server serves per remote host (HostOf). A zero
 // limit disables it.
 type Hosts struct {
-	limit  uint32
-	errors func(error)
+	limit      uint32
+	ipv6Prefix uint8
+	errors     func(error)
 
 	mu sync.Mutex
 	// active holds only hosts that have connections.
@@ -35,10 +53,10 @@ type Hosts struct {
 }
 
 // NewHosts creates a limiter for at most limit connections of one remote host;
-// zero means no limit. Refusals are reported through errors, at most once per
-// minute for all hosts together.
-func NewHosts(limit uint32, errors func(error)) *Hosts {
-	return &Hosts{limit: limit, errors: errors, active: make(map[string]uint32)}
+// zero means no limit. See HostOf for ipv6Prefix. Refusals are reported through
+// errors, at most once per minute for all hosts together.
+func NewHosts(limit uint32, ipv6Prefix uint8, errors func(error)) *Hosts {
+	return &Hosts{limit: limit, ipv6Prefix: ipv6Prefix, errors: errors, active: make(map[string]uint32)}
 }
 
 // RemoteHost returns the host to count conn for, which is empty without a limit.
@@ -53,7 +71,7 @@ func (h *Hosts) RemoteHost(conn net.Conn) string {
 	if addr == nil {
 		return ""
 	}
-	return HostOf(addr.String())
+	return HostOf(addr.String(), h.ipv6Prefix)
 }
 
 // Admit reports whether host, the RemoteHost of conn, has a free slot, without

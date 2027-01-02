@@ -82,3 +82,35 @@ func (o MaxConnectionsPerHostOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 func WithMaxConnectionsPerHost(maxConnectionsPerHost uint32) MaxConnectionsPerHostOpt {
 	return MaxConnectionsPerHostOpt{maxConnectionsPerHost: maxConnectionsPerHost}
 }
+
+// HostIPv6PrefixLengthOpt configures how many leading bits of an IPv6 address
+// identify a remote host for WithMaxConnectionsPerHost.
+type HostIPv6PrefixLengthOpt struct {
+	hostIPv6PrefixLength uint8
+}
+
+func (o HostIPv6PrefixLengthOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.HostIPv6PrefixLength = o.hostIPv6PrefixLength
+}
+
+func (o HostIPv6PrefixLengthOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.HostIPv6PrefixLength = o.hostIPv6PrefixLength
+}
+
+func (o HostIPv6PrefixLengthOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.HostIPv6PrefixLength = o.hostIPv6PrefixLength
+}
+
+// WithHostIPv6PrefixLength sets how many leading bits of an IPv6 address identify
+// a remote host for WithMaxConnectionsPerHost of a UDP, TCP or DTLS server. An
+// IPv6 host can usually use all addresses of a /64 network, so with 64 it cannot
+// get around the limit by changing its address. All hosts of that network share
+// the limit then. Zero, the default, and 128 or more mean the whole address.
+//
+// IPv4 addresses are not affected. Neither are link-local addresses, because all
+// hosts of a link have the same prefix. IPv4 clients behind a stateless translator
+// (NAT64) arrive with IPv6 addresses of one network, such as 64:ff9b::/96, and share
+// one limit then.
+func WithHostIPv6PrefixLength(bits uint8) HostIPv6PrefixLengthOpt {
+	return HostIPv6PrefixLengthOpt{hostIPv6PrefixLength: bits}
+}

@@ -74,7 +74,7 @@ func newTestLoop(limits Limits, errs func(error)) *loop {
 		wg:      &sync.WaitGroup{},
 		cfg:     Config{Limits: limits, Errors: errs, Serve: func(net.Conn) {}},
 		pending: handshake.NewPending(limits.MaxPendingHandshakes),
-		hosts:   connlimit.NewHosts(limits.MaxConnectionsPerHost, errs),
+		hosts:   connlimit.NewHosts(limits.MaxConnectionsPerHost, limits.HostIPv6PrefixLength, errs),
 		limit:   connlimit.New(limits.MaxConnections, errs),
 	}
 }

@@ -152,6 +152,31 @@ func TestServerMaxConnectionsPerHostCountsLinkLocalPeersPerLink(t *testing.T) {
 	require.Zero(t, connCount(s))
 }
 
+type hostIPv6PrefixLengthOption uint8
+
+func (o hostIPv6PrefixLengthOption) UDPServerApply(cfg *Config) {
+	cfg.HostIPv6PrefixLength = uint8(o)
+}
+
+// With a prefix length, an IPv6 host cannot get around its limit with another
+// address of its network.
+func TestServerMaxConnectionsPerHostIPv6PrefixLength(t *testing.T) {
+	s := New(maxConnectionsPerHostOption(2), hostIPv6PrefixLengthOption(64))
+	t.Cleanup(s.Stop)
+	listener, local := newEvictionListener(t)
+	peer := func(ip string) *net.UDPAddr { return &net.UDPAddr{IP: net.ParseIP(ip), Port: 1} }
+
+	first := requireNewConn(t, s, listener, peer("2001:db8:0:1::1"), local)
+	requireNewConn(t, s, listener, peer("2001:db8:0:1::2"), local)
+	_, _, err := s.getConn(listener, peer("2001:db8:0:1:ffff::3"), local)
+	require.ErrorIs(t, err, ErrMaxConnectionsPerHostReached)
+	requireNewConn(t, s, listener, peer("2001:db8:0:2::1"), local)
+
+	getClose(first)()
+	requireNewConn(t, s, listener, peer("2001:db8:0:1:ffff::3"), local)
+	require.NoError(t, connInvariantsErr(s, 3))
+}
+
 // The refusals of one limit do not silence the reports of the other.
 func TestServerReportsEachConnectionLimit(t *testing.T) {
 	s := New()

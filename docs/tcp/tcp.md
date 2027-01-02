@@ -170,7 +170,9 @@ Clients behind one NAT or proxy share an address, and so the limit. A connection
 keeps its slot until it has closed and its running handlers, its `OnClose`
 callbacks and the report of its error have returned. A client that reconnects
 before that needs a second slot, so leave room for it. An IPv6 host can use many
-addresses of its network, and each has a limit of its own.
+addresses of its network, and each has a limit of its own. With
+`options.WithHostIPv6PrefixLength(64)`, all addresses of a /64 network share one
+limit. This does not apply to link-local addresses.
 
 ## Response bodies
 
