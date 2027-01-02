@@ -1269,6 +1269,10 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	case <-cc.Context().Done():
 		return nil, closedError(req, cc.session.Context().Err())
 	case resp := <-respChan:
+		if refusal := responseRefusalOf(resp); refusal != nil {
+			cc.ReleaseMessage(resp)
+			return nil, refusal
+		}
 		return resp, nil
 	case <-blockwise.ResponseFailed(req.Context()):
 		return nil, blockwise.ResponseError(req.Context())
@@ -1331,6 +1335,10 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
+	// A body over the limit is refused before protection reads all of it.
+	if err := cc.checkOuterBlockwisePayloadSize(req); err != nil {
+		return nil, err
+	}
 	wireReq, finish, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return nil, err
@@ -1358,18 +1366,25 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 	if blockwiseErr != nil {
 		return nil, blockwiseErr
 	}
+	if err = cc.verifyOuterBlockwiseResponse(resp); err != nil {
+		cc.ReleaseMessage(resp)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// verifyOuterBlockwiseResponse unprotects resp, the response to a protected request,
+// unless that was done already, and refuses one that came without protection.
+func (cc *Conn) verifyOuterBlockwiseResponse(resp *pool.Message) error {
 	if cc.oscoreProcessor != nil && !isOSCOREResponseDecided(resp) {
-		if err = cc.unprotectIncomingResponse(resp); err != nil {
-			cc.ReleaseMessage(resp)
-			return nil, fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err)
+		if err := cc.unprotectReassembledResponse(resp); err != nil {
+			return fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err)
 		}
 	}
 	if plaintextResponseOf(resp).Plaintext() {
-		// The request was protected.
-		cc.ReleaseMessage(resp)
-		return nil, fmt.Errorf("%w: plaintext response to a protected request", oscore.ErrOSCORERequired)
+		return fmt.Errorf("%w: plaintext response to a protected request", oscore.ErrOSCORERequired)
 	}
-	return resp, nil
+	return nil
 }
 
 func (cc *Conn) doBlockwise(req *pool.Message) (*pool.Message, error) {
@@ -1446,6 +1461,18 @@ func (cc *Conn) waitQBlockCapability(ctx context.Context, wait <-chan struct{}) 
 	}
 }
 
+// doProbe sends the probe req. A response that the peer sent but that OSCORE
+// refuses says nothing about Q-Block, as one of an unexpected form, and must not
+// fail the request that waits for the probe.
+func (cc *Conn) doProbe(req *pool.Message) (*pool.Message, error) {
+	response, err := cc.doInternal(req)
+	var refused *refusedResponseError
+	if errors.As(err, &refused) {
+		return nil, fmt.Errorf("%w: %w", blockwise.ErrQBlockUnsupported, err)
+	}
+	return response, err
+}
+
 func (cc *Conn) probeQBlock(ctx context.Context, originOptions message.Options) (bool, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -1467,7 +1494,7 @@ func (cc *Conn) probeQBlock(ctx context.Context, originOptions message.Options) 
 		return false, err
 	}
 	req.SetOptionUint32(message.QBlock2, option)
-	response, err := cc.doInternal(req)
+	response, err := cc.doProbe(req)
 	if err != nil {
 		return false, err
 	}
@@ -2149,6 +2176,10 @@ func (cc *Conn) checkOuterBlockwisePayloadSize(req *pool.Message) error {
 }
 
 func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
+	// A body over the limit is refused before protection reads all of it.
+	if err := cc.checkOuterBlockwisePayloadSize(req); err != nil {
+		return err
+	}
 	wireReq, finish, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return err
@@ -2441,8 +2472,8 @@ func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeS
 
 func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
 	awaited := cc.awaitsOSCOREVerification(rm)
-	if !cc.unprotectIncomingOSCOREResponse(rm) {
-		return false
+	if accepted, handled := cc.unprotectIncomingOSCOREResponse(rm); !accepted {
+		return handled
 	}
 	if awaited && cc.takeVerifiedQBlockResponse(rm) {
 		return true
@@ -2468,8 +2499,8 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	rm *pool.Message,
 ) bool {
 	awaited := cc.awaitsOSCOREVerification(rm)
-	if !cc.unprotectIncomingOSCOREResponse(rm) {
-		return false
+	if accepted, handled := cc.unprotectIncomingOSCOREResponse(rm); !accepted {
+		return handled
 	}
 	if awaited && cc.takeVerifiedQBlockResponse(rm) {
 		return true
@@ -2610,18 +2641,30 @@ func (cc *Conn) markUnverifiedOSCOREResponse(m *pool.Message) error {
 	return refusal
 }
 
-func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
+// unprotectIncomingOSCOREResponse reports whether rm is accepted, so that it may
+// be handled, after it unprotected it if it awaits verification. If it is not
+// accepted, handled tells that it is a notification for a registered observation:
+// it is acknowledged, as a Reset would end the observation at the peer (RFC 7641
+// section 3.6).
+func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) (accepted, handled bool) {
 	if !cc.awaitsOSCOREVerification(rm) || isOSCOREResponseDecided(rm) {
-		return true
+		return true, false
 	}
-	if err := cc.unprotectIncomingResponse(rm); err != nil {
+	if err := cc.unprotectReassembledResponse(rm); err != nil {
 		// An unauthenticated response is treated as unmatched rather than
 		// accepted as a request/Observe response; unmatched-CON handling
 		// rejects it with RST as required by RFC 7252 §5.3.2.
-		cc.errors(fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err))
-		return false
+		err = fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err)
+		cc.errors(err)
+		// Anyone on the path can send an unauthenticated response, so only one
+		// that the peer protected ends the wait for it.
+		var refused *refusedResponseError
+		if errors.As(err, &refused) {
+			handled = cc.endWaitForRefusedResponse(rm, refused, err)
+		}
+		return false, handled
 	}
-	return true
+	return true, false
 }
 
 func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) (handled, responseHandled bool) {
@@ -2709,11 +2752,9 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 	return func(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) {
 		accepted := func(codes.Code) { /* Nothing waits for the answer. */ }
 		if !hasOSCORERequestContext(rm) {
-			requestAnswered, answered, ok := cc.unprotectReassembledOuterOSCORERequest(m, rm)
+			requestAnswered, answered, ok := cc.unprotectReassembledOuterOSCORERequest(rw, m, rm)
 			if !ok {
-				// The handler never sees this request, so block-wise must not
-				// wait for a separate response to it.
-				rw.Discard()
+				discardEmptyResponse(rw)
 				return
 			}
 			defer func() { answered(rw) }()
@@ -2739,6 +2780,14 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 		if m != rm {
 			m.SetContext(ctx)
 		}
+	}
+}
+
+// discardEmptyResponse discards the response of rw to a request that the handler
+// never sees, if nothing was set: block-wise must not wait for a separate one.
+func discardEmptyResponse(rw *responsewriter.ResponseWriter[*Conn]) {
+	if rw.Message().Code() == codes.Empty {
+		rw.Discard()
 	}
 }
 
@@ -2954,8 +3003,9 @@ func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsReq
 // rememberOSCORERequest). It reports whether rm is handled, and returns two
 // functions to call once the handler has run: accepted with the code
 // of its response (see blockwise.BlockWise.RequestAccepted), and answered with
-// the response writer once the response is protected.
-func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (accepted func(codes.Code), answered func(*responsewriter.ResponseWriter[*Conn]), ok bool) {
+// the response writer once the response is protected. It sets the response to a
+// request that is refused.
+func (cc *Conn) unprotectReassembledOuterOSCORERequest(rw *responsewriter.ResponseWriter[*Conn], m, rm *pool.Message) (accepted func(codes.Code), answered func(*responsewriter.ResponseWriter[*Conn]), ok bool) {
 	processed, err := cc.processReassembledOuterOSCORERequest(rm, m.MessageID())
 	if err != nil {
 		cc.errors(err)
@@ -2966,6 +3016,10 @@ func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (acc
 	}
 	m.SetContext(rm.Context())
 	receivedcontext.Update(rm)
+	if hasOSCORERequestContext(rm) && !innerOptionsNeedNoProcessing(rm) {
+		cc.refuseInnerOptions(rw, rm, m.Type())
+		return nil, nil, false
+	}
 	request := handlerRequestOf(rm)
 	exchange, protected, dispatch := cc.rememberOSCORERequest(rm.Context(), request, false)
 	if !dispatch {
@@ -2983,27 +3037,67 @@ func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (acc
 	}, true
 }
 
+// innerOptionsNeedNoProcessing reports whether the handler may get req, a
+// request that was unprotected after Outer Block-wise. Block-wise and the check
+// for unrecognized critical options saw only its outer options, so a request
+// that is one block of an Inner transfer, or that has such an option, must not
+// be taken for a complete one. A request that only a stored response can answer
+// is refused with a 4.08 instead (see outerBlockwiseOSCORERequestHandler).
+func innerOptionsNeedNoProcessing(req *pool.Message) bool {
+	return len(client.GetUnknownCriticalOptions(req.Options())) == 0 &&
+		!isBlockOfTransfer(req.Options(), message.Block1, true) &&
+		(blockoptions.RequiresStoredResponse(req) || !isBlockOfTransfer(req.Options(), message.Block2, true))
+}
+
+// refuseInnerOptions answers req, a protected request of type typ, with a
+// protected 4.02 (Bad Option) as processUnknownCriticalOptions does. A
+// Non-confirmable one gets no response, nor does one whose No-Response option,
+// which was encrypted, suppresses 4.xx.
+func (cc *Conn) refuseInnerOptions(rw *responsewriter.ResponseWriter[*Conn], req *pool.Message, typ message.Type) {
+	if typ != message.Confirmable {
+		return
+	}
+	rw.SetRequestOptions(req.Options()...)
+	if err := rw.SetResponse(codes.BadOption, message.TextPlain, nil); err != nil {
+		return
+	}
+	if _, err := cc.protectBadOptionResponse(req, rw.Message()); err != nil {
+		cc.errors(fmt.Errorf("cannot protect bad option response: %w", err))
+		rw.Discard()
+	}
+}
+
 // handlerRequestOf returns what rememberOSCORERequest needs of req.
 func handlerRequestOf(req *pool.Message) handlerRequest {
 	observe, err := req.Observe()
 	return handlerRequest{code: req.Code(), token: req.Token(), observe: observe, hasObserve: err == nil}
 }
 
+// protectOuterBlockwiseResponse protects the response of a handler before
+// block-wise splits it. One that is too large or cannot be protected is replaced
+// with a protected error, as an Empty ACK would let the peer wait for a separate
+// response. A peer that does not want that error, by its No-Response option, gets
+// nothing else.
 func (cc *Conn) protectOuterBlockwiseResponse(reqContext context.Context, rw *responsewriter.ResponseWriter[*Conn], req handlerRequest) {
-	oversized, err := cc.oscoreResponseExceedsOuterBlockwiseLimit(reqContext, rw.Message())
-	if err != nil {
-		cc.errors(fmt.Errorf("cannot size OSCORE response: %w", err))
-		rw.Discard()
+	if rw.Message().Code() == codes.Empty {
+		// The handler did not answer, or answers later.
 		return
 	}
-	if oversized {
+	oversized, err := cc.oscoreResponseExceedsOuterBlockwiseLimit(reqContext, rw.Message())
+	switch {
+	case err != nil:
+		cc.errors(fmt.Errorf("cannot size OSCORE response: %w", err))
+		if !replaceResponseWithError(rw, codes.InternalServerError) {
+			return
+		}
+	case oversized:
 		cc.errors(fmt.Errorf("%w: protected OSCORE response exceeds configured Outer Blockwise limit",
 			blockwise.ErrRequestEntityTooLarge))
-		rw.Discard()
-		rw.Message().SetCode(codes.RequestEntityTooLarge)
+		if !replaceResponseWithError(rw, codes.RequestEntityTooLarge) {
+			return
+		}
 	}
-	if err := cc.protectResponseForRequestData(reqContext, req.token, req.observe, req.hasObserve, rw.Message()); err != nil {
-		cc.errors(fmt.Errorf("cannot protect response to reassembled OSCORE request: %w", err))
+	if !cc.protectRequestResponseOrFallback(reqContext, req, rw) {
 		rw.Discard()
 		return
 	}
@@ -3890,7 +3984,19 @@ func isRequestCode(code codes.Code) bool {
 	return codes.IsRequestClassCode(code)
 }
 
-func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, response *pool.Message) bool {
+// replaceResponseWithError replaces the response in w with one that has only code,
+// an error. It reports false if the No-Response option of the request suppresses
+// that error, as SetResponse tells: the response is then discarded.
+func replaceResponseWithError(w *responsewriter.ResponseWriter[*Conn], code codes.Code) bool {
+	return w.SetResponse(code, message.TextPlain, nil) == nil
+}
+
+// protectRequestResponseOrFallback protects the response in w to req, or an error
+// that replaces it if it cannot be protected. It reports false if there is nothing
+// to send: the error cannot be protected either, or No-Response suppresses it and
+// it is discarded.
+func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, w *responsewriter.ResponseWriter[*Conn]) bool {
+	response := w.Message()
 	err := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response)
 	if err == nil {
 		return true
@@ -3900,9 +4006,9 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 	if errors.Is(err, oscore.ErrPlaintextTooLarge) {
 		errorCode = codes.RequestEntityTooLarge
 	}
-	response.SetCode(errorCode)
-	response.ResetOptionsTo(nil)
-	response.SetBody(nil)
+	if !replaceResponseWithError(w, errorCode) {
+		return false
+	}
 	if fallbackErr := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response); fallbackErr != nil {
 		cc.errors(fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
 			fallbackErr, err))
@@ -4067,6 +4173,16 @@ func (cc *Conn) limitQBlockResponse(response *pool.Message) {
 	response.SetBody(nil)
 }
 
+// acknowledgeDiscardedResponse sets an Empty ACK in place of the response to req,
+// if No-Response discarded it and req is Confirmable, and reports whether it did.
+func acknowledgeDiscardedResponse(req handlerRequest, w *responsewriter.ResponseWriter[*Conn]) bool {
+	if _, _, discarded := w.Discarded(); !discarded || req.typ != message.Confirmable {
+		return false
+	}
+	setEmptyAcknowledgement(req.messageID, w)
+	return true
+}
+
 func (cc *Conn) processHandlerResponse(
 	requestContext context.Context,
 	req handlerRequest,
@@ -4088,7 +4204,7 @@ func (cc *Conn) processHandlerResponse(
 	}
 	if isRequestCode(req.code) {
 		cc.replaceUnprotectedReplyWithOSCOREOption(requestContext, w)
-		if !cc.protectRequestResponseOrFallback(requestContext, req, w.Message()) {
+		if !cc.protectRequestResponseOrFallback(requestContext, req, w) && !acknowledgeDiscardedResponse(req, w) {
 			return
 		}
 	}

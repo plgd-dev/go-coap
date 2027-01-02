@@ -636,7 +636,7 @@ func oscoreExchangeRecordReachable(head, target *udpOSCOREExchangeRecord) bool {
 }
 
 func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
-	_, err := cc.unprotectResponseOfSender(resp, nil)
+	_, err := cc.unprotectResponse(resp, false, nil)
 	return err
 }
 
@@ -645,6 +645,137 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 // is not nil and returns an error for that context, resp is refused with it and
 // the exchange stays as it is.
 func (cc *Conn) unprotectResponseOfSender(resp *pool.Message, check func(sender *oscore.Context) error) (*oscore.Context, error) {
+	return cc.unprotectResponse(resp, false, check)
+}
+
+// unprotectReassembledResponse unprotects resp after Outer Block-wise, which saw
+// only its outer options. A block of an Inner Block2 transfer is refused, as
+// nothing asks for the other ones. Its exchange stays, so the token still needs
+// a protected response. A Q-Block transfer takes its blocks itself (see
+// takeVerifiedQBlockResponse).
+func (cc *Conn) unprotectReassembledResponse(resp *pool.Message) error {
+	_, err := cc.unprotectResponse(resp, true, nil)
+	return err
+}
+
+// refusedResponseError is the error of a response that OSCORE verified, and that
+// is refused all the same.
+type refusedResponseError struct {
+	err error
+	// observed tells whether the response carries Observe.
+	observed bool
+	// registration is the Observe registration that the response answers, and
+	// owner its observation, as udpOSCOREExchange has them.
+	registration *udpOSCORERegistration
+	owner        any
+	// exchange is that of the token when the response was verified, with its
+	// cancelExchange if cancellation is set.
+	exchange     udpOSCOREExchange
+	cancellation bool
+}
+
+func (e *refusedResponseError) Error() string {
+	return e.err.Error()
+}
+
+func (e *refusedResponseError) Unwrap() error {
+	return e.err
+}
+
+// responseRefusalContextKey is the key of an error in the context of a message that
+// takes the place of a refused response for the request that waits for it.
+type responseRefusalContextKey struct{ connctx.MessageKey }
+
+// responseRefusalOf returns the error with which the response that resp stands for
+// was refused, or nil if resp is a response.
+func responseRefusalOf(resp *pool.Message) error {
+	if resp.Context() == nil {
+		return nil
+	}
+	refusal, _ := resp.Context().Value(responseRefusalContextKey{}).(error)
+	return refusal
+}
+
+// endWaitForRefusedResponse ends the wait for resp, which was refused, with err:
+// OSCORE takes no other response to the same request, so none would end it. What
+// waits is found as for a response that is accepted. Nothing does if another
+// request took over the token since resp was verified. It reports whether resp is
+// a notification for an observation that goes on.
+func (cc *Conn) endWaitForRefusedResponse(resp *pool.Message, refused *refusedResponseError, err error) (goesOn bool) {
+	goesOn = cc.failRefusedRegistration(resp.Token(), refused, err)
+	if !cc.isAnswerOfCurrentRequest(resp.Token(), refused) {
+		return goesOn
+	}
+	refusal := cc.AcquireMessage(context.WithValue(resp.Context(), responseRefusalContextKey{}, err))
+	refusal.SetToken(resp.Token())
+	refusal.SetMatchedByMessageID(resp.MatchedByMessageID())
+	if refused.observed {
+		refusal.SetObserve(0)
+	}
+	if refused.registration != nil {
+		refused.registration.markAnswer(refusal, refused.observed)
+	}
+	cc.failQBlockRequest(refusal, err)
+	if !cc.handleTokenlessResponse(nil, refusal) && !cc.handleTokenResponse(nil, refusal) {
+		cc.ReleaseMessage(refusal)
+	}
+	return goesOn
+}
+
+// isAnswerOfCurrentRequest reports whether the request that refused answers still
+// has the token, as updateOSCOREExchangeResponse checks it for an accepted response.
+func (cc *Conn) isAnswerOfCurrentRequest(token message.Token, refused *refusedResponseError) bool {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	current, ok := cc.oscoreExchanges[string(token)]
+	return ok && current.exchange == refused.exchange.exchange &&
+		(!refused.cancellation || current.cancelExchange == refused.exchange.cancelExchange)
+}
+
+// failRefusedRegistration ends the wait of an observation for the first response to
+// its registration. Another response that is still fetched may complete it, unless
+// the refused one has no Observe option: then no notification follows (see
+// observationinstance.Registration). It reports whether the refused response is a
+// notification for an observation that goes on.
+func (cc *Conn) failRefusedRegistration(token message.Token, refused *refusedResponseError, err error) bool {
+	if refused.owner == nil {
+		return false
+	}
+	req, ok := cc.observationHandler.GetObservationRequest(token)
+	if !ok {
+		return false
+	}
+	defer cc.ReleaseMessage(req)
+	if instance, _ := observationinstance.From(req.Context()); instance != refused.owner {
+		return false
+	}
+	registration := observationinstance.RegistrationOf(req.Context())
+	if registration == nil {
+		return refused.observed && observationinstance.IsRegistered(req.Context())
+	}
+	if !refused.observed {
+		registration.Fail(err)
+		return false
+	}
+	registration.Refuse(err)
+	return !registration.Failed()
+}
+
+// isBlockOfTransfer reports whether the block option id in options tells that the
+// payload is only a part of the body, or asks for such a part. The M bit of a
+// Block2 option in a request means nothing (RFC 7959 section 2.2).
+func isBlockOfTransfer(options message.Options, id message.OptionID, inRequest bool) bool {
+	value, err := options.GetUint32(id)
+	if err != nil {
+		return !errors.Is(err, message.ErrOptionNotFound)
+	}
+	_, num, more, err := blockwise.DecodeBlockOption(value)
+	return err != nil || num != 0 || more && (id == message.Block1 || !inRequest)
+}
+
+func (cc *Conn) unprotectResponse(
+	resp *pool.Message, reassembled bool, check func(sender *oscore.Context) error,
+) (*oscore.Context, error) {
 	key := oscore.ExchangeTrackerKey(resp.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
 	if !resp.HasOption(message.OSCORE) {
@@ -657,7 +788,7 @@ func (cc *Conn) unprotectResponseOfSender(resp *pool.Message, check func(sender 
 	if err != nil {
 		return nil, fmt.Errorf("read OSCORE response: %w", err)
 	}
-	plaintext, usedCancelExchange, err := cc.unprotectResponseWithExchange(outer, exchange, check)
+	plaintext, usedCancelExchange, err := cc.unprotectResponseWithExchange(outer, exchange, reassembled, check)
 	if err != nil {
 		if errors.Is(err, oscore.ErrReplayTrackingLimit) {
 			cc.failQBlockRoute(resp.Token(), err)
@@ -917,7 +1048,7 @@ func (cc *Conn) completeOSCOREQBlock2Representation(token message.Token, highest
 }
 
 func (cc *Conn) unprotectResponseWithExchange(
-	outer message.Message, exchange udpOSCOREExchange, check func(sender *oscore.Context) error,
+	outer message.Message, exchange udpOSCOREExchange, reassembled bool, check func(sender *oscore.Context) error,
 ) (message.Message, bool, error) {
 	var plaintext message.Message
 	err := errOSCOREExchangeAnswered
@@ -942,6 +1073,17 @@ func (cc *Conn) unprotectResponseWithExchange(
 		if err = check(exchange.verifiedBy(usedCancelExchange)); err != nil {
 			return message.Message{}, false, err
 		}
+	}
+	if reassembled && isBlockOfTransfer(plaintext.Options, message.Block2, false) {
+		refused := &refusedResponseError{
+			err:      fmt.Errorf("%w: block of an Inner Block-wise transfer in Outer Block-wise blocks", blockwise.ErrRequestEntityIncomplete),
+			observed: plaintext.Options.HasOption(message.Observe),
+			exchange: exchange, cancellation: usedCancelExchange,
+		}
+		if !usedCancelExchange {
+			refused.registration, refused.owner = exchange.registration, exchange.owner
+		}
+		return message.Message{}, false, refused
 	}
 	return plaintext, usedCancelExchange, nil
 }
@@ -1707,11 +1849,12 @@ func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(reqContext context.Cont
 	if !ok {
 		return false, nil
 	}
-	response, err := udpPoolMessageToOSCOREMessage(resp)
+	// The body is not read, as one over the limit may be of any size.
+	size, err := resp.BodySize()
 	if err != nil {
-		return false, fmt.Errorf("read response: %w", err)
+		return false, fmt.Errorf("measure response body: %w", err)
 	}
-	split, err := oscore.SplitOptions(response.Options)
+	split, err := oscore.SplitOptions(resp.Options())
 	if err != nil {
 		return false, fmt.Errorf("split response options: %w", err)
 	}
@@ -1720,11 +1863,15 @@ func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(reqContext context.Cont
 			split.Inner[i].Value = nil
 		}
 	}
-	plaintext, err := oscore.EncodeInner(response.Code, split.Inner, response.Payload)
+	header, err := oscore.EncodeInner(resp.Code(), split.Inner, nil)
 	if err != nil {
 		return false, fmt.Errorf("encode response inner message: %w", err)
 	}
-	return int64(len(plaintext)+binding.context.TagSize()) > limit, nil
+	overhead := len(header) + binding.context.TagSize()
+	if size > 0 {
+		overhead++ // payload marker
+	}
+	return size > limit-int64(overhead), nil
 }
 
 func protectOSCOREResponse(binding udpOSCORERequestContext, response message.Message) (message.Message, error) {

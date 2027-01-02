@@ -624,6 +624,69 @@ func testOSCOREStreamNoResponse(
 	}
 }
 
+// An error that replaces a response that cannot be protected follows the
+// No-Response option of the request (RFC 7967), as any other response does.
+func TestOSCORENoResponseSuppressesReplacementError(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := tcp.NewServer(
+		options.WithOSCORE(newTCPOSCOREProcessor(t, "server", "client", false)),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if !r.HasOption(message.NoResponse) {
+				assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+				return
+			}
+			// OSCORE refuses this value.
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil, message.Option{ID: message.HopLimit, Value: []byte{0}}))
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	})
+	// The responses to a written request are for no Do, so the handler gets them.
+	type answer struct {
+		code  codes.Code
+		token string
+	}
+	unmatched := make(chan answer, 2)
+	cc, err := tcp.Dial(listener.Addr().String(),
+		options.WithOSCORE(newTCPOSCOREProcessor(t, "client", "server", false)),
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			unmatched <- answer{code: r.Code(), token: string(r.Token())}
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cc.Close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// 4.xx and 5.xx. Only the first one still gets the 5.00.
+	tokens := make([]string, 0, 2)
+	for _, noResponse := range []uint32{8, 16} {
+		request, errR := cc.NewGetRequest(ctx, "/")
+		require.NoError(t, errR)
+		tokens = append(tokens, string(request.Token()))
+		request.SetOptionUint32(message.NoResponse, noResponse)
+		require.NoError(t, cc.WriteMessage(request))
+		cc.ReleaseMessage(request)
+	}
+	// The requests are answered in order.
+	response, err := cc.Get(ctx, "/")
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, response.Code())
+	cc.ReleaseMessage(response)
+	select {
+	case got := <-unmatched:
+		require.Equal(t, answer{code: codes.InternalServerError, token: tokens[0]}, got)
+	case <-ctx.Done():
+		require.FailNow(t, "no response to the request that suppresses only 4.xx")
+	}
+	require.Empty(t, unmatched)
+}
+
 func TestOSCORETCPMultipleOutgoingContexts(t *testing.T) {
 	listener, listenerErr := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 	require.NoError(t, listenerErr)

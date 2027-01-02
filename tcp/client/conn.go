@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -369,8 +370,12 @@ type (
 	tcpOSCOREDoWaitKey struct{ connctx.MessageKey }
 	// tcpOSCOREResponseWaitKey is the key of the tcpOSCOREResponseWait of a
 	// response in its context.
-	tcpOSCOREResponseWaitKey        struct{ connctx.MessageKey }
-	tcpOSCOREBlockwiseConsumerKey   struct{ connctx.MessageKey }
+	tcpOSCOREResponseWaitKey      struct{ connctx.MessageKey }
+	tcpOSCOREBlockwiseConsumerKey struct{ connctx.MessageKey }
+	// tcpOSCORERegistrationBlocksKey is the key of the consumer that holds the
+	// exchanges of the blocks of a registration sent by doObserve, in the
+	// context of the registration. No Do releases it.
+	tcpOSCORERegistrationBlocksKey  struct{ connctx.MessageKey }
 	tcpOSCOREResponseRequirementKey struct{ connctx.MessageKey }
 )
 
@@ -429,6 +434,17 @@ func (c *tcpOSCOREBlockwiseConsumer) retain(token string, exchange oscore.Exchan
 		c.exchanges[token] = make(map[oscore.Exchange]struct{})
 	}
 	c.exchanges[token][exchange] = struct{}{}
+}
+
+// forget removes the exchanges of token for which superseded returns true.
+func (c *tcpOSCOREBlockwiseConsumer) forget(token string, superseded func(oscore.Exchange) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for exchange := range c.exchanges[token] {
+		if superseded(exchange) {
+			delete(c.exchanges[token], exchange)
+		}
+	}
 }
 
 func (c *tcpOSCOREBlockwiseConsumer) snapshot() map[string]map[oscore.Exchange]struct{} {
@@ -885,8 +901,11 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	if hasTCPOSCORERequestConsumer(req) {
 		requirementExpiry = time.Time{}
 	}
-	cc.completeTCPOSCOREWrite(key, exchange, requirementExpiry)
-	cc.retainTCPOSCOREBlockwiseExchange(req, key, exchange)
+	blocks := tcpOSCOREBlocksOf(req)
+	cc.completeTCPOSCOREWrite(key, exchange, requirementExpiry, blocks)
+	if blocks != nil {
+		blocks.retain(key, exchange)
+	}
 	return nil
 }
 
@@ -1012,14 +1031,42 @@ func hasTCPOSCORERequestConsumer(req *pool.Message) bool {
 	return consumer || hasTCPOSCOREBlockwiseConsumer(req)
 }
 
-func (cc *Conn) completeTCPOSCOREWrite(key string, exchange oscore.Exchange, expires time.Time) {
+// completeTCPOSCOREWrite sets the expiry of the requirement of exchange, which
+// was written, and drops what the exchanges before it leave behind: the peer
+// decides how many blocks a request is sent in. blocks holds the exchanges of
+// the earlier blocks of the same request, or is nil.
+func (cc *Conn) completeTCPOSCOREWrite(key string, exchange oscore.Exchange, expires time.Time, blocks *tcpOSCOREBlockwiseConsumer) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
-	if requirements := cc.oscoreRequiredResponses[key]; requirements != nil {
-		if _, exists := requirements[exchange]; exists {
-			requirements[exchange] = expires
-		}
+	requirements := cc.oscoreRequiredResponses[key]
+	_, awaited := requirements[exchange]
+	if awaited {
+		requirements[exchange] = expires
 	}
+	current := cc.oscoreExchanges[key]
+	verifies := func(e oscore.Exchange) bool {
+		return e == exchange || e == current.exchange || e == current.cancelExchange
+	}
+	if awaited && !expires.IsZero() {
+		// The requirement of exchange lasts longer than theirs.
+		maps.DeleteFunc(requirements, func(earlier oscore.Exchange, earlierExpires time.Time) bool {
+			return !earlierExpires.IsZero() && !verifies(earlier)
+		})
+	}
+	if blocks != nil {
+		blocks.forget(key, func(earlier oscore.Exchange) bool {
+			if verifies(earlier) {
+				return false
+			}
+			if awaited {
+				// The token keeps refusing plaintext for exchange.
+				delete(requirements, earlier)
+			}
+			_, required := requirements[earlier]
+			return !required
+		})
+	}
+	cc.forgetOSCORERegistrationOwnersLocked(key)
 }
 
 func (cc *Conn) now() time.Time {
@@ -1459,14 +1506,17 @@ func hasTCPOSCOREBlockwiseConsumer(req *pool.Message) bool {
 	return ok
 }
 
-func (cc *Conn) retainTCPOSCOREBlockwiseExchange(req *pool.Message, key string, exchange oscore.Exchange) {
+// tcpOSCOREBlocksOf returns the exchanges of the blocks of the request that req
+// is or is a block of, or nil when it is not sent by a Do or doObserve.
+func tcpOSCOREBlocksOf(req *pool.Message) *tcpOSCOREBlockwiseConsumer {
 	if req.Context() == nil {
-		return
+		return nil
 	}
-	consumer, _ := req.Context().Value(tcpOSCOREBlockwiseConsumerKey{}).(*tcpOSCOREBlockwiseConsumer)
-	if consumer != nil {
-		consumer.retain(key, exchange)
+	if consumer, ok := req.Context().Value(tcpOSCOREBlockwiseConsumerKey{}).(*tcpOSCOREBlockwiseConsumer); ok {
+		return consumer
 	}
+	blocks, _ := req.Context().Value(tcpOSCORERegistrationBlocksKey{}).(*tcpOSCOREBlockwiseConsumer)
+	return blocks
 }
 
 func (cc *Conn) releaseTCPOSCOREBlockwiseConsumer(consumer *tcpOSCOREBlockwiseConsumer) {
@@ -2518,7 +2568,9 @@ func requestContextOrBackground(req *pool.Message) context.Context {
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
 	originalContext := req.Context()
-	req.SetContext(context.WithValue(requestContextOrBackground(req), tcpOSCORERequestConsumerKey{}, true))
+	req.SetContext(context.WithValue(
+		context.WithValue(requestContextOrBackground(req), tcpOSCORERequestConsumerKey{}, true),
+		tcpOSCORERegistrationBlocksKey{}, &tcpOSCOREBlockwiseConsumer{}))
 	// The observation does not keep req, which belongs to the caller, who
 	// may send it again: it must not stay marked as a request that a
 	// consumer waits for.
@@ -2785,13 +2837,22 @@ func (cc *Conn) addOSCORERegistrationOwnerLocked(key string, exchange oscore.Exc
 
 // removeOSCORERegistrationRequirementsLocked removes the requirements of
 // protected responses to the Observe registrations with key that are released
-// with observation (see releasedWithOSCOREObservation). It forgets as well the
-// owners of requirements that are gone.
+// with observation (see releasedWithOSCOREObservation), and forgets their owners.
 func (cc *Conn) removeOSCORERegistrationRequirementsLocked(key string, observation any) {
 	owners := cc.oscoreRegistrationOwners[key]
 	cc.oscoreRequiredResponses.RemoveMatching(key, func(exchange oscore.Exchange) bool {
 		return exchange.IsObserve() && releasedWithOSCOREObservation(owners[exchange], observation)
 	})
+	cc.forgetOSCORERegistrationOwnersLocked(key)
+}
+
+// forgetOSCORERegistrationOwnersLocked forgets the owners of the requirements
+// with key that are gone.
+func (cc *Conn) forgetOSCORERegistrationOwnersLocked(key string) {
+	owners, ok := cc.oscoreRegistrationOwners[key]
+	if !ok {
+		return
+	}
 	for exchange := range owners {
 		if _, required := cc.oscoreRequiredResponses[key][exchange]; !required {
 			delete(owners, exchange)
@@ -2910,10 +2971,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 		return
 	}
 	if cc.oscoreProcessor != nil && hasRequestBinding {
-		if err := cc.protectTCPResponseWithFallback(
-			w.Message(), requestBinding, requestToken, requestObserve, requestObserveErr,
-		); err != nil {
-			cc.session.errors(err)
+		if !cc.protectTCPResponseWithFallback(w, requestBinding, requestToken, requestObserve, requestObserveErr) {
 			return
 		}
 	}
@@ -3108,33 +3166,38 @@ func isTCPSignalCode(code codes.Code) bool {
 	}
 }
 
+// protectTCPResponseWithFallback protects the response in w, or an error that
+// replaces it if it cannot be protected. It reports false if there is nothing to
+// send: the error cannot be protected either, or the No-Response option of the
+// request suppresses it, as SetResponse tells.
 func (cc *Conn) protectTCPResponseWithFallback(
-	response *pool.Message,
+	w *responsewriter.ResponseWriter[*Conn],
 	binding tcpOSCORERequestContext,
 	token string,
 	observeValue uint32,
 	observeErr error,
-) error {
-	err := cc.protectTCPResponseForRequest(response, binding, token, observeValue, observeErr)
+) bool {
+	err := cc.protectTCPResponseForRequest(w.Message(), binding, token, observeValue, observeErr)
 	if err == nil {
-		return nil
+		return true
 	}
 	cc.session.errors(err)
 	errorCode := codes.InternalServerError
 	if errors.Is(err, oscore.ErrPlaintextTooLarge) {
 		errorCode = codes.RequestEntityTooLarge
 	}
-	response.SetMessage(message.Message{
-		Code:  errorCode,
-		Token: message.Token(token),
-	})
-	if fallbackErr := cc.protectTCPResponseForRequest(
-		response, binding, token, observeValue, observeErr,
-	); fallbackErr != nil {
-		return fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
-			fallbackErr, err)
+	if w.SetResponse(errorCode, message.TextPlain, nil) != nil {
+		return false
 	}
-	return nil
+	w.Message().SetToken(message.Token(token))
+	if fallbackErr := cc.protectTCPResponseForRequest(
+		w.Message(), binding, token, observeValue, observeErr,
+	); fallbackErr != nil {
+		cc.session.errors(fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
+			fallbackErr, err))
+		return false
+	}
+	return true
 }
 
 // protectTCPResponse replaces response with its protected form for the

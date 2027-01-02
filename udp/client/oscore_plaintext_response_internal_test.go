@@ -188,10 +188,13 @@ func TestAcceptedUnprotectedErrorStaysAccepted(t *testing.T) {
 	cc, _, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, true, nil)
 	resp := newPlaintextResponse(cc, codes.Unauthorized, message.Token{1}, message.Block2)
 	require.Error(t, cc.refuseUnprotectedOSCOREResponse(resp))
-	require.False(t, cc.unprotectIncomingOSCOREResponse(resp))
+	accepted, handled := cc.unprotectIncomingOSCOREResponse(resp)
+	require.False(t, accepted)
+	require.False(t, handled)
 	resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
 	require.NoError(t, cc.refuseUnprotectedOSCOREResponse(resp))
-	require.True(t, cc.unprotectIncomingOSCOREResponse(resp))
+	accepted, _ = cc.unprotectIncomingOSCOREResponse(resp)
+	require.True(t, accepted)
 	require.True(t, cc.awaitsOSCOREVerification(resp), "it is not verified")
 }
 

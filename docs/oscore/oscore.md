@@ -1000,13 +1000,26 @@ timeouts, and response-size limits.
   are unaffected. The existing
   Block1 body-size limit remains independent, and the stricter cap applies to
   Block1 uploads. Protected client requests exceeding the cap are rejected
-  locally, and UDP/DTLS endpoints replace oversized protected responses with
-  a protected 4.13 response. Proxies reject oversized protected responses
+  locally. UDP/DTLS endpoints replace a protected response that is over the cap
+  or too large for the cipher with a protected 4.13 response, and one that
+  cannot be protected for another reason with a protected 5.00 response. No
+  error response is sent if the No-Response option of the request suppresses it,
+  or if the error cannot be protected either; a Confirmable request still gets an
+  Empty ACK. Proxies reject oversized protected responses
   locally because they cannot create a protected error response. The option
   does not automatically fall back to Inner Blockwise when an Outer
   reassembled payload would exceed the cap; this is a documented deviation
-  from RFC 8613's SHOULD to use Inner Blockwise for such messages. The option
-  requires Blockwise to be enabled and OSCORE processing or proxy mode.
+  from RFC 8613's SHOULD to use Inner Blockwise for such messages. Inner and
+  Outer Blockwise are not combined either: a request that comes with outer Block
+  options and is one block of an Inner Blockwise or Q-Block transfer gets a
+  protected 4.02 response, as one with an unrecognized critical option does. A
+  non-confirmable request, or one whose No-Response option suppresses 4.xx, gets
+  no 4.02. A POST, PUT, FETCH, PATCH or iPATCH request that only asks for a later
+  Block2 block gets a 4.08 response instead. A response that is one block of an
+  Inner Block2 transfer is refused, which ends the request with an error. A
+  refused notification does not end its observation; a confirmable one is still
+  acknowledged. The option requires Blockwise to be enabled and OSCORE
+  processing or proxy mode.
   Observe notifications use fresh Partial IVs; stale or duplicate
   notifications are rejected. A protected Q-Block2 Observe transfer accepts
   unique fragment Partial IVs out of arrival order while rejecting duplicates;

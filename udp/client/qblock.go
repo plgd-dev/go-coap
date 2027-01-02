@@ -471,6 +471,26 @@ func (cc *Conn) failQBlockRoute(token message.Token, err error) {
 	}
 }
 
+// failQBlockRequest closes with err the route of a request that refusal answers,
+// which stands for a refused response (see responseRefusalOf). A route that receives
+// the notifications of an observation goes on.
+func (cc *Conn) failQBlockRequest(refusal *pool.Message, err error) {
+	cc.qRoutesMu.Lock()
+	route := cc.qRoutes[string(refusal.Token())]
+	cc.qRoutesMu.Unlock()
+	if route != nil && route.observation == nil && route.observationToken == "" && !route.isLateNotification(refusal) {
+		route.closeWithError(err)
+	}
+}
+
+// isLateNotification reports whether the route is that of a deregistration, which
+// resp does not answer, as it answers the registration.
+func (r *qBlockRoute) isLateNotification(resp *pool.Message) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deregisters && resp.AnswersRegistration()
+}
+
 var _ qblock.AliasRetirer = (*qBlockRoute)(nil)
 
 // RetireAliases stops routing every token of the route but token, and
@@ -590,8 +610,10 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 	// The route takes a response without block-wise reassembly, after which
 	// Outer Block-wise verifies it otherwise, so it is verified here. It is
 	// dropped when that fails: the request still waits for its response.
-	if msg.HasOption(message.OSCORE) && !cc.unprotectIncomingOSCOREResponse(msg) {
-		return true
+	if msg.HasOption(message.OSCORE) {
+		if accepted, _ := cc.unprotectIncomingOSCOREResponse(msg); !accepted {
+			return true
+		}
 	}
 	cc.qBlockPeerProgress()
 	// The error and debug callbacks may receive from the route or close it:

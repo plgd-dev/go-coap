@@ -207,6 +207,9 @@ type Registration interface {
 	// kept by Refuse, if any and if it still waits. It neither blocks nor
 	// calls the block-wise layer, so it may be called with a lock held.
 	EndFetch()
+	// Failed reports whether the wait failed, so that the observation gets no
+	// notification.
+	Failed() bool
 }
 
 // WithRegistration returns ctx with registration, the wait of an Observe
@@ -219,6 +222,19 @@ func WithRegistration(ctx context.Context, registration Registration) context.Co
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, registrationKey{}, registration)
+}
+
+type registeredKey struct{}
+
+// WithRegistered returns ctx marked as that of a request whose observation was
+// registered: its wait for the first response succeeded.
+func WithRegistered(ctx context.Context) context.Context {
+	return context.WithValue(ctx, registeredKey{}, true)
+}
+
+// IsRegistered reports whether WithRegistered marked ctx.
+func IsRegistered(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(registeredKey{}) != nil
 }
 
 // RegistrationOf returns the registration given to WithRegistration, or nil
