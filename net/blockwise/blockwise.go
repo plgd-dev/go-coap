@@ -191,7 +191,13 @@ type BlockWise[C Client] struct {
 	block2Transfers      *transferIndex[block2Position, *sendingMessage]
 	// block2PayloadTransfers indexes the same transfers by the FETCH payload
 	// they answer, for continuations that carry it.
-	block2PayloadTransfers          *transferIndex[block2PayloadPosition, *sendingMessage]
+	block2PayloadTransfers *transferIndex[block2PayloadPosition, *sendingMessage]
+	// block2SelectorTransfers indexes them by the token or the Request-Tag they
+	// were stored with, for continuations that select their transfer by it.
+	block2SelectorTransfers *transferIndex[block2SelectorPosition, *sendingMessage]
+	// block2PayloadSelectorTransfers indexes the responses to a FETCH by both,
+	// for continuations that carry the payload and select by the Request-Tag.
+	block2PayloadSelectorTransfers  *transferIndex[block2PayloadSelectorPosition, *sendingMessage]
 	errors                          func(error)
 	getSentRequestFromOutside       func(token message.Token) (*pool.Message, bool)
 	expiration                      time.Duration
@@ -1037,6 +1043,33 @@ func block2PositionOf(sending *sendingMessage) block2Position {
 	}
 }
 
+// block2SelectorPosition is a block2Position with the value that selects one of
+// the transfers there: the Request-Tag of the registration for a response of a
+// FETCH observation, none for another response to a FETCH, and the token of the
+// request for the other methods.
+type block2SelectorPosition struct {
+	block2Position
+	selector string
+}
+
+func block2SelectorPositionOf(position block2Position, isFetch bool, token message.Token, requestTag string) block2SelectorPosition {
+	selector := string(token)
+	if isFetch {
+		selector = ""
+		if position.observe {
+			selector = requestTag
+		}
+	}
+	return block2SelectorPosition{block2Position: position, selector: selector}
+}
+
+// block2PayloadSelectorPosition is a block2PayloadPosition with the selector of
+// block2SelectorPosition.
+type block2PayloadSelectorPosition struct {
+	block2PayloadPosition
+	selector string
+}
+
 func block2PayloadPositionOf(position block2Position, payload fetchPayload) block2PayloadPosition {
 	if !payload.valid {
 		payload = fetchPayload{}
@@ -1111,6 +1144,8 @@ func New[C Client](
 		sendingMessagesCacheMaxEntries:   atomic.NewInt64(DefaultSendingMessagesCacheMaxEntries),
 		block2Transfers:                  newTransferIndex[block2Position](sendingMessagesCache),
 		block2PayloadTransfers:           newTransferIndex[block2PayloadPosition](sendingMessagesCache),
+		block2SelectorTransfers:          newTransferIndex[block2SelectorPosition](sendingMessagesCache),
+		block2PayloadSelectorTransfers:   newTransferIndex[block2PayloadSelectorPosition](sendingMessagesCache),
 		errors:                           errors,
 		getSentRequestFromOutside:        getSentRequestFromOutside,
 		expiration:                       expiration,
@@ -1579,9 +1614,29 @@ func (b *BlockWise[C]) storeSendingMessageWithLimit(exchangeKey blockwiseKey, se
 
 // indexBlock2Transfer indexes sending, stored under exchangeKey, at position.
 // A transfer that is no longer stored is not indexed.
+//
+// The response to a GET replaces the older ones at position: an endpoint cannot
+// run several transfers of one request (RFC 7959 section 2.4). If they stayed, a
+// continuation with another token could not select the newest one. It would
+// generate the representation again, with another ETag when it changed, and the
+// client would start again without end. A continuation with the token of an older
+// one still reads it from the cache.
 func (b *BlockWise[C]) indexBlock2Transfer(exchangeKey blockwiseKey, sending *sendingMessage, position block2Position) {
-	b.block2Transfers.insert(exchangeKey, sending, position)
-	b.block2PayloadTransfers.insert(exchangeKey, sending, block2PayloadPositionOf(position, sending.payload))
+	payloadPosition := block2PayloadPositionOf(position, sending.payload)
+	if sending.requestCode == codes.GET {
+		b.block2Transfers.replace(exchangeKey, sending, position)
+		b.block2PayloadTransfers.replace(exchangeKey, sending, payloadPosition)
+	} else {
+		b.block2Transfers.insert(exchangeKey, sending, position)
+		b.block2PayloadTransfers.insert(exchangeKey, sending, payloadPosition)
+	}
+	isFetch := sending.requestCode == codes.FETCH
+	selectorPosition := block2SelectorPositionOf(position, isFetch, sending.originalToken, sending.requestTag)
+	b.block2SelectorTransfers.insert(exchangeKey, sending, selectorPosition)
+	if isFetch {
+		b.block2PayloadSelectorTransfers.insert(exchangeKey, sending,
+			block2PayloadSelectorPosition{block2PayloadPosition: payloadPosition, selector: selectorPosition.selector})
+	}
 }
 
 // unindexBlock2Transfer removes sending, indexed under exchangeKey, from the
@@ -1589,6 +1644,8 @@ func (b *BlockWise[C]) indexBlock2Transfer(exchangeKey blockwiseKey, sending *se
 func (b *BlockWise[C]) unindexBlock2Transfer(exchangeKey blockwiseKey, sending *sendingMessage) {
 	b.block2Transfers.remove(exchangeKey, sending)
 	b.block2PayloadTransfers.remove(exchangeKey, sending)
+	b.block2SelectorTransfers.remove(exchangeKey, sending)
+	b.block2PayloadSelectorTransfers.remove(exchangeKey, sending)
 }
 
 // forgetSendingMessage drops the state kept about sending, which was removed
@@ -3096,7 +3153,7 @@ func (l *block2Lookup) matches(sending *sendingMessage) bool {
 
 // resolveBlock2ExchangeKeyWithPayload finds the Block2 transfer continued by a
 // request with a changed token. GET continuations can regenerate the
-// representation when they cannot be resolved unambiguously (RFC 7959 §2.4);
+// representation when no transfer matches them (RFC 7959 §2.4);
 // methods with bodies cannot. When it selects a transfer, it returns the lookup
 // that selected it, so that the continuation checks that the transfer it reads
 // is still that one. payload is the fetchPayloadOf the request and keys its
@@ -3130,8 +3187,7 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKeyWithPayload(r *pool.Message, remo
 }
 
 // resolveIndexedBlock2ExchangeKey is resolveBlock2ExchangeKeyWithPayload
-// without the WriteMessage fallback. It reports whether it resolved the key,
-// also to the request's own for a GET that matches several transfers.
+// without the WriteMessage fallback. It reports whether it resolved the key.
 func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey blockwiseKey, keys *requestKeys, payload fetchPayload) (blockwiseKey, *block2Lookup, bool, error) {
 	if !mayResumeBlock2(r) {
 		return exchangeKey, nil, false, nil
@@ -3175,7 +3231,7 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 		matchingKey, matching, matches = b.findBlock2Continuation(lookup)
 	}
 	if matches > 1 {
-		return b.resolveAmbiguousBlock2Continuation(r, exchangeKey, lookup)
+		return b.resolveAmbiguousBlock2Continuation(r, lookup)
 	}
 	if matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup) {
 		// The selected transfer is replaced only by one answering its payload.
@@ -3186,15 +3242,11 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 }
 
 // resolveAmbiguousBlock2Continuation resolves a continuation that matches
-// several transfers. A GET is handled as a new request, which regenerates the
-// representation (RFC 7959 section 2.4). A request with a body selects the
-// transfer answering its payload or, without one, the transfer stored with
-// its token; it is rejected when neither selects one, as methods with bodies
-// cannot be run again.
-func (b *BlockWise[C]) resolveAmbiguousBlock2Continuation(r *pool.Message, exchangeKey blockwiseKey, lookup *block2Lookup) (blockwiseKey, *block2Lookup, bool, error) {
-	if r.Code() == codes.GET {
-		return exchangeKey, nil, true, nil
-	}
+// several transfers, which a GET never does (see indexBlock2Transfer). It
+// selects the transfer answering its payload or, without one, the transfer
+// stored with its token; it is rejected when neither selects one, as methods
+// with bodies cannot be run again.
+func (b *BlockWise[C]) resolveAmbiguousBlock2Continuation(r *pool.Message, lookup *block2Lookup) (blockwiseKey, *block2Lookup, bool, error) {
 	if key, ok := b.findBlock2TransferByPayload(lookup); ok {
 		return key, lookup, true, nil
 	}
@@ -3261,12 +3313,7 @@ func (b *BlockWise[C]) findBlock2TransferByPayload(lookup *block2Lookup) (blockw
 		return blockwiseKey{}, false
 	}
 	lookup.selected = lookup.payload
-	positions := lookup.positions()
-	payloadPositions := make([]block2PayloadPosition, 0, len(positions))
-	for _, position := range positions {
-		payloadPositions = append(payloadPositions, block2PayloadPositionOf(position, lookup.payload))
-	}
-	matchingKey, matching, matches := b.block2PayloadTransfers.findAccepted(lookup.accepts, payloadPositions...)
+	matchingKey, matching, matches := b.findBlock2ContinuationByPayload(lookup, lookup.positions())
 	return matchingKey, matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup)
 }
 
@@ -3304,6 +3351,15 @@ func (l *block2Lookup) positions() []block2Position {
 	return positions
 }
 
+// hasSelector reports whether the continuation accepts only the transfers of one
+// block2SelectorPosition at each of its positions.
+func (l *block2Lookup) hasSelector() bool {
+	if l.isFetch {
+		return l.tagScope != anyRequestTag
+	}
+	return l.sameToken
+}
+
 // isContinuableBlock2Transfer filters index candidates without taking their
 // locks: a superseded transfer leaves the index right after it is marked.
 func isContinuableBlock2Transfer(sending *sendingMessage) bool {
@@ -3314,20 +3370,47 @@ func isContinuableBlock2Transfer(sending *sendingMessage) bool {
 // continuation may select, and returns one of them. The index positions hold
 // the matching key, identity and kind of each transfer; a continuation with a
 // payload looks only at transfers answering that payload or an unknown one
-// (RFC 8132 section 2). All positions are counted in one snapshot of an index,
-// so a transfer that leaves it while another enters is not counted twice.
+// (RFC 8132 section 2), and one bound to its token or Request-Tag only at the
+// transfers stored with it, however many share the position. The positions of an
+// index are counted in one snapshot, so a transfer that leaves it while another
+// enters is not counted twice.
 func (b *BlockWise[C]) findBlock2Continuation(lookup *block2Lookup) (blockwiseKey, *sendingMessage, int) {
 	positions := lookup.positions()
+	if !lookup.payload.valid && lookup.hasSelector() {
+		selectorPositions := make([]block2SelectorPosition, 0, len(positions))
+		for _, position := range positions {
+			selectorPositions = append(selectorPositions, block2SelectorPositionOf(position, lookup.isFetch, lookup.token, lookup.requestTag))
+		}
+		return b.block2SelectorTransfers.findAccepted(lookup.accepts, selectorPositions...)
+	}
 	if !lookup.payload.valid {
 		return b.block2Transfers.findAccepted(lookup.accepts, positions...)
 	}
+	return b.findBlock2ContinuationByPayload(lookup, positions)
+}
+
+// findBlock2ContinuationByPayload is findBlock2Continuation at positions for a
+// continuation with a payload. With lookup.selected, it leaves out the transfers
+// answering an unknown payload.
+func (b *BlockWise[C]) findBlock2ContinuationByPayload(lookup *block2Lookup, positions []block2Position) (blockwiseKey, *sendingMessage, int) {
 	payloadPositions := make([]block2PayloadPosition, 0, 2*len(positions))
 	for _, position := range positions {
-		payloadPositions = append(payloadPositions,
-			block2PayloadPositionOf(position, lookup.payload),
-			block2PayloadPositionOf(position, fetchPayload{}))
+		payloadPositions = append(payloadPositions, block2PayloadPositionOf(position, lookup.payload))
+		if !lookup.selected.valid {
+			payloadPositions = append(payloadPositions, block2PayloadPositionOf(position, fetchPayload{}))
+		}
 	}
-	return b.block2PayloadTransfers.findAccepted(lookup.accepts, payloadPositions...)
+	if !lookup.isFetch || !lookup.hasSelector() {
+		return b.block2PayloadTransfers.findAccepted(lookup.accepts, payloadPositions...)
+	}
+	selectorPositions := make([]block2PayloadSelectorPosition, 0, len(payloadPositions))
+	for _, position := range payloadPositions {
+		selectorPositions = append(selectorPositions, block2PayloadSelectorPosition{
+			block2PayloadPosition: position,
+			selector:              block2SelectorPositionOf(position.block2Position, true, lookup.token, lookup.requestTag).selector,
+		})
+	}
+	return b.block2PayloadSelectorTransfers.findAccepted(lookup.accepts, selectorPositions...)
 }
 
 // confirmBlock2Continuation reports whether the cache still holds the found

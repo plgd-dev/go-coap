@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -617,4 +618,23 @@ func TestQBlockResetKeepsRecordsOfNewerRegistration(t *testing.T) {
 	h.reset(newMID)
 	require.ErrorIs(t, h.notify(13), blockwise.ErrQBlockObservationCanceled,
 		"a Reset to a notification of the newer registration ends it")
+}
+
+// The records that were removed give back their memory while others stay.
+func TestQNotificationRecordsGiveBackMemory(t *testing.T) {
+	before := testutil.LiveHeap()
+	cc, _, msg := newQNotificationConn(t)
+	msg.SetType(message.Confirmable)
+	for i := range qNotificationConLimit {
+		msg.SetToken([]byte{byte(i), byte(i >> 8), 1})
+		msg.SetMessageID(int32(i))
+		rememberQNotification(t, cc, msg)
+	}
+	require.Equal(t, qNotificationConLimit, cc.qNotifications.len())
+	for i := 1; i < qNotificationConLimit; i++ {
+		_, ok := cc.qNotifications.remove(int32(i))
+		require.True(t, ok)
+	}
+	require.Less(t, testutil.LiveHeap()-before, int64(128<<10))
+	require.Equal(t, 1, cc.qNotifications.len())
 }

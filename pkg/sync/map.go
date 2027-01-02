@@ -3,12 +3,16 @@ package sync
 import (
 	"maps"
 	"sync"
+
+	"github.com/plgd-dev/go-coap/v3/internal/shrink"
 )
 
 // Map is like a Go map[interface{}]interface{} but is safe for concurrent use by multiple goroutines.
 type Map[K comparable, V any] struct {
 	mutex sync.RWMutex
 	data  map[K]V
+	// deleted counts the deletions from data for shrink.Delete.
+	deleted int
 }
 
 // NewMap creates map.
@@ -66,7 +70,7 @@ func (m *Map[K, V]) Replace(key K, value V) (oldValue V, oldLoaded bool) {
 func (m *Map[K, V]) Delete(key K) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	delete(m.data, key)
+	shrink.Delete(&m.data, key, &m.deleted)
 }
 
 // LoadAndDelete loads and deletes the value for the key.
@@ -74,7 +78,7 @@ func (m *Map[K, V]) LoadAndDelete(key K) (V, bool) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	value, ok := m.data[key]
-	delete(m.data, key)
+	shrink.Delete(&m.data, key, &m.deleted)
 	return value, ok
 }
 
@@ -83,6 +87,7 @@ func (m *Map[K, V]) LoadAndDeleteAll() map[K]V {
 	m.mutex.Lock()
 	data := m.data
 	m.data = make(map[K]V)
+	m.deleted = 0
 	m.mutex.Unlock()
 	return data
 }
@@ -113,6 +118,13 @@ func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 	for key, value := range m.data {
+		// A deletion while the lock was released may have replaced the map that
+		// the loop goes over.
+		if current, loaded := m.data[key]; loaded {
+			value = current
+		} else if isFindable(key) {
+			continue
+		}
 		m.mutex.RUnlock()
 		ok := f(key, value)
 		m.mutex.RLock()
@@ -120,6 +132,13 @@ func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 			return
 		}
 	}
+}
+
+// isFindable reports whether a lookup finds key in a map that has it. It does not
+// for a key that is not equal to itself, as NaN.
+func isFindable[K comparable](key K) bool {
+	_, ok := map[K]struct{}{key: {}}[key]
+	return ok
 }
 
 // Range2 calls f sequentially for each key and value present in the map. If f returns false, range stops the iteration.
@@ -209,7 +228,7 @@ func (m *Map[K, V]) ReplaceWithFunc(key K, onReplaceFunc func(oldValue V, oldLoa
 	v, ok := m.data[key]
 	newValue, del := onReplaceFunc(v, ok)
 	if del {
-		delete(m.data, key)
+		shrink.Delete(&m.data, key, &m.deleted)
 		return v, ok
 	}
 	m.data[key] = newValue
