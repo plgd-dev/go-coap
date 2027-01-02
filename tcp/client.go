@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -145,7 +146,10 @@ func dialTLSHandshake(cfg *client.Config, conn *tls.Conn) error {
 		ctx, cancel = context.WithCancel(cfg.Ctx)
 	}
 	defer cancel()
-	return conn.HandshakeContext(ctx)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return handshake.BoundMessage(err)
+	}
+	return nil
 }
 
 // Client creates client over tcp/tcp-tls connection.

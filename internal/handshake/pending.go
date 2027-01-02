@@ -160,6 +160,7 @@ func (a *Attempt) Run(timeout time.Duration, failed func(error)) bool {
 	defer a.pending.remove(a)
 	a.startClose()
 	<-a.closed
+	err = BoundMessage(err)
 	if cause := context.Cause(a.ctx); errors.Is(cause, ErrTooManyPending) {
 		if !errors.Is(err, ErrTooManyPending) {
 			// Do not wrap cancellation or close errors: server callbacks filter them.

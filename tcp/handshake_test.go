@@ -2,10 +2,14 @@ package tcp_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"strings"
 	"sync"
@@ -377,4 +381,58 @@ func TestDialTLSHandshakeFailure(t *testing.T) {
 	require.Nil(t, cc)
 	var verifyErr *tls.CertificateVerificationError
 	require.ErrorAs(t, err, &verifyErr)
+}
+
+// Dial and the lazy handshake of a connection report a failed handshake on one
+// line, whatever names the certificate of the server has.
+func TestTLSClientHandshakeErrorIsOneLine(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"first\nsecond"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	l, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	})
+	require.NoError(t, err)
+	defer l.Close()
+	go func() {
+		for {
+			conn, errA := l.Accept()
+			if errA != nil {
+				return
+			}
+			if tlsConn, ok := conn.(*tls.Conn); ok {
+				_ = tlsConn.HandshakeContext(t.Context())
+			}
+			_ = conn.Close()
+		}
+	}()
+	requireOneLine := func(t *testing.T, err error) {
+		t.Helper()
+		var verifyErr *tls.CertificateVerificationError
+		require.ErrorAs(t, err, &verifyErr)
+		require.Contains(t, err.Error(), `first\nsecond`)
+		require.NotContains(t, err.Error(), "\n")
+	}
+	// With roots of its own, every platform checks the name first.
+	clientCfg := &tls.Config{ServerName: "localhost", RootCAs: x509.NewCertPool()}
+
+	t.Run("dial", func(t *testing.T) {
+		_, err := tcp.Dial(l.Addr().String(), options.WithTLS(clientCfg))
+		requireOneLine(t, err)
+	})
+	t.Run("lazy handshake", func(t *testing.T) {
+		raw, err := net.Dial("tcp4", l.Addr().String())
+		require.NoError(t, err)
+		conn := coapNet.NewConn(tls.Client(raw, clientCfg))
+		defer conn.Close()
+		_, err = conn.ReadWithContext(t.Context(), make([]byte, 16))
+		requireOneLine(t, err)
+	})
 }
