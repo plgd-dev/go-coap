@@ -807,6 +807,9 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 	if err != nil || count == 1 {
 		return err
 	}
+	if response.HasOption(message.Observe) && !transfer.expires.After(time.Now()) {
+		return errQNotificationExpired
+	}
 	nums, deadline := b.firstNotificationSet(key, mode, count)
 	return b.scheduleQ2Set(q2BodyContext(response.Context()), &q2SetJob[C]{
 		transport: transport, key: key, token: response.Token(), szx: szx, mode: mode,
@@ -818,6 +821,10 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 // dropped before its first payload was written, e.g. as the client registered
 // again.
 var errQNotificationDropped = errors.New("the Q-Block observation was registered again or ended while its notification was prepared")
+
+// errQNotificationExpired reports that the body of a notification expired before
+// its first payload was acknowledged, so the client did not get the rest.
+var errQNotificationExpired = errors.New("the Q-Block notification expired before its first payload was acknowledged")
 
 // errQFinalNotificationPending reports that a notification was not sent as the
 // final notification of its observation is being written.

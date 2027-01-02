@@ -1228,3 +1228,136 @@ func TestQBlockConfirmableNotificationInFlightFailsWithCanceledObservation(t *te
 	require.ErrorIs(t, err, ErrQBlockObservationCanceled)
 	requireNoQRetained(t, engine)
 }
+
+// A confirmable notification is still sent when its body expires: whether the
+// client acknowledges it decides on the observation.
+func TestQBlockConfirmableNotificationOutlivesItsBody(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sendErr error
+		want    error
+		keeps   bool
+	}{
+		"acknowledged":     {want: errQNotificationExpired, keeps: true},
+		"not acknowledged": {sendErr: ErrMessageNotAcknowledged, want: ErrMessageNotAcknowledged},
+	} {
+		t.Run("first payload "+name, func(t *testing.T) {
+			cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+			cc.hook = func(msg *pool.Message) error {
+				requireExpiredWithPendingPayload(t, engine, q2TransferKey(request, nil))
+				require.NoError(t, msg.Context().Err(), "the payload is still sent")
+				return tc.sendErr
+			}
+			_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+			require.ErrorIs(t, err, tc.want)
+			require.Empty(t, cc.jobs)
+			requireQObservationAfterExpiry(t, engine, tc.keeps)
+		})
+		t.Run("later payload "+name, func(t *testing.T) {
+			cc, engine, request := newNotificationTestEngine(t, func(err error) { require.ErrorIs(t, err, tc.sendErr) })
+			key := q2TransferKey(request, nil)
+			_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+			require.NoError(t, err)
+			runAsyncTestJob(t, cc.asyncTestTransport, q2JobKey(key, nil, nil, false))
+			requireExpiredWithPendingPayload(t, engine, key)
+			require.NoError(t, cc.sendContext.Err(), "the payload is still sent")
+			cc.done(tc.sendErr)
+			for job := range cc.jobs {
+				runAsyncTestJob(t, cc.asyncTestTransport, job)
+			}
+			require.Len(t, cc.sent, 2, "nothing more of an expired body is sent")
+			requireQObservationAfterExpiry(t, engine, tc.keeps)
+		})
+	}
+}
+
+// requireExpiredWithPendingPayload expires the body of key, and checks that it
+// is released while its pending payload keeps the transfer.
+func requireExpiredWithPendingPayload[C Client](t *testing.T, engine *Engine[C], key string) {
+	t.Helper()
+	transfer := engine.q2Senders[key]
+	require.NotNil(t, transfer)
+	transfer.expires = time.Now().Add(-time.Second)
+	for range 2 {
+		engine.CheckExpirations(time.Now())
+		require.Same(t, transfer, engine.q2Senders[key])
+		require.Nil(t, transfer.message.Body())
+		require.Zero(t, engine.q2SendBytes)
+	}
+}
+
+func requireQObservationAfterExpiry[C Client](t *testing.T, engine *Engine[C], kept bool) {
+	t.Helper()
+	engine.CheckExpirations(time.Now())
+	require.Empty(t, engine.q2Senders)
+	require.Equal(t, kept, len(engine.qObservations) == 1)
+	requireNoQRetained(t, engine)
+}
+
+func TestQBlockConfirmableNotificationWithoutBodyIsCanceled(t *testing.T) {
+	type testEngine = Engine[*notificationSendHookTransport]
+	for name, tc := range map[string]struct {
+		end  func(*testing.T, *testEngine, *pool.Message)
+		want error
+	}{
+		"observation canceled": {func(_ *testing.T, engine *testEngine, request *pool.Message) {
+			engine.CancelQBlockObservation(request.Token(), nil)
+		}, ErrQBlockObservationCanceled},
+		"replaced": {func(t *testing.T, engine *testEngine, request *pool.Message) {
+			_, err := engine.WriteNotification(newTestNotification(request, 2), nil)
+			require.NoError(t, err)
+		}, ErrQBlockNotificationSuperseded},
+		"connection closed": {func(_ *testing.T, engine *testEngine, _ *pool.Message) {
+			engine.CloseQBlockTransfers()
+		}, context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+			cc.hook = func(msg *pool.Message) error {
+				requireExpiredWithPendingPayload(t, engine, q2TransferKey(request, nil))
+				tc.end(t, engine, request)
+				return msg.Context().Err()
+			}
+			_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+}
+
+// A payload sent again on request says nothing of the observation, so it ends
+// with the body.
+func TestQBlockConfirmableNotificationRecoveryEndsWithItsBody(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	key := q2TransferKey(request, nil)
+	_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.NoError(t, err)
+	token := message.Token("recovery")
+	require.NoError(t, engine.scheduleQ2Set(context.Background(), &q2SetJob[*notificationSendHookTransport]{
+		transport: cc, key: key, token: token, szx: SZX16,
+		mode: message.Confirmable, nums: []int64{2}, recovery: true,
+	}, time.Now()))
+	runAsyncTestJob(t, cc.asyncTestTransport, q2JobKey(key, token, []int64{2}, true))
+
+	engine.q2Senders[key].expires = time.Now().Add(-time.Second)
+	engine.CheckExpirations(time.Now())
+	require.ErrorIs(t, cc.sendContext.Err(), context.Canceled)
+	requireQObservationAfterExpiry(t, engine, true)
+}
+
+// An expired body that is kept for its pending payload refuses no request of
+// the other message type, just as if it were gone.
+func TestQBlockExpiredNotificationAllowsOtherRequestType(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	key := q2TransferKey(request, nil)
+	request.SetType(message.NonConfirmable)
+	cc.hook = func(*pool.Message) error {
+		_, err := engine.q2ResponseKey(request, q2ResponseLoadContext{})
+		require.ErrorIs(t, err, errQBlockBadOption)
+		requireExpiredWithPendingPayload(t, engine, key)
+		found, err := engine.q2ResponseKey(request, q2ResponseLoadContext{})
+		require.NoError(t, err)
+		require.Equal(t, key, found)
+		return nil
+	}
+	_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.ErrorIs(t, err, errQNotificationExpired)
+}

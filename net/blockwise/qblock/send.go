@@ -28,6 +28,7 @@ type q2SendTransfer struct {
 	sentPrefix             int64
 	delay                  time.Duration
 	asyncSendPending       bool
+	recoverySendPending    bool // the pending payload answers a missing-block request
 	asyncWaiters           map[string]q2AsyncWaiter
 	asyncRecoveryWaiters   int
 	recoveryJobs           map[string]*q2RecoveryJob
@@ -689,7 +690,7 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, ctx q2ResponseLoadContext) (s
 			key = found
 		}
 	}
-	if transfer := b.q2Senders[key]; transfer != nil && transfer.mode != r.Type() {
+	if transfer := b.q2Senders[key]; transfer != nil && transfer.mode != r.Type() && transfer.expires.After(time.Now()) {
 		return "", errQBlockBadOption
 	}
 	return key, nil
@@ -761,12 +762,19 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	b.cc.ReleaseMessage(transfer.message)
 }
 
-// expireQ2SenderLocked removes transfer, the expired one of key. That of a final
-// notification whose first payload is still being sent only loses its body: the
-// observation goes on, in the slot that transfer holds, if that payload is not
-// sent. q2SendMu must be held.
+// notificationPending reports whether a payload of the notification of transfer
+// is being sent, whose result decides on the observation: it goes on when the
+// first payload of a final notification is not sent, and ends when the client
+// does not acknowledge a payload or rejects it (RFC 7641 Section 4.5).
+func (t *q2SendTransfer) notificationPending() bool {
+	return t.finalPending || t.observation != nil && t.asyncSendPending && !t.recoverySendPending
+}
+
+// expireQ2SenderLocked removes transfer, the expired one of key. While a payload
+// of its notification is being sent (notificationPending), it only loses its
+// body, and is removed by the first check after that ended. q2SendMu must be held.
 func (b *Engine[C]) expireQ2SenderLocked(key string, transfer *q2SendTransfer) {
-	if !transfer.finalPending {
+	if !transfer.notificationPending() {
 		b.removeQ2SenderLocked(key)
 		return
 	}

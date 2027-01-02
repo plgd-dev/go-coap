@@ -296,7 +296,8 @@ func TestQBlockNotificationBodyOutlivesCallerContext(t *testing.T) {
 	}
 }
 
-// A payload that waits for its acknowledgement ends with its transfer.
+// A payload that waits for its acknowledgement outlives its body, as its result
+// decides on the observation, but ends with the observation.
 func TestQBlockNotificationPayloadEndsWithTransfer(t *testing.T) {
 	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
 	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
@@ -306,6 +307,8 @@ func TestQBlockNotificationPayloadEndsWithTransfer(t *testing.T) {
 	sent := cc.sentContexts[len(cc.sentContexts)-1]
 	require.NoError(t, sent.Err())
 	engine.CheckExpirations(time.Now().Add(time.Hour))
+	require.NoError(t, sent.Err())
+	engine.CancelQBlockObservation(request.Token(), nil)
 	require.ErrorIs(t, sent.Err(), context.Canceled)
 	cc.done(sent.Err())
 	require.Empty(t, cc.jobs)

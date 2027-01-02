@@ -200,7 +200,7 @@ func (s *q2SetJob[C]) claimAsyncSend(ctx context.Context) bool {
 		return false
 	}
 	if !transfer.asyncSendPending {
-		transfer.asyncSendPending = true
+		transfer.asyncSendPending, transfer.recoverySendPending = true, s.recovery
 		return true
 	}
 	jobKey := q2JobKey(s.key, s.token, s.nums, s.recovery)

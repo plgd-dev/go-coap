@@ -295,6 +295,12 @@ known; the body and its budget are released when it expires. Another notificatio
 written before that is known is not sent either: wait for the result of the final
 one before writing it again. Once the final one may have been sent, it fails with
 `qblock.ErrQBlockObservationCanceled`.
+The body of a confirmable notification can expire while one of its payloads
+still waits for its acknowledgment. The body and its budget are released then, but
+that payload is retransmitted to the end, as its result tells whether the client
+still observes (RFC 7641 section 4.5). When it is the first payload and the client
+acknowledges it that late, `WriteMessage` returns an error, as the rest of the
+body is not sent, and the observation goes on.
 When a notification still cannot be retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
 stays registered, but the client may not have its current state (RFC 7641
 section 1.3 aims at eventual consistency). The application should soon send
