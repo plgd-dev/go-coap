@@ -233,9 +233,10 @@ func q1ContinueNUM(response *pool.Message) (int64, bool) {
 }
 
 func (s *q1BodySender[C]) missing(response *pool.Message) error {
-	defer s.b.cc.ReleaseMessage(response)
 	format, formatErr := response.ContentFormat()
 	report, readErr := readQBody(response)
+	// Released before send, which may wait for the ACK of a payload.
+	s.b.cc.ReleaseMessage(response)
 	if formatErr != nil || readErr != nil || format != message.AppMissingBlocksCBORSeq {
 		return errors.New("invalid Q-Block1 missing-block report")
 	}

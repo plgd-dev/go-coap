@@ -26,7 +26,7 @@ func TestRFC9177ResponseFamilyAndConsistentBodyType(t *testing.T) {
 		{"mixed-family", message.NonConfirmable, message.NonConfirmable, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			bytesBefore, transfersBefore := qRetainedClientBytes.Load(), qRetainedClientTransfers.Load()
 			cc := newTestClient()
 			engine := New(cc, nil)
 			req := pool.NewMessage(context.Background())
@@ -37,9 +37,9 @@ func TestRFC9177ResponseFamilyAndConsistentBodyType(t *testing.T) {
 				exchange: new(qObserveExchange),
 			}
 			defer func() {
-				receiver.b.qReleaseBytes(receiver.retainedBytes)
-				require.Equal(t, bytesBefore, qRetainedBytes.Load())
-				require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+				receiver.b.qReleaseClientBytes(receiver.retainedBytes)
+				require.Equal(t, bytesBefore, qRetainedClientBytes.Load())
+				require.Equal(t, transfersBefore, qRetainedClientTransfers.Load())
 			}()
 			first := qObservePayload(t, SZX16, 0, 32, 1, nil)
 			first.SetType(tc.first)

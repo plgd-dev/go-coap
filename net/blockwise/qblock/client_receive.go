@@ -668,12 +668,12 @@ func (s *q2BodyReceiver[C]) add(response *pool.Message, num int64, more bool) (b
 		return false, false, err
 	}
 	cost := qBlockCost(payload)
-	if !s.b.qReserveBytes(cost) {
+	if !s.b.qReserveClientBytes(cost) {
 		return false, false, ErrQBlockTooLarge
 	}
 	complete, duplicate, err := s.assembly.Add(num, more, payload)
 	if duplicate || err != nil {
-		s.b.qReleaseBytes(cost)
+		s.b.qReleaseClientBytes(cost)
 	} else {
 		s.retainedBytes += cost
 	}
@@ -784,6 +784,9 @@ func (s *q2BodyReceiver[C]) accept(response *pool.Message) (q2Outcome, error) {
 	case complete:
 		return q2Completed, nil
 	}
+	// Its payload is in the assembly, and nothing charges its options, while
+	// advance may wait for the ACK of a request.
+	response.Reset()
 	return q2Added, s.advance(num)
 }
 
@@ -825,19 +828,18 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 func (b *Engine[C]) receiveQBlock2(req *pool.Message, szx SZX, exchange Exchange, initial *pool.Message,
 	repeatable bool,
 ) (*pool.Message, error) {
-	if !b.qReserveTransfer() {
-		if initial != nil {
-			b.cc.ReleaseMessage(initial)
+	// Only a request that is not sent yet can be refused. initial, e.g. a
+	// notification, was already acknowledged: its exchange bounds the transfer.
+	if initial == nil {
+		if !b.qReserveClientTransfer() {
+			return nil, ErrQBlockTooLarge
 		}
-		return nil, ErrQBlockTooLarge
+		defer b.qReleaseClientTransfer()
 	}
 	s := &q2BodyReceiver[C]{
 		b: b, req: req, exchange: exchange, szx: szx, maxSZX: szx, requestedSet: -1, repeatable: repeatable,
 	}
-	defer func() {
-		b.qReleaseTransfer()
-		b.qReleaseBytes(s.retainedBytes)
-	}()
+	defer func() { b.qReleaseClientBytes(s.retainedBytes) }()
 	if initial != nil {
 		s.sentRequests = 1
 	} else if err := s.send([]int64{0}, true, false); err != nil {
@@ -1048,7 +1050,7 @@ func (s *q2BodyReceiver[C]) abandon() {
 // its protected payloads (see retireAuthenticatedPayloads).
 func (s *q2BodyReceiver[C]) dropBody() {
 	s.retireAuthenticatedPayloads()
-	s.b.qReleaseBytes(s.retainedBytes)
+	s.b.qReleaseClientBytes(s.retainedBytes)
 	s.retainedBytes, s.assembly = 0, nil
 	s.continued, s.retries, s.requestedSet = 0, 0, -1
 	s.retireBodyTokens()

@@ -621,6 +621,87 @@ func TestQBlockRouteIsThatOfTheDeregistrationItSends(t *testing.T) {
 	require.True(t, send(-1), "a request for the rest of its response")
 }
 
+// paddedNotification has 1000 options without a value: one byte each in a
+// datagram, and an entry of the option table each in memory.
+func paddedNotification(observe uint32) *pool.Message {
+	msg := overflowNotification(observe)
+	for range 1000 {
+		msg.AddOptionBytes(2050, nil)
+	}
+	return msg
+}
+
+func TestQBlockRouteBoundsQueuedBytes(t *testing.T) {
+	t.Run("options", func(t *testing.T) {
+		route, _ := newOverflowRoute(32)
+		defer func() {
+			route.messages = nil
+			route.chargeMessagesLocked()
+		}()
+		for observe := range uint32(32) {
+			reportOverflow(route, route.enqueueCopy(paddedNotification(observe)))
+		}
+		require.LessOrEqual(t, len(route.messages), 2)
+		require.Equal(t, "observe=31", overflowLabel(route.messages[len(route.messages)-1].msg))
+	})
+	t.Run("one large response", func(t *testing.T) {
+		route, _ := newOverflowRoute(32)
+		defer func() {
+			route.messages = nil
+			route.chargeMessagesLocked()
+		}()
+		large := overflowNotification(1)
+		large.SetBody(bytes.NewReader(make([]byte, 64<<10)))
+		require.NoError(t, route.enqueueCopy(large))
+		require.Len(t, route.messages, 1)
+	})
+	t.Run("full payloads", func(t *testing.T) {
+		route, _ := newOverflowRoute(32)
+		defer func() {
+			route.messages = nil
+			route.chargeMessagesLocked()
+		}()
+		for num := range uint32(32) {
+			payload := overflowNotification(1)
+			payload.SetContentFormat(message.AppOctets)
+			payload.SetOptionBytes(message.ETag, make([]byte, 8))
+			payload.SetOptionUint32(message.MaxAge, 60)
+			payload.SetOptionUint32(message.Size2, 1<<20)
+			payload.SetOptionUint32(message.QBlock2, num<<4|1<<3|6)
+			payload.SetBody(bytes.NewReader(make([]byte, 1024)))
+			require.NoError(t, route.enqueueCopy(payload))
+		}
+	})
+}
+
+func TestQBlockRouteChargesQueuedBytes(t *testing.T) {
+	before := qBlockQueuedBytes.Load()
+	cc := newQTokenConn(t)
+	route, err := cc.openQBlockExchange(context.Background(), []byte("charged"), nil, true)
+	require.NoError(t, err)
+
+	require.NoError(t, route.enqueueCopy(paddedNotification(1)))
+	require.Greater(t, qBlockQueuedBytes.Load(), before+30000)
+	cc.ReleaseMessage(route.nextMessage())
+	require.Equal(t, before, qBlockQueuedBytes.Load())
+
+	// While other queues hold all of it, only an ordinary response fits.
+	others := qProcessMaxQueuedBytes - before
+	qBlockQueuedBytes.Add(others)
+	refused := route.enqueueCopy(paddedNotification(2))
+	queued := len(route.messages)
+	ordinary := route.enqueueCopy(overflowNotification(3))
+	qBlockQueuedBytes.Add(-others)
+	require.Error(t, refused)
+	require.Zero(t, queued)
+	require.NoError(t, ordinary)
+	require.Len(t, route.messages, 1)
+
+	require.NoError(t, route.enqueueCopy(paddedNotification(4)))
+	route.Close()
+	require.Equal(t, before, qBlockQueuedBytes.Load())
+}
+
 func TestQBlockRouteOverflowKeepsTheOSCOREMarkOfACopy(t *testing.T) {
 	// The route queues copies; an OSCORE notification without a Partial IV
 	// must still be told from a plain one (RFC 8613 §4.1.3.5.2).

@@ -222,8 +222,15 @@ replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
-a combined 40 MiB retained-body budget and 128 transfer slots across
-both directions; process-wide limits are 256 MiB and 8,192 slots. Observe
+a combined 40 MiB retained-body budget and 128 transfer slots for the bodies
+that its peer starts, the uploads it receives and the responses it retains;
+process-wide limits are 256 MiB and 8,192 slots. Client bodies, the responses
+and notifications received for the application's own requests, are counted
+against separate budgets of the same size, 40 MiB and 128 slots per
+connection, 256 MiB and 8,192 slots per process, because a datagram forged
+with the address of the peer starts a body of the first kind, which must not
+take the room of a client body. A notification, or the response to a Q-Block1
+request, is acknowledged when it comes, so it needs no transfer slot. Observe
 registrations have slots of their own, 128 per connection and 8,192 per
 process, so that idle subscriptions cannot take the transfer slots that bodies
 of this or other peers need. Retained terminal notification bodies that hold
@@ -242,7 +249,19 @@ observation slot is left, the registration falls back to a normal request (RFC
 7641 section 4.1): the handler gets the request without the Observe option, so
 the application adds no observer, and the response is sent without it. Partial
 assemblies charge each retained block's payload plus 96 bytes for bookkeeping.
-Failed reservations roll back both counters. Each client body (route) keeps its own
+A retained response or notification is charged for its body and for its
+options: 64 bytes per option plus its value, less 512 bytes, once for every
+copy its transfer keeps, which is two for NON and four for CON, whose payload
+waits for its ACK. The final response kept for a completed Q-Block1 body is
+charged one such copy and its payload beyond 1 KiB; when that does not fit,
+the response is sent once and later payloads of the body get no answer. The
+first 1 KiB of a body that shares or holds an observation slot is not charged, so
+a notification in one block can always be retained.
+Failed reservations roll back both counters. Each client body (route) queues up to
+2 × MaxPayloads received responses, or at least 32, of 2 KiB on average with
+their options and bookkeeping. Beyond the first 2 KiB of each, all queues of
+the process together hold at most 64 MiB. A queue that does not fit gives up
+the responses its body needs least. Each client body (route) keeps its own
 token and its newest request tokens: those of the current and the previous
 set of payloads and one more, 2 × MaxPayloads + 1, or at least 255. A 2.31
 (Continue) or 4.08 (Request Entity Incomplete) response must carry the token
@@ -276,13 +295,20 @@ known; the body and its budget are released when it expires. Another notificatio
 written before that is known is not sent either: wait for the result of the final
 one before writing it again. Once the final one may have been sent, it fails with
 `qblock.ErrQBlockObservationCanceled`.
+The body of a confirmable notification can expire while one of its payloads
+still waits for its acknowledgment. The body and its budget are released then, but
+that payload is retransmitted to the end, as its result tells whether the client
+still observes (RFC 7641 section 4.5). When it is the first payload and the client
+acknowledges it that late, `WriteMessage` returns an error, as the rest of the
+body is not sent, and the observation goes on.
 When a notification still cannot be retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
 stays registered, but the client may not have its current state (RFC 7641
 section 1.3 aims at eventual consistency). The application should soon send
 a notification with the current state again, or end the observation with a
 non-2.xx notification, which carries no Observe option (RFC 7641 section
 3.2). A notification overtaken by a newer one returns
-`qblock.ErrQBlockNotificationSuperseded`, and so does one, final or not, that may
+`qblock.ErrQBlockNotificationSuperseded` (of two that are written at the same time,
+either may count as the newer one), and so does one, final or not, that may
 have been sent before the client registered again; write a new final notification
 if the new registration is to end too. A notification, final or not, that was not
 sent because the client registered again, also while the handler of the new

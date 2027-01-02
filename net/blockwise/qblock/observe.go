@@ -57,6 +57,9 @@ type qObservation struct {
 	// for this one that was not sent may be written again. It is guarded by
 	// q2SendMu.
 	renewed bool
+	// retainedTurn is the turn of the newest notification that was retained
+	// (see Engine.q2NotificationTurns). It is guarded by q2SendMu.
+	retainedTurn uint64
 }
 
 // qPeer returns the OSCORE identity of the client that sent the request r, or
@@ -804,6 +807,9 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 	if err != nil || count == 1 {
 		return err
 	}
+	if response.HasOption(message.Observe) && !transfer.expires.After(time.Now()) {
+		return errQNotificationExpired
+	}
 	nums, deadline := b.firstNotificationSet(key, mode, count)
 	return b.scheduleQ2Set(q2BodyContext(response.Context()), &q2SetJob[C]{
 		transport: transport, key: key, token: response.Token(), szx: szx, mode: mode,
@@ -815,6 +821,10 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 // dropped before its first payload was written, e.g. as the client registered
 // again.
 var errQNotificationDropped = errors.New("the Q-Block observation was registered again or ended while its notification was prepared")
+
+// errQNotificationExpired reports that the body of a notification expired before
+// its first payload was acknowledged, so the client did not get the rest.
+var errQNotificationExpired = errors.New("the Q-Block notification expired before its first payload was acknowledged")
 
 // errQFinalNotificationPending reports that a notification was not sent as the
 // final notification of its observation is being written.
@@ -1070,10 +1080,35 @@ func (b *Engine[C]) validateQNotificationLocked(generation *qObservation) error 
 	return ErrQBlockObservationCanceled
 }
 
+// validateQNotificationTurnLocked is validateQNotificationLocked for the
+// notification response with turn, which is also refused when a newer one of
+// generation was retained, or is being copied in place of the one retained
+// under key. A final notification ends the observation, whatever was written
+// after it.
+func (b *Engine[C]) validateQNotificationTurnLocked(key string, generation *qObservation, response *pool.Message,
+	turn uint64,
+) error {
+	if generation == nil {
+		return nil
+	}
+	loan := b.q2Loans[key]
+	overtaken := generation.retainedTurn > turn || loan != nil && loan.loanTurn > turn
+	if overtaken && response.HasOption(message.Observe) {
+		return ErrQBlockNotificationSuperseded
+	}
+	return b.validateQNotificationLocked(generation)
+}
+
 func (b *Engine[C]) finishQNotificationLocked(key string, generation *qObservation, transfer *q2SendTransfer,
-	observePresent bool,
+	turn uint64,
 ) {
-	if generation == nil || observePresent {
+	if generation == nil {
+		return
+	}
+	// A final notification may be older than the one it replaces. When it is not
+	// sent, the observation goes on, and a still older one must not follow.
+	generation.retainedTurn = max(generation.retainedTurn, turn)
+	if transfer.observation != nil {
 		return
 	}
 	// Retire the registration, but leave the terminal body available to recovery.
