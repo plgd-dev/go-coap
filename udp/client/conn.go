@@ -5317,13 +5317,15 @@ func (cc *Conn) recordOSCOREReset(id int32, arrival uint64, rejected bool) {
 	}
 }
 
-// isQMulticastRequest reports a request with Q-Block2 sent to a group, which
-// RFC 9177 section 4.8 requires to ignore for a multicast group. A request
-// sent to a broadcast address is treated the same: it reaches a group of
+// isQMulticastRequest reports a request with a Q-Block option sent to a group.
+// RFC 9177 section 4.8 requires to ignore one with Q-Block2 that is sent to a
+// multicast group. One with Q-Block1 is treated the same: it tells that the
+// client supports Q-Block, so every member could answer it with a Q-Block2
+// body. So is a request sent to a broadcast address: it reaches a group of
 // servers as well, and RFC 7252 section 8 carries multicast requests over
 // IPv4 broadcast too.
 func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
-	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
+	return req.Code() >= codes.GET && req.Code() < 32 && hasQBlock(req) && cm.IsGroup()
 }
 
 // ignoresRequestInAcknowledgement reports whether req is an ACK that carries

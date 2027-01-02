@@ -1146,7 +1146,8 @@ func (cc *Conn) processOSCORERequest(req *pool.Message, datagram []byte, id int3
 	}
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), requestInfo))
 	setMessagePreservingControlMessage(req, plaintext)
-	return false, nil
+	// The Q-Block options of a protected request are seen only now.
+	return isQMulticastRequest(req, req.ControlMessage()), nil
 }
 
 // lostReceivedContext reports whether req, a request with ctx, came to a
