@@ -121,7 +121,10 @@ func (o ConnectionCacheSizeOpt) TCPClientApply(cfg *tcpClient.Config) {
 	cfg.ConnectionCacheSize = o.connectionCacheSize
 }
 
-// WithConnectionCacheSize configure's maximum size of cache of read buffer.
+// WithConnectionCacheSize configures the size of the read buffer a connection
+// keeps between messages. A larger message grows the buffer until it is
+// received; while the start of another message waits in it, up to four times
+// the size is kept.
 func WithConnectionCacheSize(connectionCacheSize uint16) ConnectionCacheSizeOpt {
 	return ConnectionCacheSizeOpt{
 		connectionCacheSize: connectionCacheSize,

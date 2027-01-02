@@ -506,6 +506,8 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 		if !ready {
 			return nil
 		}
+		// Before the message is handled, which may take long.
+		shrinkBufferIfNecessary(buffer, s.connectionCacheSize)
 
 		if err = s.checkFirstMessage(req); err != nil {
 			s.messagePool.ReleaseMessage(req)
@@ -625,11 +627,26 @@ func (s *Session) sendCSM() error {
 	return s.WriteMessage(req)
 }
 
-func shrinkBufferIfNecessary(buffer *bytes.Buffer, maxCap uint16) *bytes.Buffer {
-	if buffer.Len() == 0 && buffer.Cap() > int(maxCap) {
-		buffer = bytes.NewBuffer(make([]byte, 0, maxCap))
+// maxGrownBufferFactor is how many times larger than the connection cache size
+// the buffer may stay while it holds the start of the next message. One read
+// into a buffer that is not empty grows it about three times, so messages that
+// follow one another do not reallocate it on every read.
+const maxGrownBufferFactor = 4
+
+// shrinkBufferIfNecessary replaces the storage of buffer, grown by a large
+// message, once the unread rest fits into maxCap. A peer may always send the
+// start of the next message too, so an empty buffer is not waited for.
+func shrinkBufferIfNecessary(buffer *bytes.Buffer, maxCap uint16) {
+	limit := int(maxCap)
+	if buffer.Len() > limit {
+		return
 	}
-	return buffer
+	if buffer.Len() > 0 {
+		limit *= maxGrownBufferFactor
+	}
+	if buffer.Cap() > limit {
+		*buffer = *bytes.NewBuffer(append(make([]byte, 0, maxCap), buffer.Bytes()...))
+	}
 }
 
 // Run reads and process requests from a connection, until the connection is not closed.
@@ -660,7 +677,6 @@ func (s *Session) Run(cc *Conn) (err error) {
 				return err
 			}
 		}
-		buffer = shrinkBufferIfNecessary(buffer, s.connectionCacheSize)
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
 			if pending != nil {

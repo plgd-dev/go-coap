@@ -10,6 +10,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/tcp/coder"
 	"github.com/stretchr/testify/require"
 )
 
@@ -131,4 +132,71 @@ func TestEmptyMessageIsIgnoredAfterRequestMonitor(t *testing.T) {
 			require.Equal(t, tt.wantNotified, inactivity.notified)
 		})
 	}
+}
+
+// The storage that a large message needed is freed before the message is
+// handled, also when the next message has already started to arrive.
+func TestReadBufferShrinksAfterLargeMessage(t *testing.T) {
+	const cacheSize = 64
+	frame := func(payloadSize int) []byte {
+		req := pool.NewMessage(context.Background())
+		req.SetCode(codes.POST)
+		req.SetBody(bytes.NewReader(make([]byte, payloadSize)))
+		data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		return data
+	}
+	large, small := frame(4096), frame(4)
+	for _, tt := range []struct {
+		name     string
+		complete int
+		partial  []byte
+	}{
+		{name: "nothing follows"},
+		{name: "first byte of the next message", partial: small[:1]},
+		{name: "start of the next large message", partial: large[:cacheSize]},
+		{name: "complete messages", complete: 3},
+		{name: "complete messages and the first byte of the next", complete: 3, partial: small[:1]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			var bodySizes []int
+			monitor := func(_ *Conn, req *pool.Message) (bool, error) {
+				require.Equal(t, cacheSize, buffer.Cap())
+				body, err := req.ReadBody()
+				require.NoError(t, err)
+				bodySizes = append(bodySizes, len(body))
+				return true, nil
+			}
+			s := NewSession(context.Background(), nil, 8192, nil, true, false, nil, monitor, cacheSize, pool.New(0, 0))
+			want := []int{4096}
+			buffer.Write(large)
+			for range tt.complete {
+				buffer.Write(small)
+				want = append(want, 4)
+			}
+			buffer.Write(tt.partial)
+
+			require.NoError(t, s.processBuffer(&buffer, &Conn{session: s}))
+			require.Equal(t, want, bodySizes)
+			require.Equal(t, string(tt.partial), buffer.String())
+			require.Equal(t, cacheSize, buffer.Cap())
+		})
+	}
+}
+
+// Messages split across reads do not reallocate the buffer on every read.
+func TestReadBufferIsKeptBetweenSplitMessages(t *testing.T) {
+	const cacheSize = 2048
+	buffer := bytes.NewBuffer(make([]byte, 0, cacheSize))
+	read := make([]byte, cacheSize)
+	buffer.WriteByte(0)
+	receive := func() {
+		buffer.Write(read)
+		buffer.Next(cacheSize)
+		shrinkBufferIfNecessary(buffer, cacheSize)
+	}
+	receive()
+	require.Zero(t, testing.AllocsPerRun(100, receive))
+	require.LessOrEqual(t, buffer.Cap(), maxGrownBufferFactor*cacheSize)
 }
