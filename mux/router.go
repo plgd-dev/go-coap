@@ -51,6 +51,8 @@ func (f HandlerFunc) ServeCOAP(w ResponseWriter, r *Message) {
 // The request path is matched exactly as message.Options.Path returns it,
 // so empty segments are significant: "/a/" and "/a//b" do not match the
 // patterns "/a" and "/a/b".
+// A request whose variables would contain the path segment "." or ".." is not
+// matched, see RouteParams.
 // Router is also safe for concurrent access from multiple goroutines.
 type Router struct {
 	m              *sync.RWMutex
@@ -158,6 +160,11 @@ func (r *Router) matchLocked(path string) (matchedRoute *Route, matchedPattern s
 			matchedRoute = &r
 			matchedPattern = pattern
 		}
+	}
+	// This is checked only for the selected route: a less specific one must not
+	// serve the request instead.
+	if matchedRoute != nil && matchedRoute.regexMatcher.hasDotSegment(path) {
+		return nil, ""
 	}
 	return matchedRoute, matchedPattern
 }
