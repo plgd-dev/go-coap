@@ -58,11 +58,11 @@ type Server struct {
 
 	connsMutex sync.Mutex
 	conns      map[string]*client.Conn
-	// peerConns lists, per remote endpoint (endpointKeyOn), the open
+	// peerConns lists, per remote endpoint (getEndpointKey), the open
 	// connections in conns, oldest first, so a datagram sent to a wildcard
 	// local address (multicast or broadcast) continues on the peer's connection.
 	peerConns map[string][]peerConn
-	// wildcardLocalKeys holds, per conn keyed by a wildcard local address, the key (connKeyOn) of the
+	// wildcardLocalKeys holds, per conn keyed by a wildcard local address, the localKey of the
 	// concrete local address it took its first unicast datagram for (see adoptLocalAddr).
 	wildcardLocalKeys map[*client.Conn]string
 	// initializing holds the connections whose OnNewConn callback has not
@@ -562,7 +562,7 @@ func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coa
 		return
 	}
 	if isUnprotectableGroupRequest(cm, err) {
-		// It may reach a conn that findPeerConn shares with unicast exchanges
+		// It may reach a conn that findOpenConn shares with unicast exchanges
 		// of the peer, so it does not close that conn; Serve closes one it
 		// created for it.
 		s.cfg.Errors(fmt.Errorf("%v: dropping group packet: %w", cc.RemoteAddr(), err))
@@ -651,7 +651,7 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 // error only when the local address of l cannot be read, which ends Serve.
 // A datagram from a group address is dropped, see broadcastaddrs.Addrs.IsGroup.
 func (s *Server) handleDatagram(l *coapNet.UDPConn, packet incomingDatagram) error {
-	if s.broadcastAddrs.IsGroup(packet.raddr.IP) {
+	if s.broadcastAddrs.IsGroup(packet.raddr.IP) || addressFamiliesDiffer(packet.raddr, packet.cm) {
 		return nil
 	}
 	laddr, err := s.resolvePacketLocalAddr(l, packet.cm)
@@ -682,6 +682,16 @@ func (s *Server) handleDatagram(l *coapNet.UDPConn, packet incomingDatagram) err
 		s.handlePacketError(l, cc, created, packet.cm, err)
 	}
 	return nil
+}
+
+// addressFamiliesDiffer reports whether a datagram received with cm names a
+// source of one address family and a destination of the other. The two
+// addresses of an IP packet are of one family; an IPv6 packet whose source is an
+// IPv4-mapped address (RFC 4291 section 2.5.5.2) would otherwise be taken for
+// one of the IPv4 peer, whose connection would then send from an IPv6 address.
+// It is false when the destination is unknown.
+func addressFamiliesDiffer(raddr *net.UDPAddr, cm *coapNet.ControlMessage) bool {
+	return raddr != nil && cm != nil && len(cm.Dst) > 0 && coapNet.IsIPv6(raddr.IP) != coapNet.IsIPv6(cm.Dst)
 }
 
 // dropGroupConfirmable screens a datagram received with cm before any
@@ -1026,19 +1036,21 @@ func getConnKey(raddr, laddr *net.UDPAddr) string {
 }
 
 // connKeyOn is getConnKey for a datagram that arrived on the interface ifIndex (0 when unknown).
+//
+// The Zone of laddr is not a part of the key: it is that of the listener or of the caller of NewConn,
+// which the control message of a datagram to the same address does not have. The interface replaces it.
 func connKeyOn(raddr, laddr *net.UDPAddr, ifIndex int) string {
 	normalizedLocalAddr := *laddr
+	normalizedLocalAddr.Zone = ""
 	if len(normalizedLocalAddr.IP) > 0 && normalizedLocalAddr.IP.IsMulticast() {
 		// Multicast destination address does not identify a unique server-side source address.
 		// Normalize it to avoid creating one conn key per multicast group.
 		normalizedLocalAddr.IP = nil
-		normalizedLocalAddr.Zone = ""
 	}
 	if len(normalizedLocalAddr.IP) > 0 && normalizedLocalAddr.IP.IsUnspecified() {
 		// Wildcard listener addresses (0.0.0.0 / ::) are placeholders and do not identify
 		// a concrete destination address selected by the kernel for outgoing packets.
 		normalizedLocalAddr.IP = nil
-		normalizedLocalAddr.Zone = ""
 	}
 	if ifIndex > 0 && normalizedLocalAddr.IP.IsLinkLocalUnicast() {
 		// A link-local address of the server is reachable only on its link, which the
@@ -1069,55 +1081,63 @@ func endpointKeyOn(addr *net.UDPAddr, ifIndex int) string {
 	return normalized.String()
 }
 
-func localAddrCanFallbackToWildcard(laddr *net.UDPAddr) bool {
-	if laddr == nil || len(laddr.IP) == 0 {
-		return false
+// linkLocalInterface returns the interface that the Zone of the first link-local address among addrs
+// that has one names, by its name or index, or nil when there is none.
+func linkLocalInterface(addrs ...*net.UDPAddr) (*net.Interface, error) {
+	for _, addr := range addrs {
+		if addr == nil || addr.Zone == "" || !addr.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		iface, err := net.InterfaceByName(addr.Zone)
+		if err == nil {
+			return iface, nil
+		}
+		if ifIndex, errIndex := strconv.Atoi(addr.Zone); errIndex == nil {
+			if iface, err = net.InterfaceByIndex(ifIndex); err == nil {
+				return iface, nil
+			}
+		}
+		return nil, fmt.Errorf("invalid zone of address %v: %w", addr, err)
 	}
-	if laddr.IP.IsMulticast() || laddr.IP.IsUnspecified() {
-		return false
-	}
-	return true
+	return nil, nil //nolint:nilnil // no address names an interface
 }
 
-func toWildcardLocalAddr(laddr *net.UDPAddr) *net.UDPAddr {
-	wildcard := *laddr
-	wildcard.IP = nil
-	wildcard.Zone = ""
-	return &wildcard
+// resolveZones returns the addresses that NewConn got as the lookup of a datagram of the peer has them,
+// and the index of the interface that their zones name, or 0 when there is none: otherwise the datagrams
+// of the peer would miss the conn. Only an IPv6 link-local peer has a zone then, the name of the
+// interface; for the others the index tells it (see connKeyOn). The zone of a group address is kept, as
+// the group is joined on a link.
+func resolveZones(raddr, laddr *net.UDPAddr) (_, _ *net.UDPAddr, ifIndex int, _ error) {
+	iface, err := linkLocalInterface(raddr, laddr)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	zone := ""
+	if iface != nil {
+		ifIndex, zone = iface.Index, iface.Name
+	}
+	peerZone := ""
+	if raddr != nil && raddr.IP.To4() == nil && raddr.IP.IsLinkLocalUnicast() {
+		peerZone = zone
+	}
+	return withZone(raddr, peerZone), withZone(laddr, ""), ifIndex, nil
 }
 
-// findConn returns the conn of a datagram from raddr to laddr that arrived on the interface ifIndex
-// (0 when unknown). An exact local address is matched before a wildcard one, the conn keyed by the
-// interface before one keyed by none (see findConnAt).
-//
-// A conn keyed by a wildcard local address, e.g. one created by NewConn, takes the unicast datagrams of
-// one concrete local address only, the first it gets (see adoptLocalAddr). A datagram that a routable
-// peer sends to a link-local address of the server never falls back to it: it gets a conn of its own,
-// keyed by its interface, so that it neither pins the peer's conn to that interface nor gives it a
-// link-local source.
-//
-// Caller holds connsMutex.
-func (s *Server) findConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
-	if cc := s.findConnAt(raddr, laddr, ifIndex); cc != nil {
-		return cc
+// withZone returns a copy of addr, a unicast address, with zone. Another address is returned as it is.
+func withZone(addr *net.UDPAddr, zone string) *net.UDPAddr {
+	if addr == nil || addr.IP.IsMulticast() {
+		return addr
 	}
-	if !localAddrCanFallbackToWildcard(laddr) || (laddr.IP.IsLinkLocalUnicast() && !raddr.IP.IsLinkLocalUnicast()) {
-		return nil
-	}
-	// NewConn on a wildcard listener is keyed by wildcard local address, but
-	// incoming packets can carry a concrete destination address.
-	cc := s.findConnAt(raddr, toWildcardLocalAddr(laddr), ifIndex)
-	if cc == nil {
-		return nil
-	}
-	return s.adoptLocalAddr(cc, connKeyOn(raddr, laddr, ifIndex), laddr.IP)
+	zoned := *addr
+	zoned.Zone = zone
+	return &zoned
 }
 
-// adoptLocalAddr returns cc, a conn keyed by a wildcard local address, for a unicast datagram to, or a
-// NewConn from, the local address ip keyed by key, when key is the first one cc takes, or nil when cc
-// took another. A conn sends its messages from one local address, the destination of the request they
-// answer (RFC 7252, Section 5.3.2), such as the registration of an observation (RFC 7641, Section 3.2);
-// a request sent to another local address gets a conn of its own instead.
+// adoptLocalAddr records that cc, when it has no local address yet, takes the address ip, whose localKey
+// is local, with a unicast datagram to it or a NewConn from it. A conn sends its messages from one local
+// address, the destination of the request they answer (RFC 7252, Section 5.3.2), such as the registration
+// of an observation (RFC 7641, Section 3.2); a request sent to another local address gets a conn of its own
+// instead. The interface is not a part of this, as NewConn does not know it.
 //
 // The adopted address becomes the source of the conn's messages that carry none, such as a response
 // to a later group request or a request of NewConn, so the peer keeps sending to the address the conn
@@ -1125,83 +1145,115 @@ func (s *Server) findConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
 // its first request from an address the system picks, and if the peer sends to another local address
 // first, the conn adopts that one; a later NewConn with a local address that adopts it changes the
 // source of a conn that already sent from the picked one. Caller holds connsMutex.
-func (s *Server) adoptLocalAddr(cc *client.Conn, key string, ip net.IP) *client.Conn {
-	adopted, ok := s.wildcardLocalKeys[cc]
-	if !ok {
-		s.wildcardLocalKeys[cc] = key
-		if session, isSession := cc.Session().(*Session); isSession {
-			session.setLocalIP(ip)
-		}
-		return cc
+func (s *Server) adoptLocalAddr(cc *client.Conn, local string, ip net.IP) {
+	if _, ok := s.wildcardLocalKeys[cc]; ok {
+		return
 	}
-	if adopted == key {
-		return cc
+	s.wildcardLocalKeys[cc] = local
+	if session, isSession := cc.Session().(*Session); isSession {
+		session.setLocalIP(ip)
 	}
-	return nil
 }
 
-// findConnAt returns the conn keyed by raddr and laddr on the interface ifIndex or, when there is
-// none, the one keyed by no interface, e.g. one created by NewConn, unless that one is pinned to
-// another interface (see pinCompatible). Caller holds connsMutex.
-func (s *Server) findConnAt(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
-	if cc := s.conns[connKeyOn(raddr, laddr, ifIndex)]; cc != nil || ifIndex == 0 {
-		return cc
+// pinLinkLocalConn pins cc, looked up for raddr and laddr on the interface ifIndex, to that interface
+// if one of the addresses is link-local. The lookup does so, not only the processing of the datagram,
+// which may be held until OnNewConn has returned: meanwhile a NewConn that names another interface would
+// take the conn. Caller holds connsMutex.
+func pinLinkLocalConn(cc *client.Conn, raddr, laddr *net.UDPAddr, ifIndex int) {
+	if raddr.IP.IsLinkLocalUnicast() || laddr.IP.IsLinkLocalUnicast() {
+		cc.PinInterface(ifIndex)
 	}
-	if cc := s.conns[connKeyOn(raddr, laddr, 0)]; cc != nil && pinCompatible(cc, ifIndex) {
-		return cc
-	}
-	return nil
 }
 
-// pinCompatible reports whether a datagram that arrived on the interface ifIndex may continue on cc,
-// a conn keyed by no interface: cc is not pinned yet, or pinned to that interface. Once pinned, the
-// conn is the conn of its interface, and the same address on another link gets a conn of its own.
-func pinCompatible(cc *client.Conn, ifIndex int) bool {
-	pinned := cc.ReplyInterface(nil)
-	return ifIndex == 0 || pinned == 0 || pinned == ifIndex
-}
-
-// findOpenConn returns the conn that takes a datagram from raddr to laddr that arrived on the interface
-// ifIndex, if there is one: its own conn, or for a wildcard local address an open conn of the peer on
-// the interface, or one keyed by no interface. Caller holds connsMutex.
+// findOpenConn returns the conn of the peer at raddr for a datagram to, or a NewConn from, the local
+// address laddr on the interface ifIndex (0 when unknown, as in a NewConn without a zone), or nil when a
+// new conn is to be created. This is the only place that decides it:
+//
+//   - The conn that has the local address is used: the one keyed by it, or the one that took it (see
+//     adoptLocalAddr). Otherwise a conn that has none yet takes it. So each conn sends from one address,
+//     and gets the datagrams that the peer sends there.
+//   - A wildcard laddr (see isWildcardLocalAddr) names no address, so any conn of the peer is used. The
+//     datagrams that continue the exchange, e.g. the requests for the next blocks of the response to a
+//     multicast request, carry a concrete address and reach the conn that the peer already has.
+//   - A conn of a link-local exchange belongs to one interface, as the same address on another link is
+//     another peer. It is not used for another interface. One that is not pinned yet, e.g. a conn
+//     that NewConn created, is used for any, and then pinned (see pinLinkLocalConn).
+//   - A routable peer's conn for a link-local address of the server sends from that address on its link.
+//     It is not used for a wildcard laddr, and another conn of such a peer never takes that address.
+//   - Of several conns that fit, one of the interface is preferred, then the oldest one.
+//
+// A closed conn is returned only when it still holds the key that a new one would get, so that the caller
+// replaces it.
+// Caller holds connsMutex.
 func (s *Server) findOpenConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
-	if cc := s.findConn(raddr, laddr, ifIndex); cc != nil {
-		return cc
+	keyed := s.conns[connKeyOn(raddr, laddr, ifIndex)]
+	local := localKey(raddr, laddr)
+	if keyed != nil && local != "" {
+		// No other conn has the address on this interface.
+		return keyed
 	}
-	if ifIndex == 0 {
-		if cc := s.findScopedConn(raddr, laddr); cc != nil {
-			return cc
-		}
-	}
-	endpoint := endpointKeyOn(raddr, ifIndex)
-	if cc := s.findPeerConn(endpoint, laddr, ifIndex, false); cc != nil {
-		return cc
-	}
-	if unzoned := getEndpointKey(raddr); unzoned != endpoint {
-		return s.findPeerConn(unzoned, laddr, ifIndex, true)
-	}
-	return nil
-}
-
-// findScopedConn returns the oldest open conn keyed by an interface that a lookup without one, such as
-// NewConn, finds for raddr and the concrete local address laddr: one of an IPv4 link-local peer, or one
-// keyed by a link-local local address. Its peer's datagrams continue on it, so a second conn keyed by no
-// interface would send requests whose responses never reach it. peerConns lists such a conn under the
-// endpoint without an interface as well. Caller holds connsMutex.
-func (s *Server) findScopedConn(raddr, laddr *net.UDPAddr) *client.Conn {
-	if isWildcardLocalAddr(laddr) {
-		// findPeerConn takes any open conn of the peer.
-		return nil
-	}
+	linkLocal := raddr.IP.IsLinkLocalUnicast() || laddr.IP.IsLinkLocalUnicast()
+	var found *client.Conn
+	best := 0
 	for _, pc := range s.peerConns[getEndpointKey(raddr)] {
-		if pc.ifIndex == 0 || pc.cc.Context().Err() != nil {
+		if linkLocal && !pc.fitsInterface(ifIndex) {
 			continue
 		}
-		if s.conns[connKeyOn(raddr, laddr, pc.ifIndex)] == pc.cc {
-			return pc.cc
+		rank, ok := s.peerConnRank(pc, raddr, laddr, ifIndex, local)
+		if ok && (found == nil || rank < best) {
+			found, best = pc.cc, rank
 		}
 	}
-	return nil
+	if found == nil {
+		return keyed
+	}
+	if local != "" {
+		s.adoptLocalAddr(found, local, laddr.IP)
+	}
+	return found
+}
+
+// peerConnRank reports whether the conn pc of raddr is open and may be used for laddr, whose localKey is
+// local, and how well it fits with the interface ifIndex, 0 before 3 (see findOpenConn). Caller holds
+// connsMutex.
+func (s *Server) peerConnRank(pc peerConn, raddr, laddr *net.UDPAddr, ifIndex int, local string) (rank int, ok bool) {
+	if pc.cc.Context().Err() != nil {
+		return 0, false
+	}
+	rank, ok = s.localAddrRank(pc, raddr, laddr, local)
+	if ok && ifIndex != 0 && pc.interfaceIndex() != ifIndex {
+		rank++
+	}
+	return rank, ok
+}
+
+// localAddrRank reports whether the conn pc of raddr may be used for laddr, whose localKey is local, and
+// how well it fits, 0 before 2 (see findOpenConn). Caller holds connsMutex.
+func (s *Server) localAddrRank(pc peerConn, raddr, laddr *net.UDPAddr, local string) (rank int, ok bool) {
+	if local == "" {
+		return 0, !pc.linkLocalOnly
+	}
+	has := pc.local
+	if has == "" {
+		has = s.wildcardLocalKeys[pc.cc]
+	}
+	switch has {
+	case local:
+		return 0, true
+	case "":
+		return 2, raddr.IP.IsLinkLocalUnicast() || !laddr.IP.IsLinkLocalUnicast()
+	default:
+		return 0, false
+	}
+}
+
+// localKey returns the key that tells the concrete local address laddr from others of the conns of
+// raddr, whatever the interface, or "" for a wildcard one.
+func localKey(raddr, laddr *net.UDPAddr) string {
+	if isWildcardLocalAddr(laddr) {
+		return ""
+	}
+	return getConnKey(raddr, laddr)
 }
 
 // peerConn is a conn of a remote endpoint with the index of the interface its first datagram arrived on
@@ -1209,9 +1261,27 @@ func (s *Server) findScopedConn(raddr, laddr *net.UDPAddr) *client.Conn {
 type peerConn struct {
 	cc      *client.Conn
 	ifIndex int
+	// local is the localKey of the local address that the conn is keyed by, empty for a wildcard one.
+	local string
 	// linkLocalOnly marks a conn of a routable peer keyed by a link-local local address: it sends from
 	// that address, so it never takes the peer's datagrams sent to a wildcard local address.
 	linkLocalOnly bool
+}
+
+// interfaceIndex returns the interface that the conn is pinned to, or else the one its first datagram
+// arrived on, or 0.
+func (pc peerConn) interfaceIndex() int {
+	if pinned := pc.cc.ReplyInterface(nil); pinned != 0 {
+		return pinned
+	}
+	return pc.ifIndex
+}
+
+// fitsInterface reports whether the conn, one of a link-local exchange, may be used for the interface
+// ifIndex.
+func (pc peerConn) fitsInterface(ifIndex int) bool {
+	index := pc.interfaceIndex()
+	return ifIndex == 0 || index == 0 || index == ifIndex
 }
 
 // isWildcardLocalAddr reports whether laddr names no concrete local address: an unspecified address
@@ -1219,40 +1289,6 @@ type peerConn struct {
 // (resolvePacketLocalAddr maps both to the listener's address). getConn always passes a non-nil laddr.
 func isWildcardLocalAddr(laddr *net.UDPAddr) bool {
 	return laddr != nil && (len(laddr.IP) == 0 || laddr.IP.IsUnspecified() || laddr.IP.IsMulticast())
-}
-
-// findPeerConn returns an open conn of the remote endpoint when the local address is a wildcard
-// (a datagram sent to a multicast group or broadcast address, NewConn without a local address).
-// The datagrams that continue the exchange, e.g. the requests for the next blocks of the response to
-// a multicast request, carry the concrete destination address and are matched to the conn the peer
-// already has, so the exchange must start on that conn instead of on a second one.
-//
-// A conn whose datagrams arrived on the interface ifIndex is preferred, since its local address is the
-// one the peer reaches on that interface; otherwise the oldest open conn is returned. Overlapping
-// subnets, where the same peer endpoint is reachable on two interfaces, are the only case where
-// the preference matters.
-//
-// When unzoned is set, endpoint is the key of an IPv4 link-local peer that names no interface, and a
-// conn pinned to another interface than ifIndex is skipped (see pinCompatible).
-//
-// Caller holds connsMutex.
-func (s *Server) findPeerConn(endpoint string, laddr *net.UDPAddr, ifIndex int, unzoned bool) *client.Conn {
-	if !isWildcardLocalAddr(laddr) {
-		return nil
-	}
-	var oldest *client.Conn
-	for _, pc := range s.peerConns[endpoint] {
-		if pc.linkLocalOnly || pc.cc.Context().Err() != nil || (unzoned && !pinCompatible(pc.cc, ifIndex)) {
-			continue
-		}
-		if ifIndex == 0 || pc.ifIndex == ifIndex {
-			return pc.cc
-		}
-		if oldest == nil {
-			oldest = pc.cc
-		}
-	}
-	return oldest
 }
 
 // removePeerConn forgets cc in peerConns. Caller holds connsMutex.
@@ -1411,6 +1447,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		} else {
 			s.pinConnLocked(cc)
 		}
+		pinLinkLocalConn(cc, raddr, laddr, ifIndex)
 		return cc, false, nil
 	}
 	if !lookup.create {
@@ -1436,7 +1473,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		maxMessageSize: s.cfg.MaxMessageSize, mtu: s.cfg.MTU,
 		writeTimeout: s.cfg.WriteTimeout, errorHandlers: []client.ErrorFunc{s.cfg.Errors},
 	})
-	if localAddrCanFallbackToWildcard(laddr) {
+	if !isWildcardLocalAddr(laddr) {
 		// The peer's datagrams are matched to this conn by the local address they are sent to, and the peer
 		// sends them to the address our messages come from. So a message without a source address, e.g. the
 		// response to a multicast request, must leave from the address this conn is keyed by.
@@ -1454,24 +1491,23 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
+	pinLinkLocalConn(cc, raddr, laddr, ifIndex)
 	closer := &connCloser{s: s, key: key, endpoint: endpoint, cc: cc, session: session, closeDone: make(chan struct{})}
 	cc.SetContextValue(closeKey, closer.close)
 	// Connections closed elsewhere (inactivity, Conn.Close, a canceled server)
 	// start their server-side close as soon as they are canceled instead of at
 	// the next periodic run, so they are counted against maxClosingConns.
 	context.AfterFunc(cc.Context(), func() { closer.close() })
-	cc.AddOnClose(func() { s.onConnClose(key, endpoint, midEndpoint, tracked, cc) })
+	cc.AddOnClose(func() { s.onConnClose(key, midEndpoint, tracked, cc) })
 	s.conns[key] = cc
 	// Published only together with its init state, so every lookup that finds
 	// the conn also finds that it is initializing.
 	s.initializing[cc] = &connInit{done: make(chan struct{})}
 	s.initializingCount.Add(1)
-	pc := peerConn{cc: cc, ifIndex: ifIndex, linkLocalOnly: laddr.IP.IsLinkLocalUnicast() && !raddr.IP.IsLinkLocalUnicast()}
-	s.peerConns[endpoint] = append(s.peerConns[endpoint], pc)
-	if midEndpoint != endpoint {
-		// Listed under the endpoint without an interface too, for findScopedConn and findPeerConn.
-		s.peerConns[midEndpoint] = append(s.peerConns[midEndpoint], pc)
-	}
+	s.peerConns[midEndpoint] = append(s.peerConns[midEndpoint], peerConn{
+		cc: cc, ifIndex: ifIndex, local: localKey(raddr, laddr),
+		linkLocalOnly: laddr.IP.IsLinkLocalUnicast() && !raddr.IP.IsLinkLocalUnicast(),
+	})
 	s.openPeers[endpoint]++
 	s.openHosts[connlimit.HostOf(endpoint)]++
 	if lookup.received {
@@ -1613,8 +1649,6 @@ func (c *connCloser) startLocked() bool {
 	if s.conns[c.key] == c.cc {
 		delete(s.conns, c.key)
 	}
-	s.removePeerConn(c.endpoint, c.cc)
-	// A conn keyed by an interface is listed under the endpoint without one as well.
 	s.removePeerConn(getEndpointKey(c.session.raddr), c.cc)
 	if e, ok := s.evictionElems[c.cc]; ok {
 		s.evictionOrder.Remove(e)
@@ -1817,7 +1851,7 @@ func decrementPeer(counts map[string]int, peer string) {
 	}
 }
 
-func (s *Server) onConnClose(key, endpoint, midEndpoint string, tracked bool, cc *client.Conn) {
+func (s *Server) onConnClose(key, midEndpoint string, tracked bool, cc *client.Conn) {
 	s.connsMutex.Lock()
 	var releaseErr error
 	if tracked {
@@ -1826,10 +1860,7 @@ func (s *Server) onConnClose(key, endpoint, midEndpoint string, tracked bool, cc
 	if cc == s.conns[key] {
 		delete(s.conns, key)
 	}
-	s.removePeerConn(endpoint, cc)
-	if midEndpoint != endpoint {
-		s.removePeerConn(midEndpoint, cc)
-	}
+	s.removePeerConn(midEndpoint, cc)
 	delete(s.wildcardLocalKeys, cc)
 	s.connsMutex.Unlock()
 	if releaseErr != nil {
@@ -1883,11 +1914,11 @@ func (s *Server) getConnOn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr, ifInde
 			closeFn()
 		}
 		if firstTime {
-			if isWildcardLocalAddr(laddr) {
-				// A wildcard local address is matched to any open conn of the peer, and more of them
+			if isWildcardLocalAddr(laddr) || raddr.IP.IsLinkLocalUnicast() || (ifIndex == 0 && laddr.IP.IsLinkLocalUnicast()) {
+				// More than one conn of the peer may fit such a lookup (see findOpenConn), and more of them
 				// can have expired: close them all so that the retry doesn't pick another expired one.
-				// A concrete local address is matched only to its own conn, which is closed above.
-				s.closeInactivePeerConns(endpointKeyOn(raddr, ifIndex))
+				// Any other lookup finds only the conn that has the local address, which is closed above.
+				s.closeInactivePeerConns(raddr)
 			}
 			return s.getConnOn(l, raddr, laddr, ifIndex, lookup, false)
 		}
@@ -2219,11 +2250,11 @@ func (s *Server) waitForInit(cc *client.Conn) error {
 	}
 }
 
-// closeInactivePeerConns closes the conns of the peer at endpoint whose
-// inactivity monitor has expired.
-func (s *Server) closeInactivePeerConns(endpoint string) {
+// closeInactivePeerConns closes the conns of the peer at raddr whose inactivity
+// monitor has expired.
+func (s *Server) closeInactivePeerConns(raddr *net.UDPAddr) {
 	s.connsMutex.Lock()
-	conns := slices.Clone(s.peerConns[endpoint])
+	conns := slices.Clone(s.peerConns[getEndpointKey(raddr)])
 	s.connsMutex.Unlock()
 	now := time.Now().Add(10 * time.Millisecond)
 	for _, pc := range conns {
@@ -2277,6 +2308,13 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 // address is a wildcard and the peer already has an open conn, e.g. one
 // created by a datagram it sent to a concrete address, NewConn returns that
 // conn instead of creating a second one.
+//
+// The Zone of a link-local addr, or else of a link-local laddr, names the
+// interface, by its name or index, that the link is on. NewConn then uses only a
+// conn of that interface, and returns an error if the host has no such interface.
+// The Zone of any other unicast address is ignored. For an IPv4 addr the Zone is
+// optional: without it, the first datagram from the address of the peer chooses
+// the interface. Set it on a host with more than one link.
 func (s *Server) NewConn(addr *net.UDPAddr, laddr ...*net.UDPAddr) (*client.Conn, error) {
 	if len(laddr) > 1 {
 		return nil, fmt.Errorf("invalid number of local addresses: %d", len(laddr))
@@ -2291,10 +2329,14 @@ func (s *Server) NewConn(addr *net.UDPAddr, laddr ...*net.UDPAddr) (*client.Conn
 		// server is not started/stopped
 		return nil, errors.New("server is not running")
 	}
+	addr, localAddr, ifIndex, err := resolveZones(addr, localAddr)
+	if err != nil {
+		return nil, err
+	}
 	// NewConn receives nothing from the peer, so it keeps an existing
 	// connection from being evicted only for a short grace period, in which
 	// the caller is expected to start an exchange on it.
-	cc, _, err := s.getConnOn(l, addr, localAddr, 0, connLookup{create: true}, true)
+	cc, _, err := s.getConnOn(l, addr, localAddr, ifIndex, connLookup{create: true}, true)
 	if err != nil {
 		return nil, err
 	}

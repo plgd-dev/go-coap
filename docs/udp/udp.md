@@ -155,8 +155,9 @@ server := udp.NewServer(options.WithMaxConnectionsPerHost(16))
 A host is an IP address, whatever ports it uses. A link-local address is unique
 only on its own link, so it is counted per interface: an IPv6 one by its zone, an
 IPv4 one by the interface its datagrams arrive on. Where that interface is
-unknown, an IPv4 one is counted by the address alone: in `Server.NewConn`, and
-on a listener that receives no control messages, as on Windows.
+unknown, an IPv4 one is counted by the address alone: in `Server.NewConn`
+without a `Zone`, and on a listener that receives no control messages, as on
+Windows.
 
 While a host is at its limit, its datagrams that would need a new connection are
 dropped, and `Server.NewConn` returns `ErrMaxConnectionsPerHostReached` instead
@@ -495,6 +496,11 @@ subnets, is therefore reached through the interface the routing table selects,
 not the one its datagrams arrived on. Configure the routes, or the source-based
 routing rules, so that they lead to the peer.
 
+A datagram whose source and destination addresses are of different families, such
+as an IPv6 packet with an IPv4-mapped source, is dropped. A listener that receives
+no control messages, as on Windows, does not know the destination and cannot
+check this.
+
 ### Source address of later messages
 
 A connection sends its later messages, such as Observe notifications, from one
@@ -540,12 +546,27 @@ A datagram a routable peer sends to a link-local address never continues on the
 peer's other connections, and the connection it gets takes none of the peer's
 group datagrams.
 
-`Server.NewConn` names no interface. When the peer already has a connection on
-an interface for the requested local address, NewConn returns it, the oldest
-one if there are several, so that the responses to its requests reach the
-connection that sent them. Otherwise the connection it creates knows no
-interface: it takes the peer's datagrams until the first of them pins it, and
-then only those of that interface.
+For `Server.NewConn`, set the `Zone` of an IPv4 link-local address to the name or
+the index of the interface, as for an IPv6 one, whenever the host has more than
+one link:
+
+```go
+cc, err := server.NewConn(&net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683, Zone: "eth1"})
+```
+
+The connection is then pinned to that interface from the start, and datagrams
+with the address of the peer that arrive on another one do not reach it. NewConn
+returns an error if the host has no such interface. The `Zone` of a
+link-local local address is used when that of the peer is not set. The `Zone` of
+any other unicast address is ignored.
+
+Without a `Zone`, `Server.NewConn` names no interface. When the peer already has
+a connection on an interface for the requested local address, NewConn returns
+it, the oldest one if there are several, so that the responses to its requests
+reach the connection that sent them. A connection that has not taken a local
+address yet counts too, and then takes the requested one. Otherwise the
+connection it creates knows no interface: it takes the peer's datagrams until
+the first of them pins it, and then only those of that interface.
 
 Pinning the interface keeps these messages on the link but does not choose the
 next hop: when a routable peer is not on the link, the system may still send
