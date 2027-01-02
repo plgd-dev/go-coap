@@ -368,16 +368,19 @@ func (b *Engine[C]) q1TransferLocked(r *pool.Message, key string, p q1Parameters
 		}
 		return b.newQ1TransferLocked(r, key, p)
 	}
-	if !q1BodyMatches(r, transfer, p) {
+	if !q1BodyMatches(transfer, p) {
 		return nil, ErrInvalidOptionBlock1
 	}
 	return transfer, nil
 }
 
-// q1BodyMatches reports whether r, with parameters p, is a payload of the
-// body that transfer receives.
-func q1BodyMatches(r *pool.Message, transfer *q1ReceiveTransfer, p q1Parameters) bool {
-	return transfer.bodySize == int64(p.bodySize) && transfer.szx == p.szx && transfer.mode == r.Type()
+// q1BodyMatches reports whether a payload with parameters p belongs to the
+// body that transfer receives. The message type is not compared, as OSCORE does
+// not protect it: a payload whose type changed on the way must not get a
+// protected error for a body that is, or can still be, delivered. The transfer
+// keeps the type of its first payload.
+func q1BodyMatches(transfer *q1ReceiveTransfer, p q1Parameters) bool {
+	return transfer.bodySize == int64(p.bodySize) && transfer.szx == p.szx
 }
 
 func (b *Engine[C]) newQ1TransferLocked(r *pool.Message, key string, p q1Parameters) (*q1ReceiveTransfer, error) {
@@ -405,8 +408,8 @@ func (b *Engine[C]) newQ1TransferLocked(r *pool.Message, key string, p q1Paramet
 // removeExpiredQ1TransferLocked forgets transfer at key if it expired before
 // now, and reports whether it did. An expired transfer that still owes its
 // report (owesQ1ReportLocked) is kept instead when r, with parameters p, is a
-// payload of its body, so such a payload, maybe the one the report would ask
-// for, joins the stored payloads whether it comes before or after an
+// NON payload of its body, so such a payload, maybe the one the report would
+// ask for, joins the stored payloads whether it comes before or after an
 // expiration pass or the report job keeps the transfer. The transfer is kept
 // once, by a payload, a pass or the job: this uses up its owed report
 // (owedArmed). The report is not made due at once, as the payload is
@@ -420,7 +423,7 @@ func (b *Engine[C]) removeExpiredQ1TransferLocked(r *pool.Message, key string, t
 	if transfer == nil || transfer.expires.After(now) {
 		return false
 	}
-	if b.owesQ1ReportLocked(transfer) && q1BodyMatches(r, transfer, p) {
+	if b.owesQ1ReportLocked(transfer) && q1BodyMatches(transfer, p) && transfer.mode == r.Type() {
 		// The payload's arrival is the progress the report is timed from.
 		// It is recorded before q1ReceiveMu is released for reading the
 		// payload, so an expiration pass meanwhile, which now finds the

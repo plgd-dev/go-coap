@@ -1892,6 +1892,40 @@ func TestQBlock1ExpiredOwingBodyIsReplacedByAnotherType(t *testing.T) {
 	require.Equal(t, message.Confirmable, f.transfer().mode)
 }
 
+// OSCORE does not protect the message type, so a payload of the other type gets
+// no error, which the client would take for the final response, whether its body
+// is still received or was delivered.
+func TestQBlock1PayloadOfTheOtherTypeIsNotRefused(t *testing.T) {
+	for _, types := range [][2]message.Type{
+		{message.NonConfirmable, message.Confirmable},
+		{message.Confirmable, message.NonConfirmable},
+	} {
+		typ, other := types[0], types[1]
+		t.Run(typ.String()+"/receiving", func(t *testing.T) {
+			f := newQ1ScheduleFixture(t, nil)
+			f.requireNoResponse(f.sendType(typ, 0, true, 48))
+			f.requireNoResponse(f.sendType(other, 1, true, 48))
+			require.Equal(t, typ, f.transfer().mode)
+			require.Equal(t, codes.Changed, f.sendType(other, 2, false, 48).Code())
+			require.Equal(t, codes.Changed, f.sendType(typ, 2, false, 48).Code())
+			require.Len(t, f.delivered, 1)
+		})
+		t.Run(typ.String()+"/delivered", func(t *testing.T) {
+			f := newQ1ScheduleFixture(t, nil)
+			require.Equal(t, codes.Changed, f.sendType(typ, 0, false, 16).Code())
+			require.Equal(t, codes.Changed, f.sendType(other, 0, false, 16).Code())
+			require.Len(t, f.delivered, 1)
+		})
+	}
+	// An ended body still answers with the error that ended it.
+	t.Run("ended", func(t *testing.T) {
+		f := newQ1ScheduleFixture(t, ErrQBlockTooLarge)
+		require.Equal(t, codes.RequestEntityTooLarge, f.send(0, true, 32).Code())
+		require.Equal(t, codes.RequestEntityTooLarge, f.sendType(message.Confirmable, 1, false, 32).Code())
+		require.Empty(t, f.delivered)
+	})
+}
+
 // A copy of a stored payload that keeps an expired body owing its report
 // does not make that report due at once either: it stays due
 // NonReceiveTimeout after the last payload stored.

@@ -2964,6 +2964,10 @@ func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (acc
 	if !processed {
 		return nil, nil, false
 	}
+	if isQMulticastRequest(rm, m.ControlMessage()) {
+		// The Q-Block2 option of a reassembled request is known only now.
+		return nil, nil, false
+	}
 	m.SetContext(rm.Context())
 	receivedcontext.Update(rm)
 	request := handlerRequestOf(rm)
@@ -4722,6 +4726,11 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
+	if isQMulticastRequest(req, cm) {
+		// The Q-Block2 option of a protected request is known only now.
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	// The monitor runs before the unrecognized critical option check, so its
 	// drop or error verdict also applies to a request that would get a 4.02
 	// Bad Option (CON) or be dropped silently (NON). A message that ends
@@ -4976,9 +4985,11 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	if cc.oscoreProcessor == nil {
 		return false
 	}
-	if req.Code() == codes.Empty && (req.Type() == message.Acknowledgement || req.Type() == message.Reset) {
-		// An Empty ACK or RST is never protected. One with code 0.00 that is
-		// not Empty has already been ignored in process.
+	if req.Code() == codes.Empty {
+		// An Empty message (ACK, RST or ping) is never protected, and its
+		// empty token is not that of a request sent without a token. One with
+		// code 0.00 that is not Empty has already been ignored or rejected in
+		// process.
 		return false
 	}
 	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
@@ -5315,13 +5326,15 @@ func (cc *Conn) recordOSCOREReset(id int32, arrival uint64, rejected bool) {
 	}
 }
 
-// isQMulticastRequest reports a request with Q-Block2 sent to a group, which
-// RFC 9177 section 4.8 requires to ignore for a multicast group. A request
-// sent to a broadcast address is treated the same: it reaches a group of
+// isQMulticastRequest reports a request with a Q-Block option sent to a group.
+// RFC 9177 section 4.8 requires to ignore one with Q-Block2 that is sent to a
+// multicast group. One with Q-Block1 is treated the same: it tells that the
+// client supports Q-Block, so every member could answer it with a Q-Block2
+// body. So is a request sent to a broadcast address: it reaches a group of
 // servers as well, and RFC 7252 section 8 carries multicast requests over
 // IPv4 broadcast too.
 func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
-	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
+	return req.Code() >= codes.GET && req.Code() < 32 && hasQBlock(req) && cm.IsGroup()
 }
 
 // ignoresRequestInAcknowledgement reports whether req is an ACK that carries
@@ -5330,7 +5343,7 @@ func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
 // go-coap v3.9.1 and older send in an ACK processed as a request; it must also
 // acknowledge a pending Block2 block (see claimLegacyACKBlock2Continuation).
 func (cc *Conn) ignoresRequestInAcknowledgement(req *pool.Message) bool {
-	if !isRequestInAcknowledgement(req) {
+	if !isRequestInAcknowledgement(req) && !cc.isOSCORERequestInAcknowledgement(req) {
 		return false
 	}
 	if cc.legacyACKBlock2Continuation {
@@ -5355,6 +5368,15 @@ func (cc *Conn) ignoresRequestInAcknowledgement(req *pool.Message) bool {
 // isRequestInAcknowledgement reports an ACK that carries a request.
 func isRequestInAcknowledgement(req *pool.Message) bool {
 	return req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code())
+}
+
+// isOSCORERequestInAcknowledgement reports an ACK that would be unprotected as a
+// request. OSCORE does not protect the outer code, so it may be a response code:
+// the OSCORE option tells that it is a request (see isOSCORERequestMessage). It
+// is never a legacy Block2 continuation, which has no OSCORE option.
+func (cc *Conn) isOSCORERequestInAcknowledgement(req *pool.Message) bool {
+	return req.Type() == message.Acknowledgement && cc.oscoreProcessor != nil &&
+		req.HasOption(message.OSCORE) && cc.isOSCORERequestMessage(req)
 }
 
 // isLegacyACKBlock2Continuation reports whether req, an Acknowledgement that

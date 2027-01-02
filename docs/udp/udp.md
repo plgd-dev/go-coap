@@ -782,7 +782,9 @@ use DTLS or OSCORE against it.
 
 The option does not help OSCORE peers: their Block2 option is protected inside
 the message (RFC 8613 §4.1.3.4), so the Acknowledgement has no outer Block2
-option.
+option. An endpoint with an OSCORE processor always ignores an Acknowledgement
+that carries a protected request, whatever its outer code, as OSCORE does not
+protect that code.
 
 With the option off, an ignored Acknowledgement that carries a request with a
 Block2 option is reported through the connection's debug log, if one is

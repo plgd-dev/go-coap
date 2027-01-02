@@ -1240,6 +1240,79 @@ func TestQBlockMulticastRequestsAreIgnored(t *testing.T) {
 	require.NoError(t, cc.Process(&coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187)}, wire))
 }
 
+// A Q-Block request sent to a group must not reach the handler, whichever
+// Q-Block option it has and whether that one is protected or not.
+func TestQBlockGroupRequestReachesNoHandler(t *testing.T) {
+	qBlock1 := message.Options{
+		{ID: message.QBlock1, Value: []byte{0x06}}, {ID: message.Size1}, {ID: message.RequestTag},
+	}
+	qBlock2 := message.Options{{ID: message.QBlock2, Value: []byte{0x0e}}}
+	for _, test := range []struct {
+		name       string
+		options    message.Options
+		protected  bool
+		outerBlock message.OptionID
+	}{
+		{name: "Q-Block1", options: qBlock1},
+		{name: "Q-Block2", options: qBlock2},
+		{name: "inner Q-Block1", options: qBlock1, protected: true},
+		{name: "inner Q-Block2", options: qBlock2, protected: true},
+		{name: "inner Q-Block1, outer Block1", options: qBlock1, protected: true, outerBlock: message.Block1},
+		{name: "inner Q-Block2, outer Block2", options: qBlock2, protected: true, outerBlock: message.Block2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			peer, secured, session := newOSCOREControlMessageTestConn(t)
+			type request struct {
+				token   string
+				written int
+			}
+			handled := make(chan request, 2)
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.QBlockwiseMode = blockwise.QBlockwiseAuto
+			cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				handled <- request{token: string(r.Token()), written: session.writtenCount()}
+			}
+			if test.protected {
+				cfg.OSCORE = secured.oscoreProcessor
+				cfg.OSCOREOuterBlockwise = test.outerBlock != 0
+			}
+			cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+				return blockwise.New(cc, time.Minute, func(error) {}, nil)
+			}))
+			t.Cleanup(func() { _ = cc.Close() })
+
+			send := func(dst net.IP, mid int32, token string) {
+				req := message.Message{
+					Code: codes.FETCH, Type: message.NonConfirmable, MessageID: mid, Token: []byte(token), Options: test.options,
+				}
+				if test.protected {
+					var err error
+					req, _, err = peer.ProtectRequest(req)
+					require.NoError(t, err)
+				}
+				msg := pool.NewMessage(context.Background())
+				msg.SetMessage(req)
+				if test.outerBlock != 0 {
+					msg.SetOptionUint32(test.outerBlock, 0x06)
+				}
+				datagram, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+				require.NoError(t, cc.Process(&coapNet.ControlMessage{Dst: dst}, datagram))
+			}
+			send(net.IPv4(224, 0, 1, 187), 1, "group")
+			send(net.IPv4(10, 0, 0, 2).To4(), 2, "unicast")
+			select {
+			case got := <-handled:
+				// Requests are handled in the order of their arrival.
+				require.Equal(t, request{token: "unicast"}, got, "the group request gets no answer")
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "the unicast request did not reach the handler")
+			}
+		})
+	}
+}
+
 func TestQBlockObservationHijackedNotificationIsNotReleased(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
