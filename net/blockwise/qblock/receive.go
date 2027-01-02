@@ -173,7 +173,8 @@ func (c q1ReportContext) context() context.Context {
 // authenticated r, so a request protected under another identity, or not
 // protected at all, cannot continue or resume that transfer. An identity that
 // the raw OSCORE option of r only claims, as OSCORE has not verified r yet,
-// differs from the verified one.
+// differs from the verified one. The identity is hashed, so that the size of a
+// key does not depend on the OSCORE options that the peer sent.
 func withOSCOREIdentity(r *pool.Message, key string) string {
 	info, ok := oscore.RequestInfoFromContext(r.Context())
 	if ok && info.Protected {
@@ -196,7 +197,7 @@ func withOSCOREIdentity(r *pool.Message, key string) string {
 }
 
 func appendOSCOREIdentity(key string, verified, senderIDSet bool, senderID, idContext []byte, idContextSet bool) string {
-	h := &bytes.Buffer{}
+	h := sha256.New()
 	blocks.WriteExchangeKeyPart(h, []byte(key))
 	// 2 is the kind of appendRawOSCOREIdentity.
 	kind := byte(1)
@@ -216,11 +217,11 @@ func appendOSCOREIdentity(key string, verified, senderIDSet bool, senderID, idCo
 		_, _ = h.Write([]byte{0})
 	}
 	blocks.WriteExchangeKeyPart(h, idContext)
-	return h.String()
+	return string(h.Sum(nil))
 }
 
 func appendRawOSCOREIdentity(key string, options message.Options) string {
-	h := &bytes.Buffer{}
+	h := sha256.New()
 	blocks.WriteExchangeKeyPart(h, []byte(key))
 	_, _ = h.Write([]byte{2})
 	count := 0
@@ -237,7 +238,7 @@ func appendRawOSCOREIdentity(key string, options message.Options) string {
 			blocks.WriteExchangeKeyPart(h, option.Value)
 		}
 	}
-	return h.String()
+	return string(h.Sum(nil))
 }
 
 func qTransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte, response bool) string {
@@ -269,8 +270,8 @@ func qTransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte, response boo
 		_, _ = h.Write(option.Value)
 	}
 	blocks.WriteExchangeKeyPart(h, tag)
-	// SHA-256 provides a fixed-length base key; withOSCOREIdentity length-prefixes
-	// it before appending identity markers and length-prefixed identity fields.
+	// SHA-256 provides a fixed-length base key; withOSCOREIdentity hashes it with
+	// the identity markers and the length-prefixed identity fields.
 	return withOSCOREIdentity(r, string(h.Sum(nil)))
 }
 
