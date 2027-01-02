@@ -94,6 +94,7 @@ func TestQBlockScheduledSetsPreserveContext(t *testing.T) {
 func TestQBlockDeregistrationReceiveStopsAtDeadlineWhileLateNotificationsQueue(t *testing.T) {
 	request := pool.NewMessage(context.Background())
 	request.SetToken([]byte("observe"))
+	request.SetCode(codes.GET)
 	request.SetObserve(1)
 	receives := 0
 	released := 0
@@ -122,6 +123,7 @@ func TestQBlockDeregistrationReceiveStopsWhenRequestIsCanceled(t *testing.T) {
 	defer cancel()
 	request := pool.NewMessage(ctx)
 	request.SetToken([]byte("observe"))
+	request.SetCode(codes.GET)
 	request.SetObserve(1)
 	receives := 0
 	exchange := &contextExchange{receive: func(context.Context) *pool.Message {
@@ -144,6 +146,7 @@ func TestQBlockDeregistrationReceiveStopsWhenRequestIsCanceled(t *testing.T) {
 func TestQBlockResponseOfClosedExchangeIsAnError(t *testing.T) {
 	request := pool.NewMessage(context.Background())
 	request.SetToken(message.Token("observe"))
+	request.SetCode(codes.GET)
 	request.SetObserve(1)
 	exchange := &contextExchange{receive: func(context.Context) *pool.Message { return nil }}
 	response, err := receiveQBlockResponse(request.Context(), exchange, time.Now().Add(time.Minute))

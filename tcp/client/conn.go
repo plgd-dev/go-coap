@@ -1586,15 +1586,23 @@ func (cc *Conn) hasContextOfProtectedRequest(resp *pool.Message) bool {
 
 // rememberingHandledRequests returns handler, that of the configuration, wrapped
 // so that a request is known to be handled once the application gets it (see
-// rememberHandledRequest). Block-wise passes only whole requests to it, and may
-// answer one without it.
+// rememberHandledRequest), and how the application answered it. Block-wise
+// passes only whole requests to it, and may answer one without it.
 func (cc *Conn) rememberingHandledRequests(handler HandlerFunc) HandlerFunc {
 	if handler == nil || cc.oscoreProcessor == nil {
 		return handler
 	}
 	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		cc.rememberHandledRequest(r)
+		// The handler may take over r.
+		var handled *observationidentity.Handled
+		if ctx := r.Context(); ctx != nil {
+			if binding, ok := ctx.Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext); ok {
+				handled = binding.handled
+			}
+		}
 		handler(w, r)
+		handled.SetAnswer(deregistration.AnswerCode(w))
 	}
 }
 
@@ -3069,7 +3077,9 @@ func (cc *Conn) protectTCPResponseForRequest(
 	observeErr error,
 ) error {
 	cc.limitObservations(response, binding)
-	deregistered := observeErr == nil && observeValue == 1 && response.Code() < codes.BadRequest
+	answer := binding.handled.AnswerOr(response.Code())
+	deregistered := observeErr == nil && observeValue == 1 && answer < codes.BadRequest
+	refused := observeErr == nil && observeValue == 1 && deregistration.IsRefusal(answer)
 	if err := protectTCPResponse(response, binding); err != nil {
 		return err
 	}
@@ -3079,6 +3089,9 @@ func (cc *Conn) protectTCPResponseForRequest(
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if !cc.handlerResponseOwnsTokenLocked(token, binding) {
+		return nil
+	}
+	if refused && cc.observationGoesOnLocked(token) {
 		return nil
 	}
 	cc.updateTCPOSCOREObservationLocked(response, binding, token, observeValue, observeErr)
@@ -3143,6 +3156,17 @@ func (cc *Conn) updateTCPOSCOREObservationLocked(
 		cc.registerObservationLocked(token, binding)
 		cc.protectedTokensLocked().Remove(token)
 	}
+}
+
+// observationGoesOnLocked reports whether the token of key is observed, once its
+// deregistration was refused. That request is then answered without ending the
+// observation, and leaves no record. oscoreMu must be held.
+func (cc *Conn) observationGoesOnLocked(key string) bool {
+	_, observed := cc.oscoreObservations[key]
+	if observed {
+		cc.protectedTokensLocked().Remove(key)
+	}
+	return observed
 }
 
 // protectedTokensLocked returns the tokens of protected requests that the
@@ -3482,6 +3506,7 @@ func (cc *Conn) commitSeparateResponse(resp *pool.Message, protected message.Mes
 		return nil, err
 	}
 	deregistered := pending.observeErr == nil && pending.observeValue == 1 && resp.Code() < codes.BadRequest
+	refused := pending.observeErr == nil && pending.observeValue == 1 && deregistration.IsRefusal(resp.Code())
 	resp.SetMessage(protected)
 	if !commit {
 		return notSent, nil
@@ -3494,6 +3519,9 @@ func (cc *Conn) commitSeparateResponse(resp *pool.Message, protected message.Mes
 	// may be sent again, unless the token has changed meanwhile, e.g. for a
 	// later request with it (see protectedtokens.Answer).
 	return cc.answerLocked(key, pending.binding, func() {
+		if refused && cc.observationGoesOnLocked(key) {
+			return
+		}
 		cc.setAnsweredLocked(key, pending)
 		cc.updateTCPOSCOREObservationLocked(resp, pending.binding, key, pending.observeValue, pending.observeErr)
 		if deregistered {

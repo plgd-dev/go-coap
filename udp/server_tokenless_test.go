@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,10 +27,10 @@ type rawUDPClient struct {
 	mid  int32
 }
 
-func newTokenlessTestServer(t *testing.T, m *mux.Router) *rawUDPClient {
+func newTokenlessTestServer(t *testing.T, m *mux.Router, opts ...server.Option) *rawUDPClient {
 	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := NewServer(options.WithMux(m))
+	s := NewServer(append(opts, options.WithMux(m))...)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -217,6 +218,73 @@ func TestServerTokenlessObserveBlockwise(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(3), obs)
 	require.Equal(t, notification, c.fetchRemainingBlocks("obs", notif))
+}
+
+// receiveQBlock2 returns the body of first and the Q-Block2 payloads after it.
+func (c *rawUDPClient) receiveQBlock2(first message.Message) []byte {
+	body := bytes.Clone(first.Payload)
+	for resp := first; ; body = append(body, resp.Payload...) {
+		require.Equal(c.t, codes.Content, resp.Code)
+		require.Empty(c.t, resp.Token)
+		block, err := resp.Options.GetUint32(message.QBlock2)
+		require.NoError(c.t, err)
+		_, _, more, err := blockwise.DecodeBlockOption(block)
+		require.NoError(c.t, err)
+		if !more {
+			return body
+		}
+		resp = c.receive()
+	}
+}
+
+// A deregistration with the empty token, as libcoap sends it, reaches the
+// handler, although the last notification is retained, and ends the observation.
+func TestServerTokenlessDeregistrationWithQBlock(t *testing.T) {
+	registration := []byte(bigPayload10KiB[:3000])
+	notification := []byte(bigPayload10KiB[100:3100])
+	deregistration := []byte(bigPayload10KiB[200:3200])
+	observers := make(chan mux.Conn, 1)
+	var deregistrations atomic.Int32
+	m := mux.NewRouter()
+	require.NoError(t, m.Handle("/obs", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		obs, err := r.Options().Observe()
+		if err != nil {
+			t.Errorf("get Observe request option: %v", err)
+			return
+		}
+		if obs == 1 {
+			deregistrations.Add(1)
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(deregistration)))
+			return
+		}
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(registration), message.Option{ID: message.Observe, Value: []byte{2}}))
+		observers <- w.Conn()
+	})))
+	c := newTokenlessTestServer(t, m, options.WithQBlockwise(options.QBlockwiseAuto))
+	// As libcoap, the deregistration repeats the options of the registration.
+	wholeBody := blockOption(t, message.QBlock2, 0, true)
+	requestTag := message.Option{ID: message.RequestTag, Value: []byte{1}}
+	require.Equal(t, registration, c.receiveQBlock2(c.get("obs", message.Option{ID: message.Observe}, wholeBody, requestTag)))
+
+	cc := <-observers
+	notify := func(typ message.Type, sequence uint32) error {
+		msg := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(msg)
+		msg.SetCode(codes.Content)
+		msg.SetType(typ)
+		msg.SetContentFormat(message.TextPlain)
+		msg.SetObserve(sequence)
+		msg.SetBody(bytes.NewReader(notification))
+		return cc.WriteMessage(msg)
+	}
+	written := make(chan error, 1)
+	go func() { written <- notify(message.Confirmable, 3) }()
+	require.Equal(t, notification, c.receiveQBlock2(c.receive()))
+	require.NoError(t, <-written)
+
+	require.Equal(t, deregistration, c.receiveQBlock2(c.get("obs", message.Option{ID: message.Observe, Value: []byte{1}}, wholeBody, requestTag)))
+	require.Equal(t, int32(1), deregistrations.Load())
+	require.ErrorIs(t, notify(message.NonConfirmable, 4), blockwise.ErrQBlockObservationCanceled)
 }
 
 func TestServerTokenlessPutBlockwise(t *testing.T) {

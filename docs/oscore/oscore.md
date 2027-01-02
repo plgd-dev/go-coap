@@ -402,6 +402,13 @@ calls `CancelObservation`. Until the application gets the next request with the
 token, a response without a context is still taken for that observer, and
 refused. A deregistration that block-wise answers with the next block of an
 earlier response does not reach the application, so it does not count.
+A deregistration that the application answers with 4.02, 4.08, 4.13, 4.29 or
+5.03 was not processed: the observation goes on, its notifications are still
+protected and sent, and the client can call `Cancel` again. Any other answer
+ends the observation, also if the connection replaces it with 4.13 because it
+is too large. To refuse a deregistration of an observation with Q-Block, or of
+a FETCH with large notifications, answer it in the handler: a handler that
+answers later ends the observation there.
 The connection remembers at most four such observers of a token. Once there were
 more, it cannot tell whether all of them are gone, so a response needs its
 context for as long as the token is observed or remembered. A registration that

@@ -93,6 +93,8 @@ type Handled struct {
 	// last, and refused tells that it refused one.
 	observer atomic.Uint64
 	refused  atomic.Bool
+	// answer is the code with which the application answered, or nil.
+	answer atomic.Pointer[codes.Code]
 	// of is what this one is the same as, if set by ShareHandled.
 	of atomic.Pointer[Handled]
 }
@@ -121,6 +123,25 @@ func (h *Handled) Set(arrival uint64) {
 // same body (see ShareHandled).
 func (h *Handled) Done() bool {
 	return h != nil && h.shared().done.Load()
+}
+
+// SetAnswer records the code with which the application answered the request.
+func (h *Handled) SetAnswer(code codes.Code) {
+	if h != nil {
+		h.shared().answer.Store(&code)
+	}
+}
+
+// AnswerOr returns the code with which the application answered the request, or
+// code, that of the response to send, if it did not: block-wise and the transport
+// may replace the response of the application with another one.
+func (h *Handled) AnswerOr(code codes.Code) codes.Code {
+	if h != nil {
+		if answer := h.shared().answer.Load(); answer != nil && *answer != codes.Empty {
+			return *answer
+		}
+	}
+	return code
 }
 
 // Until returns the arrival of the request that the application got, if that is

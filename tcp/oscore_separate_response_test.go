@@ -17,18 +17,19 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
+	"github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func startOSCORESeparateResponseServer(t *testing.T, allowPlaintext bool, handler func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message)) string {
+func startOSCORESeparateResponseServer(t *testing.T, allowPlaintext bool, handler func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message), opts ...server.Option) string {
 	t.Helper()
 	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	srv := tcp.NewServer(
+	srv := tcp.NewServer(append(opts,
 		options.WithOSCORE(newTCPOSCOREProcessor(t, "server", "client", allowPlaintext)),
 		options.WithHandlerFunc(handler),
-	)
+	)...)
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- srv.Serve(listener) }()
 	t.Cleanup(func() {

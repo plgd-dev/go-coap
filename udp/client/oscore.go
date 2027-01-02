@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
@@ -1444,24 +1445,22 @@ func (cc *Conn) protectResponseForRequestData(
 	}
 	removeObserveOfContinuedQBlock(resp, binding.exchange)
 	cc.limitObservations(resp, registration, !observationidentity.IsRepeatedAnswer(resp.Context()))
-	deregistered := acceptsDeregistration(resp, reqObserve, hasObserve)
-	response, err := udpPoolMessageToOSCOREMessage(resp)
-	if err != nil {
-		return fmt.Errorf("read response for OSCORE: %w", err)
+	answer := binding.handled.AnswerOr(resp.Code())
+	deregistered := acceptsDeregistration(answer, reqObserve, hasObserve)
+	refused := refusesDeregistration(answer, reqObserve, hasObserve)
+	if err := protectPoolResponse(binding, resp); err != nil {
+		return err
 	}
-	protected, err := protectOSCOREResponse(binding, response)
-	if err != nil {
-		return fmt.Errorf("protect OSCORE response: %w", err)
-	}
-	setMessagePreservingControlMessage(resp, protected)
 	if observationidentity.IsRepeatedAnswer(resp.Context()) {
 		return nil
 	}
 	if hasFirst {
 		binding, reqToken = first, message.Token(first.token)
 	}
-	if err := cc.updateOSCOREObservationForResponseData(reqToken, reqObserve, hasObserve, resp, binding); err != nil {
-		return err
+	if !refused {
+		if err := cc.updateOSCOREObservationForResponseData(reqToken, reqObserve, hasObserve, resp, binding); err != nil {
+			return err
+		}
 	}
 	if deregistered {
 		cc.forgetRegistrationOf(binding)
@@ -1472,10 +1471,33 @@ func (cc *Conn) protectResponseForRequestData(
 	return nil
 }
 
-// acceptsDeregistration reports whether resp, not protected yet, accepts the
-// request with the Observe value observe, if hasObserve, as a deregistration.
-func acceptsDeregistration(resp *pool.Message, observe uint32, hasObserve bool) bool {
-	return hasObserve && observe == 1 && resp.Code() < codes.BadRequest
+// protectPoolResponse replaces resp with the response protected for the request
+// of binding.
+func protectPoolResponse(binding udpOSCORERequestContext, resp *pool.Message) error {
+	response, err := udpPoolMessageToOSCOREMessage(resp)
+	if err != nil {
+		return fmt.Errorf("read response for OSCORE: %w", err)
+	}
+	protected, err := protectOSCOREResponse(binding, response)
+	if err != nil {
+		return fmt.Errorf("protect OSCORE response: %w", err)
+	}
+	setMessagePreservingControlMessage(resp, protected)
+	return nil
+}
+
+// acceptsDeregistration reports whether answer, the code of a response before its
+// protection, accepts the request with the Observe value observe, if hasObserve,
+// as a deregistration.
+func acceptsDeregistration(answer codes.Code, observe uint32, hasObserve bool) bool {
+	return hasObserve && observe == 1 && answer < codes.BadRequest
+}
+
+// refusesDeregistration reports whether answer, as in acceptsDeregistration,
+// tells that the request was a deregistration that was not processed: the
+// observation of its token goes on.
+func refusesDeregistration(answer codes.Code, observe uint32, hasObserve bool) bool {
+	return hasObserve && observe == 1 && deregistration.IsRefusal(answer)
 }
 
 // firstPayloadAnswered returns the first payload of the Q-Block1 body that the
@@ -1498,15 +1520,23 @@ func (cc *Conn) firstPayloadAnswered(resp *pool.Message, binding udpOSCOREReques
 
 // rememberingHandledRequests returns handler, that of the configuration, wrapped
 // so that a request is known to be handled once the application gets it (see
-// rememberHandledRequest). Block-wise passes only whole requests to it, and may
-// answer one without it.
+// rememberHandledRequest), and how the application answered it. Block-wise
+// passes only whole requests to it, and may answer one without it.
 func (cc *Conn) rememberingHandledRequests(handler HandlerFunc) HandlerFunc {
 	if handler == nil || cc.oscoreProcessor == nil {
 		return handler
 	}
 	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		cc.rememberHandledRequest(r)
+		// The handler may take over r.
+		var handled *observationidentity.Handled
+		if ctx := r.Context(); ctx != nil {
+			if binding, ok := ctx.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext); ok {
+				handled = binding.handled
+			}
+		}
 		handler(w, r)
+		handled.SetAnswer(deregistration.AnswerCode(w))
 	}
 }
 
@@ -1763,6 +1793,17 @@ func (cc *Conn) updateOSCOREObservationForResponseDataLocked(
 		// not end it.
 		cc.removeObservationOfLocked(key, binding)
 	}
+}
+
+// observationGoesOnLocked reports whether the token of key is observed, once its
+// deregistration was refused. That request is then answered without ending the
+// observation, and leaves no record. oscoreMu must be held.
+func (cc *Conn) observationGoesOnLocked(key string) bool {
+	_, observed := cc.oscoreObservations[key]
+	if observed {
+		cc.protectedTokensLocked().Remove(key)
+	}
+	return observed
 }
 
 // withObservationRequestInfo decides which OSCORE identity resp, a response that
@@ -2882,7 +2923,8 @@ func (cc *Conn) commitSeparateResponse(resp *pool.Message, protected message.Mes
 	if err != nil {
 		return nil, err
 	}
-	deregistered := acceptsDeregistration(resp, pending.observe, pending.hasObserve)
+	deregistered := acceptsDeregistration(resp.Code(), pending.observe, pending.hasObserve)
+	refused := refusesDeregistration(resp.Code(), pending.observe, pending.hasObserve)
 	setMessagePreservingControlMessage(resp, protected)
 	if !commit {
 		return notSent, nil
@@ -2893,6 +2935,9 @@ func (cc *Conn) commitSeparateResponse(resp *pool.Message, protected message.Mes
 	// that the response may be sent again, unless the token has changed
 	// meanwhile, e.g. for a later request with it (see protectedtokens.Answer).
 	return cc.answerLocked(key, pending.binding, func() {
+		if refused && cc.observationGoesOnLocked(key) {
+			return
+		}
 		cc.setAnsweredLocked(key, pending)
 		cc.updateOSCOREObservationForResponseDataLocked(key, pending.observe, pending.hasObserve, resp, pending.binding)
 		if deregistered {

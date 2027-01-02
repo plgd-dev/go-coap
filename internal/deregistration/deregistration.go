@@ -37,13 +37,49 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 )
 
-// IsRequest reports whether req deregisters an observation.
+// IsRequest reports whether req, a request of this endpoint, deregisters an
+// observation. go-coap observes only with a token.
 func IsRequest(req *pool.Message) bool {
-	observe, err := req.Observe()
-	return err == nil && observe == 1 && len(req.Token()) > 0
+	return IsReceivedRequest(req) && len(req.Token()) > 0
+}
+
+// IsReceivedRequest reports whether r, received from the peer, deregisters an
+// observation. The peer may observe with the empty token, as libcoap does. A
+// notification with Observe 1 is no deregistration.
+func IsReceivedRequest(r *pool.Message) bool {
+	if !codes.IsRequestClassCode(r.Code()) {
+		return false
+	}
+	observe, err := r.Observe()
+	return err == nil && observe == 1
+}
+
+// IsRefusal reports whether a response with code tells that the peer did not
+// process the deregistration that it answers, so that the observation goes on:
+// it did not know an option (4.02), did not get the whole body (4.08, 4.13), or
+// handles no such request for now (4.29, 5.03). Any other error may come from
+// a resource that has handled the request.
+func IsRefusal(code codes.Code) bool {
+	switch code {
+	case codes.BadOption, codes.RequestEntityIncomplete, codes.RequestEntityTooLarge,
+		codes.TooManyRequests, codes.ServiceUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// AnswerCode returns the code of the response that the handler of a request set
+// in w, also when it was discarded, e.g. as the No-Response option suppresses it.
+func AnswerCode[C responsewriter.Client](w *responsewriter.ResponseWriter[C]) codes.Code {
+	if code, _, discarded := w.Discarded(); discarded {
+		return code
+	}
+	return w.Message().Code()
 }
 
 // IsLateNotification reports whether response, received for request, is a

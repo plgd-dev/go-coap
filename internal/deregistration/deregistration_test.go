@@ -13,6 +13,7 @@ import (
 
 func newMessage(token string, observe int, typ message.Type, matched bool) *pool.Message {
 	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.GET)
 	msg.SetToken([]byte(token))
 	if observe >= 0 {
 		msg.SetObserve(uint32(observe))
@@ -27,6 +28,10 @@ func TestIsRequest(t *testing.T) {
 	require.False(t, IsRequest(newMessage("t", 0, message.Confirmable, false)))
 	require.False(t, IsRequest(newMessage("t", -1, message.Confirmable, false)))
 	require.False(t, IsRequest(newMessage("", 1, message.Confirmable, false)))
+	require.True(t, IsReceivedRequest(newMessage("", 1, message.Confirmable, false)))
+	notification := newMessage("t", 1, message.Confirmable, false)
+	notification.SetCode(codes.Content)
+	require.False(t, IsRequest(notification))
 }
 
 var responseCases = []struct {
