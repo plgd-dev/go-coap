@@ -122,6 +122,30 @@ func TestForwarderRelaysOSCOREWithoutDecrypting(t *testing.T) {
 	}
 }
 
+func TestForwarderLeavesMessageIDUnset(t *testing.T) {
+	called := false
+	forwarder := Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			_ context.Context, _ oscore.ProxyTarget, request message.Message,
+		) (message.Message, error) {
+			called = true
+			if message.ValidateMID(request.MessageID) {
+				t.Errorf("forwarded request has Message ID %d, want it unset", request.MessageID)
+			}
+			return message.Message{Code: codes.Changed, Token: request.Token}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+	request := validProtectedProxyRequest(t)
+	request.MessageID = 0x1234
+	if _, err := forwarder.Forward(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("round tripper was not called")
+	}
+}
+
 func TestForwarderRequiresTargetAllowlist(t *testing.T) {
 	forwarder := Forwarder{RoundTripper: RoundTripperFunc(func(
 		context.Context, oscore.ProxyTarget, message.Message,

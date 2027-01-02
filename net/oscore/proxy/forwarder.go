@@ -40,7 +40,10 @@ const defaultInitialHopLimit = 16
 
 // RoundTripper sends a CoAP request to the selected target and returns its
 // response. Implementations should use a fresh transport connection per
-// request unless they provide collision-safe token rewriting.
+// request unless they provide collision-safe token rewriting. The Message ID of
+// the request is unset (-1): a client connection assigns one when it sends the
+// request, other implementations must set one themselves before they encode it
+// for UDP.
 type RoundTripper interface {
 	RoundTrip(context.Context, oscore.ProxyTarget, message.Message) (message.Message, error)
 }
@@ -321,10 +324,12 @@ func prepareForwardedRequest(
 		return message.Message{}, err
 	}
 	forwarded := message.Message{
-		Token:     append(message.Token(nil), request.Token...),
-		Code:      request.Code,
-		Type:      request.Type,
-		MessageID: request.MessageID,
+		Token: append(message.Token(nil), request.Token...),
+		Code:  request.Code,
+		Type:  request.Type,
+		// The ID belongs to the hop from the client. The connection to the
+		// target assigns its own, so that requests of two clients never share one.
+		MessageID: -1,
 		Options:   make(message.Options, 0, len(request.Options)+2),
 		Payload:   append([]byte(nil), request.Payload...),
 	}
