@@ -58,6 +58,10 @@ type Config struct {
 	RequirePeerCSM        bool
 	CSMExchangeTimeout    time.Duration
 	OSCOREExchangeTimeout time.Duration
+	// MaxUnsplitBodySize limits the body of a message that is sent whole
+	// because it cannot be sent in blocks; nonpositive values, the default,
+	// disable the limit. See options.WithMaxUnsplitBodySize.
+	MaxUnsplitBodySize int64
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	// On TCP and TLS it bounds waiting for other writes and for the TLS
 	// handshake, and then the write of the message from its start, so one

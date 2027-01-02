@@ -219,6 +219,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor client.I
 	cfg.RequirePeerCSM = !s.cfg.DisablePeerTCPSignalMessageCSMs
 	cfg.CloseSocket = true
 	cfg.ConnectionCacheSize = s.cfg.ConnectionCacheSize
+	cfg.MaxUnsplitBodySize = s.cfg.MaxUnsplitBodySize
 	cfg.MessagePool = s.cfg.MessagePool
 	cfg.GetToken = s.cfg.GetToken
 	cfg.OSCORE = s.cfg.OSCORE

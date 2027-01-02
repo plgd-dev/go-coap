@@ -94,6 +94,30 @@ Deployments that serve more than 4,096 clients at once must raise the limit.
 A connection keeps its slot until it closes, so an inactivity monitor or
 keepalive whose callback does not close the connection keeps it counted.
 
+## Bodies sent in one piece
+
+A body is sent in blocks only when the CSM of the peer announced
+Block-Wise-Transfer (RFC 8323, Section 5.3.2). Otherwise it is sent in one message,
+whatever its size, and the connection holds that message in memory until it is
+written. go-coap itself does not announce Block-Wise-Transfer, so this is also
+how two go-coap peers exchange bodies over 64 KiB.
+
+A server that has large resources and does not know its clients can limit such
+bodies. The limit is off by default.
+
+```go
+server := tcp.NewServer(options.WithMaxUnsplitBodySize(1 << 20))
+```
+
+A response of a handler over the limit is replaced with 5.00 (Internal Server
+Error) and reported through the error callback. `Do` and `WriteMessage` return an
+error that wraps `blockwise.ErrRequestEntityTooLarge`, and send nothing. Messages
+sent in blocks are not limited, also when the peer asks for blocks with Block2
+without having announced them. A function set with
+`options.WithProcessReceivedMessageFunc` may answer without the handler it was
+given: nothing splits its response, so the limit applies to it also when the peer
+announced blocks, unless the body fits in one block.
+
 ## Handlers that wait for the peer
 
 The handler of a connection normally gets one message after the other. A

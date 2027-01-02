@@ -21,6 +21,7 @@ func TestTCPClientApply(t *testing.T) {
 		options.WithDisableTCPSignalMessageCSM(),
 		options.WithTLS(tlsCfg),
 		options.WithConnectionCacheSize(100),
+		options.WithMaxUnsplitBodySize(1000),
 	}
 	for _, o := range opt {
 		o.TCPClientApply(&cfg)
@@ -29,6 +30,7 @@ func TestTCPClientApply(t *testing.T) {
 	require.True(t, cfg.DisableTCPSignalMessageCSM)
 	require.Equal(t, tlsCfg, cfg.TLSCfg)
 	require.Equal(t, uint16(100), cfg.ConnectionCacheSize)
+	require.Equal(t, int64(1000), cfg.MaxUnsplitBodySize)
 }
 
 func TestTCPServerApply(t *testing.T) {
@@ -37,6 +39,7 @@ func TestTCPServerApply(t *testing.T) {
 		options.WithDisablePeerTCPSignalMessageCSMs(),
 		options.WithDisableTCPSignalMessageCSM(),
 		options.WithConnectionCacheSize(100),
+		options.WithMaxUnsplitBodySize(1000),
 	}
 	for _, o := range opt {
 		o.TCPServerApply(&cfg)
@@ -44,6 +47,7 @@ func TestTCPServerApply(t *testing.T) {
 	require.True(t, cfg.DisablePeerTCPSignalMessageCSMs)
 	require.True(t, cfg.DisableTCPSignalMessageCSM)
 	require.Equal(t, uint16(100), cfg.ConnectionCacheSize)
+	require.Equal(t, int64(1000), cfg.MaxUnsplitBodySize)
 }
 
 func TestServerHandshakeOptions(t *testing.T) {

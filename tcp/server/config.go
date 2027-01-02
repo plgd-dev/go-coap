@@ -73,6 +73,10 @@ type Config struct {
 	ConnectionCacheSize             uint16
 	DisablePeerTCPSignalMessageCSMs bool
 	DisableTCPSignalMessageCSM      bool
+	// MaxUnsplitBodySize limits the body of a message that is sent whole
+	// because it cannot be sent in blocks; nonpositive values, the default,
+	// disable the limit. See options.WithMaxUnsplitBodySize.
+	MaxUnsplitBodySize int64
 	// HandshakeTimeout bounds TLS handshake duration; nonpositive values disable it.
 	HandshakeTimeout time.Duration
 	// MaxPendingHandshakes limits concurrent TLS handshakes; zero disables the limit.
