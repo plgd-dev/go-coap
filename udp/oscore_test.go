@@ -687,6 +687,47 @@ func TestOSCOREOuterBlockwiseNoResponseSuppressesResponse(t *testing.T) {
 	require.Empty(t, handlerErrors, "the multi-block request must reach the handler once")
 }
 
+// A request sent in outer Block1 blocks is unprotected only after block-wise
+// has handled it. A Block2 continuation among its inner options must then be
+// refused with a protected 4.08 and not handed to the handler.
+func TestOSCOREOuterBlockwiseRefusesInnerBlock2Continuation(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handlerCalls atomic.Int32
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithOSCOREOuterBlockwise(),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handlerCalls.Add(1)
+			_ = w.SetResponse(codes.Changed, message.AppOctets, nil)
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithOSCOREOuterBlockwise(),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Two blocks of body force outer Block1; the Block2 option (NUM 1) passed
+	// here is encrypted with the request and so is an inner option.
+	response, err := cc.Post(ctx, "/outer-blockwise", message.AppOctets, bytes.NewReader(make([]byte, 2048)),
+		message.Option{ID: message.Block2, Value: []byte{0x16}})
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(response)
+	require.Equal(t, codes.RequestEntityIncomplete, response.Code())
+	require.Zero(t, handlerCalls.Load())
+}
+
 func TestOSCOREOuterBlockwiseProtectsApplicationErrorResponses(t *testing.T) {
 	for _, test := range []struct {
 		name string

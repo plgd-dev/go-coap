@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dsnet/golib/memfile"
+	"github.com/plgd-dev/go-coap/v3/internal/blockoptions"
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
@@ -5536,7 +5537,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		// newer notification replaced its transfer. It gets 4.08 instead, as
 		// the other methods with a body do: one without the payload cannot
 		// regenerate it, and the handler would see a FETCH with Block2 NUM > 0.
-		if isBlock2Continuation(r) && !r.HasOption(message.Block1) {
+		if blockoptions.RequiresStoredResponse(r) {
 			return false, fmt.Errorf("cannot resume Block2 response: %w", ErrRequestEntityIncomplete)
 		}
 		ctx.maxSZX = fitSZX(r, message.Block1, ctx.maxSZX)
@@ -5608,7 +5609,7 @@ func (payload fetchPayload) or(other fetchPayload) fetchPayload {
 // removeNonBodyBlocks removes the Block options of r that carry no
 // block of a response body.
 func removeNonBodyBlocks(r *pool.Message) {
-	if r.Code() >= codes.Created {
+	if codes.IsResponseClassCode(r.Code()) {
 		// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
 		r.Remove(message.Block1)
 	}
@@ -6504,6 +6505,8 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 // unless nil, the function that removes the transfer it stored, while it is
 // still stored.
 func (b *BlockWise[C]) startSendingMessageWithdrawable(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey blockwiseKey, match sendingMatch) (func(), error) {
+	// No block of the response carries it: echoFinalBlock1 adds the right one.
+	blockoptions.RemoveResponseBlock1(w.Message())
 	if !match.supersedesObservation {
 		_, withdraw, err := b.startSendingTransferWithdrawable(w, maxSZX, maxMessageSize, block, exchangeKey, match)
 		return withdraw, err

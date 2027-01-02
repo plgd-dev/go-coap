@@ -767,6 +767,16 @@ debug logging off where that matters.
 
 ## Observe and transfers
 
+Block1 and Block2 belong to one hop (RFC 7959 §2.1). A handler that relays a
+request must not copy them to the next one: a GET or DELETE for a later block
+(Block2 with NUM > 0) reaches the handler when no stored response can answer it,
+so that the handler returns the whole representation again. A representation
+shorter than a block is then sent whole, without Block2. A POST, PUT, FETCH,
+PATCH or iPATCH for a later block without a stored response gets 4.08 (Request
+Entity Incomplete), also when it carries Block1, and does not reach the handler.
+A Block1 option that a handler puts in its response is removed, except from a
+4.13: block-wise transfer acknowledges the request itself.
+
 Block2 responses without a matching tracked blockwise request are not passed to
 token-based or tokenless request handlers. They can be handled only by a
 peer-validated Observe registration or `UnmatchedResponseHandler`. Otherwise, a
