@@ -887,6 +887,16 @@ func TestDTLSServerInterruptedWrite(t *testing.T) {
 			t.Cleanup(cancel)
 			return bounds{request: ctx, session: context.Background(), timeout: time.Minute}
 		}, wantErr: context.DeadlineExceeded},
+		{name: "request ended by the write timeout of another connection", bounds: func(context.Context) bounds {
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 50*time.Millisecond, ErrWriteTimeout)
+			t.Cleanup(cancel)
+			return bounds{request: ctx, session: context.Background(), timeout: time.Minute}
+		}, wantErr: context.DeadlineExceeded},
+		{name: "request ended by the close of another connection", bounds: func(context.Context) bounds {
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 50*time.Millisecond, net.ErrClosed)
+			t.Cleanup(cancel)
+			return bounds{request: ctx, session: context.Background(), timeout: time.Minute}
+		}, wantErr: context.DeadlineExceeded},
 		{name: "write timeout", bounds: func(context.Context) bounds {
 			return bounds{request: context.Background(), session: context.Background(), timeout: 50 * time.Millisecond}
 		}, wantErr: ErrWriteTimeout, wantClosed: true},
