@@ -44,7 +44,13 @@ separate.
 The two peers must provision matching master secret, master salt, and optional
 ID Context values. Each peer's Sender ID is the other peer's Recipient ID.
 Provision these values through a trusted mechanism; do not embed production
-secrets in source code or logs.
+secrets in source code or logs. As a safeguard, printing a `ContextConfig` with
+`fmt` or logging it as a `log/slog` value redacts the master secret and salt.
+Both still appear when the configuration is encoded with `encoding/json`, when
+`slog.JSONHandler` logs a struct, slice, or map that contains it, and when `fmt`
+prints a struct that holds it in an unexported field. A struct that embeds a
+`ContextConfig` is printed and logged as that configuration, without its other
+fields, unless it has such methods of its own.
 
 This example uses public test-only material:
 
