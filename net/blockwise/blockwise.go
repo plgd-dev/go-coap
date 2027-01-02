@@ -1879,7 +1879,8 @@ func (b *BlockWise[C]) doPrepared(r *pool.Message, remoteAddr net.Addr, prepare 
 // rejects the response and closes failed, so every receiver sees it, such as
 // the wait for the response and the wait for the ACK of the request. Copies
 // of the request made during Do keep it, so once Do returns it is done: it
-// takes no more errors, and ResponseFailed no longer returns its channel.
+// takes no more errors, and ResponseFailed returns its channel only if it took
+// one before.
 type responseFailure struct {
 	once   sync.Once
 	failed chan struct{}
@@ -2220,12 +2221,14 @@ func (b *BlockWise[C]) responseWaitFailer(ctx context.Context, rejected rejected
 // ResponseFailed returns the channel that is closed when the Block2 response
 // to the request with ctx, a request that Do sends, is rejected, or nil for
 // another request or once Do returned or its wait ended (see
-// EndResponseWait). ResponseError then returns the error
+// EndResponseWait) without a rejection. ResponseError then returns the error
 // that rejected it, such as ErrBlock2ETagMismatch. The do function given to
 // Do returns that error when the channel is closed, rather than waiting for a
 // response that will not be delivered; any number of waits may select on it.
+// The wait for the ACK of a block of the request may begin only after Do
+// returned that error, and still has to end.
 func ResponseFailed(ctx context.Context) <-chan struct{} {
-	if f := responseFailureOf(ctx); f != nil && !f.done.Load() {
+	if f := responseFailureOf(ctx); f != nil && (!f.done.Load() || f.error() != nil) {
 		return f.failed
 	}
 	return nil
