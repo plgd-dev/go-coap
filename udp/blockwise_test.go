@@ -237,6 +237,45 @@ func TestBlockwiseDoWithoutDeadlineOutlastsTransferTimeout(t *testing.T) {
 	require.Equal(t, int32(2), handlerCalls.Load())
 }
 
+func TestServerBlockwiseReservedSZXDatagram(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, listener.Close()) }()
+
+	var calls atomic.Int32
+	server := udp.NewServer(
+		options.WithBlockwise(true, blockwise.SZX1024, time.Second*5),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			calls.Add(1)
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))))
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); assert.NoError(t, server.Serve(listener)) }()
+	defer func() { server.Stop(); wg.Wait() }()
+
+	conn, err := net.DialUDP("udp4", nil, listener.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+
+	roundTrip := func(packet []byte) byte {
+		_, errWrite := conn.Write(packet)
+		require.NoError(t, errWrite)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		buf := make([]byte, 1500)
+		n, errRead := conn.Read(buf)
+		require.NoError(t, errRead)
+		require.GreaterOrEqual(t, n, 2)
+		return buf[1]
+	}
+
+	// SZX 7 is reserved on UDP (RFC 7959 section 2.2).
+	require.Equal(t, byte(codes.BadRequest), roundTrip(rawMessage(0, uint8(codes.GET), 1, []byte{1}, []rawOption{{id: uint16(message.URIPath), val: []byte("large")}, {id: uint16(message.Block2), val: []byte{0x07}}}, nil)))
+	require.Equal(t, byte(codes.BadRequest), roundTrip(rawMessage(0, uint8(codes.PUT), 2, []byte{2}, []rawOption{{id: uint16(message.URIPath), val: []byte("a")}, {id: uint16(message.Block1), val: []byte{0x0f}}}, bytes.Repeat([]byte("x"), 128))))
+	require.Equal(t, int32(0), calls.Load())
+}
+
 func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *testing.T) {
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
