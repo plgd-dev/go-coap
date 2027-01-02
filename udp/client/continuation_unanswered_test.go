@@ -782,6 +782,34 @@ func TestRejectedResponseBeforeAcknowledgementKeepsConnection(t *testing.T) {
 	require.NoError(t, c.cc.Context().Err(), "the connection was closed")
 }
 
+// The wait for the acknowledgement of a block may begin only after the response
+// was rejected and the request returned: it ends at once then, too.
+func TestBlockWrittenAsRequestReturnsIsNotAwaited(t *testing.T) {
+	c := newUnansweredClient(t)
+	c.cc.blockWise.SetMaxReceiveResponseBodySize(512)
+	block := c.cc.AcquireMessage(t.Context())
+	defer c.cc.ReleaseMessage(block)
+	block.SetToken(message.Token{0x01})
+	block.SetCode(codes.FETCH)
+	req := c.cc.AcquireMessage(t.Context())
+	defer c.cc.ReleaseMessage(req)
+	req.SetToken(block.Token())
+	req.SetCode(codes.FETCH)
+	_, err := c.cc.blockWise.Do(req, blockwise.SZX1024, 1024, c.cc.peerEndpoint(), func(sent *pool.Message) (*pool.Message, error) {
+		block.SetContext(sent.Context())
+		c.separate(blockReply{code: codes.Content, option: message.Block2, more: true, size: 1024})
+		return c.cc.doInternal(sent)
+	})
+	require.ErrorIs(t, err, blockwise.ErrRequestEntityTooLarge)
+
+	done := make(chan error, 1)
+	go func() { done <- c.cc.writeMessage(block) }()
+	err = c.result(done)
+	require.ErrorIs(t, err, blockwise.ErrRequestEntityTooLarge)
+	require.True(t, continuationAbandoned(block, err), "the connection stays open")
+	c.requireNotRegistered(block)
+}
+
 // requireNotRegistered waits for the end of the exchange of msg.
 func (c *unansweredClient) requireNotRegistered(msg *pool.Message) {
 	c.t.Helper()

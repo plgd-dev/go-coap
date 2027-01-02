@@ -443,6 +443,32 @@ func TestDoResponseFailureEndsWithDo(t *testing.T) {
 	require.NoError(t, ResponseError(copied))
 }
 
+// A wait that begins after Do returned the error of a rejected response, such
+// as the one for the ACK of the last block of its request, ends with it too.
+func TestDoResponseFailureReachesLaterReceiver(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("later"))
+
+	var copied context.Context
+	_, err := bw.Do(request, SZX16, 1152, nil, func(req *pool.Message) (*pool.Message, error) {
+		copied = req.Context()
+		responseFailureCallback(copied)(ErrBlock2ETagMismatch)
+		return nil, ResponseError(copied)
+	})
+	require.ErrorIs(t, err, ErrBlock2ETagMismatch)
+	select {
+	case <-ResponseFailed(copied):
+	default:
+		require.Fail(t, "the rejection is not seen after Do returned")
+	}
+	require.ErrorIs(t, ResponseError(copied), ErrBlock2ETagMismatch)
+	require.Nil(t, ResponseFailed(request.Context()), "the request can be sent again")
+}
+
 // Every wait that selects on ResponseFailed, such as the wait for the
 // response and the wait for the ACK of the request, sees the rejection.
 func TestDoResponseFailureReachesEveryReceiver(t *testing.T) {

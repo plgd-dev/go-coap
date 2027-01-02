@@ -2,8 +2,6 @@ package message
 
 import (
 	"fmt"
-	"math"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -61,40 +59,48 @@ func TestResetOptionsToFailurePreservesOptions(t *testing.T) {
 	require.Equal(t, before, got)
 }
 
+// Copying many options with one ID takes a time that grows linearly (but for a
+// logarithm) with their number.
 func TestResetOptionsToManyOptionsWithSameID(t *testing.T) {
-	resetTime := func(count int) time.Duration {
+	// copier returns a function that copies count options rounds times and
+	// returns how long that took. It allocates nothing while it measures.
+	copier := func(count, rounds int) func() time.Duration {
 		in := make(Options, count, count+1)
 		for i := range in {
 			in[i] = Option{ID: URIPath, Value: []byte{}}
 		}
 		in = append(in, Option{ID: Block1, Value: []byte{0x0e}})
-
-		out := make(Options, 0, count+1)
 		buf := make([]byte, 16)
-		runtime.GC()
-		start := time.Now()
-		out, used, err := out.ResetOptionsTo(buf, in)
-		elapsed := time.Since(start)
+		out, used, err := make(Options, 0, len(in)).ResetOptionsTo(buf, in)
 		require.NoError(t, err)
 		require.Equal(t, 1, used)
 		require.Equal(t, in, out)
-		return elapsed
+		return func() time.Duration {
+			start := time.Now()
+			for range rounds {
+				out, _, _ = out.ResetOptionsTo(buf, in)
+			}
+			return time.Since(start)
+		}
 	}
 
-	// The input grows 16 times. Copying is O(n log n) (about 21 times
-	// slower), a quadratic regression would be about 256 times slower. The
-	// fastest of several samples filters out scheduler and GC noise of a
-	// loaded CI runner, which only ever makes a sample slower.
+	// Both copy the same number of options in all, so their samples take about
+	// as long and a loaded machine disturbs them alike. The ratio of the times
+	// is below 2, and about growth if each copied option costs a scan of those
+	// before it. Load only makes a sample slower, so the fastest ones count,
+	// and more are taken while the ratio is too high.
 	const (
-		smallCount = 4000
-		largeCount = 16 * smallCount
-		samples    = 7
-		maxRatio   = 64
+		smallCount = 250
+		growth     = 32
+		maxRatio   = 8
+		minSamples = 10
+		maxSamples = 40
 	)
-	minSmall, minLarge := time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
-	for range samples {
-		minSmall = min(minSmall, resetTime(smallCount))
-		minLarge = min(minLarge, resetTime(largeCount))
+	small, large := copier(smallCount, growth), copier(growth*smallCount, 1)
+	minSmall, minLarge := small(), large()
+	for i := 1; i < minSamples || i < maxSamples && minLarge >= maxRatio*minSmall; i++ {
+		minSmall = min(minSmall, small())
+		minLarge = min(minLarge, large())
 	}
 	require.Less(t, minLarge, maxRatio*minSmall, "small=%v large=%v", minSmall, minLarge)
 }
