@@ -1381,7 +1381,9 @@ func (cc *Conn) prepareQBlock(msg *pool.Message) error {
 		return blockwise.ErrQBlockDisabled
 	}
 	msg.UpsertType(message.Confirmable)
-	msg.SetMessageID(cc.GetMessageID())
+	if err := cc.setUnusedMessageID(msg); err != nil {
+		return err
+	}
 	if err := cc.validateQBlockDatagram(msg); err != nil {
 		return err
 	}

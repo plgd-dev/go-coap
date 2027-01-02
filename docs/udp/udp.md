@@ -341,12 +341,46 @@ cache can grow without bound.
 Plain UDP does not authenticate source addresses: spoofed endpoints can fill
 the cache, reducing MID protection in fail-open mode or preventing new peers
 from connecting in fail-closed mode. An unlimited cache instead allows
-unbounded memory growth. Retention does not prevent reuse after 16-bit MID
-wraparound, when applications assign their own MIDs, or across server restarts.
+unbounded memory growth. Retention does not prevent reuse when applications
+assign their own MIDs, or across server restarts.
 The endpoint cache applies to UDP servers, not DTLS servers. A DTLS reconnect
 establishes a new DTLS session and CoAP connection, so the prior connection's
 duplicate-response cache is not retained; this does not imply MID reuse is
 generally harmless.
+
+## Message ID reuse
+
+A message ID must not be used again for the same peer within EXCHANGE_LIFETIME
+(247 seconds, RFC 7252 §4.4), as the peer would take the later message for a
+duplicate and not process it. As there are 65536 message IDs, a UDP or DTLS
+connection can start about 260 messages per second in the long run. A faster one
+may use up all message IDs; until the oldest become free again, `Do`, `Observe`
+and `WriteMessage` then return an error that wraps
+`client.ErrMessageIDsInUse` and `client.RequestNotSentError` of `net/client`,
+and the message is not sent. A transfer in blocks that is under way fails with
+`client.ErrMessageIDsInUse`.
+
+Each block of a body is a message, so a client that transfers more than 64 MiB in
+blocks of 1024 bytes within 247 seconds reaches the limit. A new connection of a
+client has its own message IDs; connections of a UDP server to one peer share
+them.
+
+- Replies sent when the handler returns are not limited. A piggybacked one has the
+  message ID of the request, and one to a Non-confirmable request is sent even if
+  its message ID repeats, but it takes an ID from the same sequence. Notifications
+  and separate responses sent with `WriteMessage`, and the payloads of a Q-Block2
+  response, are limited as requests are.
+- A ping, also one of a keepalive, is sent even if its message ID repeats, as the
+  peer answers a repeated ping too.
+- A message whose ID the application set is sent as it is.
+- A repeated ID is noticed up to 2048 messages early, as the connection remembers
+  the last use for groups of message IDs only. That takes less than 400 bytes per
+  peer.
+
+`options.WithMessageIDReuse()` switches the limit off, for peers that are known to
+forget message IDs sooner.
+
+## Initial message ID
 
 The server's `GetMID` callback runs under the connection lock and must not
 block or re-enter the server. A random offset is added to its value, so it

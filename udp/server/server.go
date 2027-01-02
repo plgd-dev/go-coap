@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/broadcastaddrs"
 	"github.com/plgd-dev/go-coap/v3/internal/closeonce"
 	"github.com/plgd-dev/go-coap/v3/internal/connlimit"
+	"github.com/plgd-dev/go-coap/v3/internal/messageid"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -1319,7 +1320,7 @@ func (s *Server) endpointMessageIDAdmissionErr(endpoint string, now time.Time) e
 }
 
 // Caller holds connsMutex.
-func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool, bool, error) {
+func (s *Server) acquireEndpointMessageID(endpoint string) (*messageid.Sequence, bool, bool, error) {
 	if err := s.validateEndpointMessageIDCache(); err != nil {
 		return nil, false, false, err
 	}
@@ -1327,9 +1328,9 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 		return pkgMath.CastTo[uint32](s.cfg.GetMID() + message.RandMID() - 0xffff/2)
 	}
 	now := time.Now()
-	counter, err := s.messageIDs.acquire(endpoint, initial, now)
+	sequence, err := s.messageIDs.acquire(endpoint, initial, now)
 	if err == nil {
-		return counter, true, false, nil
+		return sequence, true, false, nil
 	}
 	if !errors.Is(err, ErrEndpointMessageIDsFull) || s.cfg.EndpointMessageIDCache.OverflowMode == EndpointMessageIDFailClosed {
 		return nil, false, false, fmt.Errorf("cannot track endpoint %s: %w", endpoint, err)
@@ -1339,7 +1340,7 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 	if warn {
 		s.nextMIDOverflowWarning = now.Add(time.Minute)
 	}
-	return atomic.NewUint32(initial()), false, warn, nil
+	return messageid.New(atomic.NewUint32(initial())), false, warn, nil
 }
 
 // admitNewConnLocked reports whether a new connection may be created for the
@@ -1424,7 +1425,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 	// reaches the server on two links never sees a message ID reused within its lifetime (RFC 7252,
 	// Section 4.4).
 	midEndpoint := getEndpointKey(raddr)
-	counter, tracked, warn, err := s.acquireEndpointMessageID(midEndpoint)
+	messageIDs, tracked, warn, err := s.acquireEndpointMessageID(midEndpoint)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1452,7 +1453,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		client.WithInactivityMonitor(monitor),
 		client.WithRequestMonitor(requestMonitor),
 		client.WithBlockWise(createBlockWise),
-		client.WithMessageIDCounter(counter),
+		client.WithMessageIDSequence(messageIDs),
 	)
 	closer := &connCloser{s: s, key: key, endpoint: endpoint, cc: cc, session: session, closeDone: make(chan struct{})}
 	cc.SetContextValue(closeKey, closer.close)
@@ -1496,6 +1497,7 @@ func (s *Server) newConnConfig() client.Config {
 	cfg.MaxPendingMessages = s.cfg.MaxPendingMessages
 	cfg.ResponseMessageCacheMaxEntries = s.cfg.ResponseMessageCacheMaxEntries
 	cfg.LegacyACKBlock2Continuation = s.cfg.LegacyACKBlock2Continuation
+	cfg.MessageIDReuse = s.cfg.MessageIDReuse
 	cfg.QBlockwiseMode = s.cfg.QBlockwiseMode
 	cfg.QBlockwiseConfig = s.cfg.QBlockwiseConfig
 	cfg.QBlockwiseSecure = false

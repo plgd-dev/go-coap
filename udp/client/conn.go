@@ -19,6 +19,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
+	"github.com/plgd-dev/go-coap/v3/internal/messageid"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
 	"github.com/plgd-dev/go-coap/v3/internal/postwrite"
@@ -236,6 +237,12 @@ func (cc *Conn) hasConfirmableRegisteredBy(deadline time.Time) bool {
 // ErrMessageReset is returned by WriteMessage when the peer rejects a confirmable
 // message with a Reset message (RFC 7252 section 4.2).
 var ErrMessageReset = coapNet.ErrMessageReset
+
+// ErrMessageIDsInUse is returned, wrapped in client.RequestNotSentError, when a
+// message is not sent because the next message ID was used for the same peer less
+// than ExchangeLifetime ago (RFC 7252 section 4.4). That leaves about 260 messages
+// per second in the long run. See options.WithMessageIDReuse.
+var ErrMessageIDsInUse = errors.New("message IDs are in use: too many messages within the exchange lifetime")
 
 // ErrMessageNotAcknowledged is returned by WriteMessage when a confirmable
 // message gets neither an ACK nor a Reset after its last retransmission (RFC
@@ -662,33 +669,38 @@ type Conn struct {
 	tokenlessHandler     client.TokenlessHandler[HandlerFunc]
 	msgID                *atomic.Uint32
 	sharedMessageID      bool
-	blockwiseSZX         blockwise.SZX
-	qBlockwiseMode       blockwise.QBlockwiseMode
-	qParameters          blockwise.QBlockwiseConfig
-	qProbeMu             sync.Mutex
-	qProbeWait           chan struct{}
-	qProbeSupported      bool
-	qProbeExpires        time.Time
-	qProbeRetry          time.Time
-	qProbeRoute          string
-	qProbeResult         *qCapabilityResult
-	qConfigErr           error
-	qDatagramLimit       uint32
-	qRateMu              sync.Mutex
-	qRateWake            chan struct{}
-	qPeerProgress        uint64
-	qControlProgress     uint64
-	qControlNotBefore    time.Time
-	qBodyProgress        uint64
-	qBodyNotBefore       time.Time
-	qRoutesMu            sync.Mutex
-	qRoutes              map[string]*qBlockRoute
-	qNotifications       qNotificationRecords
-	qActiveRoutes        int
-	qJobsMu              sync.Mutex
-	qJobs                map[string]qBlockJob
-	qJobsWake            chan struct{}
-	qAsyncSends          int
+	// messageIDs hands out the values of msgID.
+	messageIDs *messageid.Sequence
+	// messageIDLifetime is how long a message ID is not used again for a
+	// message that this endpoint starts; see Config.MessageIDReuse.
+	messageIDLifetime time.Duration
+	blockwiseSZX      blockwise.SZX
+	qBlockwiseMode    blockwise.QBlockwiseMode
+	qParameters       blockwise.QBlockwiseConfig
+	qProbeMu          sync.Mutex
+	qProbeWait        chan struct{}
+	qProbeSupported   bool
+	qProbeExpires     time.Time
+	qProbeRetry       time.Time
+	qProbeRoute       string
+	qProbeResult      *qCapabilityResult
+	qConfigErr        error
+	qDatagramLimit    uint32
+	qRateMu           sync.Mutex
+	qRateWake         chan struct{}
+	qPeerProgress     uint64
+	qControlProgress  uint64
+	qControlNotBefore time.Time
+	qBodyProgress     uint64
+	qBodyNotBefore    time.Time
+	qRoutesMu         sync.Mutex
+	qRoutes           map[string]*qBlockRoute
+	qNotifications    qNotificationRecords
+	qActiveRoutes     int
+	qJobsMu           sync.Mutex
+	qJobs             map[string]qBlockJob
+	qJobsWake         chan struct{}
+	qAsyncSends       int
 
 	oscoreProcessor                               *oscore.Processor
 	oscoreProxy                                   bool
@@ -820,7 +832,7 @@ type ConnOptions struct {
 	inactivityMonitor InactivityMonitor
 	requestMonitor    RequestMonitorFunc
 	responseMsgCache  MessageCache
-	messageIDCounter  *atomic.Uint32
+	messageIDs        *messageid.Sequence
 	// associationIdentity: see WithAssociationPeerIdentity.
 	associationIdentity bool
 }
@@ -939,9 +951,20 @@ func WithAssociationPeerIdentity() Option {
 // The caller must initialize the counter before passing it to this option.
 // The counter type is sync/atomic.Uint32 from the Go standard library.
 // When supplied, Config.GetMID is not used to initialize the connection.
+// The connection knows only when it used a message ID itself, not when others
+// that share the counter did (see ErrMessageIDsInUse).
 func WithMessageIDCounter(counter *atomic.Uint32) Option {
 	return func(opts *ConnOptions) {
-		opts.messageIDCounter = counter
+		// One per connection, also when the option is used for several.
+		opts.messageIDs = messageid.New(counter)
+	}
+}
+
+// WithMessageIDSequence is WithMessageIDCounter for the connections that a
+// server has with one endpoint: they also share when each message ID was used.
+func WithMessageIDSequence(sequence *messageid.Sequence) Option {
+	return func(opts *ConnOptions) {
+		opts.messageIDs = sequence
 	}
 }
 
@@ -1050,11 +1073,14 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 	if cfgOpts.associationIdentity {
 		cc.association = newAssociationAddr()
 	}
-	cc.msgID = cfgOpts.messageIDCounter
-	if cc.msgID == nil {
-		cc.msgID = atomic.NewUint32(pkgMath.CastTo[uint32](cfg.GetMID() - 0xffff/2))
-	} else {
-		cc.sharedMessageID = true
+	cc.messageIDs = cfgOpts.messageIDs
+	cc.sharedMessageID = cc.messageIDs != nil
+	if cc.messageIDs == nil {
+		cc.messageIDs = messageid.New(atomic.NewUint32(pkgMath.CastTo[uint32](cfg.GetMID() - 0xffff/2)))
+	}
+	cc.msgID = cc.messageIDs.Counter
+	if !cfg.MessageIDReuse {
+		cc.messageIDLifetime = ExchangeLifetime
 	}
 	cc.blockWise = cfgOpts.createBlockWise(&cc)
 	if cc.blockWise != nil {
@@ -1209,18 +1235,42 @@ func (cc *Conn) Session() Session {
 	return cc.session
 }
 
+// GetMessageID returns the next message ID. It does not tell whether the ID was
+// used within ExchangeLifetime (see ErrMessageIDsInUse).
 func (cc *Conn) GetMessageID() int32 {
+	cc.advanceMessageIDSeed()
+	return int32(cc.messageIDs.Next(time.Now()))
+}
+
+func (cc *Conn) advanceMessageIDSeed() {
 	if !cc.sharedMessageID {
 		// Advance the seed used by independently created connections.
 		message.GetMID()
 	}
-	return int32(pkgMath.CastTo[uint16](cc.msgID.Add(1)))
 }
 
-func (cc *Conn) upsertMessageID(msg *pool.Message) {
-	if !message.ValidateMID(msg.MessageID()) {
-		msg.SetMessageID(cc.GetMessageID())
+// setUnusedMessageID gives msg, which starts an exchange, the next message ID.
+// It fails when that ID was used within ExchangeLifetime: the peer would take
+// msg for a duplicate (RFC 7252 sections 4.4 and 4.5).
+//
+// A reply gets its ID from GetMessageID instead. It is lost at worst if the peer
+// takes it for a duplicate, as it would be if it was not sent. So does a ping, see
+// AsyncPing.
+func (cc *Conn) setUnusedMessageID(msg *pool.Message) error {
+	id, ok := cc.messageIDs.NextUnused(time.Now(), cc.messageIDLifetime)
+	if !ok {
+		return &client.RequestNotSentError{Err: ErrMessageIDsInUse}
 	}
+	cc.advanceMessageIDSeed()
+	msg.SetMessageID(int32(id))
+	return nil
+}
+
+func (cc *Conn) upsertMessageID(msg *pool.Message) error {
+	if message.ValidateMID(msg.MessageID()) {
+		return nil
+	}
+	return cc.setUnusedMessageID(msg)
 }
 
 // Close closes connection without waiting for the end of the Run function.
@@ -1351,7 +1401,9 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 	}
 	resp, blockwiseErr := cc.blockWise.Do(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) (*pool.Message, error) {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
-			bwReq.SetMessageID(cc.GetMessageID())
+			if errID := cc.setUnusedMessageID(bwReq); errID != nil {
+				return nil, errID
+			}
 		}
 		response, requestErr := cc.doInternal(bwReq)
 		sent = sent || requestMayHaveBeenSent(requestErr)
@@ -1377,7 +1429,9 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 func (cc *Conn) doBlockwise(req *pool.Message) (*pool.Message, error) {
 	resp, err := cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) (*pool.Message, error) {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
-			bwReq.SetMessageID(cc.GetMessageID())
+			if errID := cc.setUnusedMessageID(bwReq); errID != nil {
+				return nil, errID
+			}
 		}
 		return cc.doInternal(bwReq)
 	})
@@ -1818,7 +1872,9 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 		}
 	}()
 	req.UpsertType(message.Confirmable)
-	cc.upsertMessageID(req)
+	if err := cc.upsertMessageID(req); err != nil {
+		return err
+	}
 	midCleanup, forgetUnsentQNotification, err := cc.rememberAsyncQNotification(req, midCleanup)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
@@ -1978,7 +2034,9 @@ func errFmtWrite(msg *pool.Message) string {
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
 	req.UpsertType(message.Confirmable)
-	cc.upsertMessageID(req)
+	if err := cc.upsertMessageID(req); err != nil {
+		return err
+	}
 	cc.upsertControlInformation(req)
 
 	if req.Type() != message.Confirmable {
@@ -2169,7 +2227,9 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 	}
 	err = cc.blockWise.WriteMessage(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
-			bwReq.SetMessageID(cc.GetMessageID())
+			if errID := cc.setUnusedMessageID(bwReq); errID != nil {
+				return errID
+			}
 		}
 		writeErr := cc.writeMessage(bwReq)
 		sent = sent || requestMayHaveBeenSent(writeErr)
@@ -2189,7 +2249,9 @@ func (cc *Conn) writeBlockwise(req *pool.Message) error {
 	defer responseadmission.Announce(req, check)()
 	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
-			bwReq.SetMessageID(cc.GetMessageID())
+			if errID := cc.setUnusedMessageID(bwReq); errID != nil {
+				return errID
+			}
 		}
 		return cc.writeMessage(bwReq)
 	})
@@ -2242,6 +2304,9 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	defer cc.ReleaseMessage(req)
 	req.SetType(message.Confirmable)
 	req.SetCode(codes.Empty)
+	// Also when the ID was used recently: the peer answers a repeated ping with a
+	// Reset as well (RFC 7252 section 4.2), and a ping that is not sent would count
+	// as lost and could close a healthy connection.
 	mid := cc.GetMessageID()
 	req.SetMessageID(mid)
 	// Keepalive pings must reuse the original destination IP as the packet source
@@ -2834,7 +2899,11 @@ func (cc *Conn) writeOtherExchange(msg *pool.Message, typ message.Type, bodyReus
 			msg.SetType(message.Confirmable)
 		}
 	}
-	msg.SetMessageID(cc.GetMessageID())
+	if err := cc.setUnusedMessageID(msg); err != nil {
+		cc.ReleaseMessage(msg)
+		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+		return
+	}
 	write := func() {
 		defer cc.ReleaseMessage(msg)
 		if err := cc.WriteMessage(msg); err != nil {
@@ -3596,17 +3665,28 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 	if ctx.reqType == message.Confirmable {
 		return cc.sendEmptyAcknowledgement(ctx, w)
 	}
-	w.Message().SetType(message.Confirmable)
-	w.Message().SetMessageID(cc.GetMessageID())
+	cc.startHandlerRequest(w)
 	return nil
+}
+
+// startHandlerRequest makes the request that the handler of a response set in w,
+// such as that for the next block, a new confirmable message. Without a free
+// message ID it is not sent, and the transfer it continues fails.
+func (cc *Conn) startHandlerRequest(w *responsewriter.ResponseWriter[*Conn]) {
+	w.Message().SetType(message.Confirmable)
+	if err := cc.setUnusedMessageID(w.Message()); err != nil {
+		w.Message().SetModified(false)
+		err = fmt.Errorf(errFmtWriteRequest, err)
+		blockwise.EndContinuation(w.Message().Context(), err)
+		cc.errors(err)
+	}
 }
 
 func (cc *Conn) sendEmptyAcknowledgement(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
 	// The request the handler made is sent as a new confirmable message even
 	// if the ACK cannot be written: a transient send error keeps the
 	// connection, and the cached ACK answers the peer's retransmission.
-	w.Message().SetType(message.Confirmable)
-	w.Message().SetMessageID(cc.GetMessageID())
+	cc.startHandlerRequest(w)
 	return cc.writeEmptyAcknowledgement(ctx)
 }
 
@@ -3888,6 +3968,10 @@ func (cc *Conn) handleHandlerWriteError(ctx context.Context, err error) {
 		// A message with the token of another, protected exchange, which has
 		// ended: only that message is not sent.
 		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+	case errors.Is(err, ErrMessageIDsInUse):
+		// Only that request is not sent, as in startHandlerRequest.
+		blockwise.EndContinuation(ctx, err)
+		cc.errors(fmt.Errorf(errFmtWriteRequest, err))
 	default:
 		if coapNet.IsDroppedResponseError(err) {
 			// The connection stays open.
@@ -4085,7 +4169,9 @@ func (cc *Conn) cacheFinalReply(requestContext context.Context, req handlerReque
 		return nil
 	}
 	resp.UpsertType(message.Confirmable)
-	cc.upsertMessageID(resp)
+	if !message.ValidateMID(resp.MessageID()) {
+		resp.SetMessageID(cc.GetMessageID())
+	}
 	return cc.addOrderedResponseToCache(received.id, received.arrival, resp)
 }
 
@@ -4138,6 +4224,11 @@ func (cc *Conn) processHandlerResponse(
 		// keeps the context of its exchange: ending that exchange abandons
 		// only it.
 		w.Message().SetContext(context.WithValue(cc.Context(), handlerResponseContextKey{}, answersHandled(req, w.Message())))
+		// A processor may have set a message without an ID. It is a reply
+		// nevertheless, see setUnusedMessageID.
+		if !message.ValidateMID(w.Message().MessageID()) {
+			w.Message().SetMessageID(cc.GetMessageID())
+		}
 	}
 	if w.MessageReplaced() {
 		// The message may come from another connection: send it from the
@@ -5855,7 +5946,9 @@ func (cc *Conn) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, o
 			return err
 		}
 	}
-	cc.upsertMessageID(req)
+	if err := cc.upsertMessageID(req); err != nil {
+		return err
+	}
 
 	err := cc.session.WriteMulticastMessage(req, address, options...)
 	if err != nil {

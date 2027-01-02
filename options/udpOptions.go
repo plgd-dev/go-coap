@@ -177,6 +177,36 @@ func WithLegacyACKBlock2Continuation() LegacyACKBlock2ContinuationOpt {
 	return LegacyACKBlock2ContinuationOpt{}
 }
 
+// MessageIDReuseOpt lets a connection use a message ID again early.
+type MessageIDReuseOpt struct{}
+
+func (MessageIDReuseOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.MessageIDReuse = true
+}
+
+func (MessageIDReuseOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.MessageIDReuse = true
+}
+
+func (MessageIDReuseOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.MessageIDReuse = true
+}
+
+// WithMessageIDReuse lets a connection send a message with a message ID that it
+// used for another message to the same peer within the exchange lifetime of 247
+// seconds. RFC 7252 section 4.4 forbids that: a peer that remembers the ID takes
+// the message for a duplicate and does not process it, as go-coap itself does.
+//
+// By default such a message is not sent, and the call returns an error that wraps
+// udpClient.ErrMessageIDsInUse. As there are 65536 message IDs, that happens to a
+// connection that starts more than about 260 messages per second for minutes, or
+// 65536 in a shorter time; each block of a body is a message. Enable the option
+// only for peers that are known to forget message IDs sooner.
+// Applies to UDP and DTLS clients and servers.
+func WithMessageIDReuse() MessageIDReuseOpt {
+	return MessageIDReuseOpt{}
+}
+
 // EvictIdleConnectionsOpt configures when a UDP server at its connection limit
 // may evict an idle connection.
 type EvictIdleConnectionsOpt struct {

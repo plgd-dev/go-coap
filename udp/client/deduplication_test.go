@@ -1469,3 +1469,33 @@ func TestConnResponseCachedDuringAdmissionOfAnotherRequest(t *testing.T) {
 	cc.ReleaseMessage(req)
 	require.True(t, cc.hasCachedResponse(mid))
 }
+
+// Connections made with the same WithMessageIDCounter option share the counter,
+// but each knows only its own uses of the IDs.
+func TestMessageIDCounterOptionKeepsUsesPerConnection(t *testing.T) {
+	cfg := DefaultConfig
+	option := WithMessageIDCounter(new(atomic.Uint32))
+	newConn := func() *Conn {
+		session := newRecordingSession()
+		cc := NewConnWithOpts(session, &cfg, option)
+		t.Cleanup(func() {
+			require.NoError(t, cc.Close())
+			require.NoError(t, session.Close())
+		})
+		return cc
+	}
+	first, second := newConn(), newConn()
+	for range 1 << 16 {
+		first.GetMessageID()
+	}
+	write := func(cc *Conn) error {
+		req := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetToken(message.Token{1})
+		req.SetType(message.NonConfirmable)
+		return cc.WriteMessage(req)
+	}
+	require.ErrorIs(t, write(first), ErrMessageIDsInUse)
+	require.NoError(t, write(second))
+}

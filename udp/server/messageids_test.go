@@ -164,7 +164,7 @@ func TestServerEndpointMessageIDLimit(t *testing.T) {
 			now := time.Now()
 			first, err := s.messageIDs.acquire("first", initial, now)
 			require.NoError(t, err)
-			first.Add(1)
+			first.Counter.Add(1)
 			require.NoError(t, s.messageIDs.release("first", now))
 			second, err := s.messageIDs.acquire("second", initial, now)
 			if limit == 1 {
@@ -179,7 +179,7 @@ func TestServerEndpointMessageIDLimit(t *testing.T) {
 			got, err := s.messageIDs.acquire("first", initial, now)
 			require.NoError(t, err)
 			require.Same(t, first, got)
-			require.Equal(t, uint32(101), got.Load())
+			require.Equal(t, uint32(101), got.Counter.Load())
 		})
 	}
 }
@@ -719,4 +719,37 @@ func TestIncomingMessageIDsDoNotAdvanceSharedSequence(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Connections to one endpoint, also one after another, do not use a message ID
+// that another of them used within the exchange lifetime (RFC 7252 section 4.4).
+func TestServerConnectionsShareUsedMessageIDs(t *testing.T) {
+	s := New()
+	defer s.Stop()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	local := listener.LocalAddr().(*net.UDPAddr)
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+	first, _, err := s.getConn(listener, peer, local)
+	require.NoError(t, err)
+	for range 1 << 16 {
+		first.GetMessageID()
+	}
+	<-getClose(first)()
+	again, created, err := s.getConn(listener, peer, local)
+	require.NoError(t, err)
+	require.True(t, created)
+	notify := func(cc *client.Conn) error {
+		msg := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(msg)
+		msg.SetCode(codes.Content)
+		msg.SetType(message.NonConfirmable)
+		msg.SetToken(message.Token{1})
+		return cc.WriteMessage(msg)
+	}
+	require.ErrorIs(t, notify(again), client.ErrMessageIDsInUse)
+	other, _, err := s.getConn(listener, &net.UDPAddr{IP: peer.IP, Port: 12346}, local)
+	require.NoError(t, err)
+	require.NoError(t, notify(other))
 }
