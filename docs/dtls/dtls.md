@@ -371,6 +371,12 @@ once, and a failed response write does not close the session. A message larger
 than one DTLS record (16 KiB), which pion/dtls v4 refuses to write, is handled
 the same way.
 
+For clients that `dtls.Dial` creates with pion/dtls/v4, each datagram is sent
+once more after a peer-unreachable or message size error of the socket, also one
+that pion sends on its own, as for a DTLS 1.3 key update. When that fails too
+for a datagram of pion's own, for example while many ICMP errors arrive, pion
+ends a DTLS 1.3 association.
+
 A block-wise request fails as any other one, also after its first block: when
 the peer does not acknowledge the request with, or for, the next block after its
 last retransmission (`client.ErrMessageNotAcknowledged`), or rejects it with a
