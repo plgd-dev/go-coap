@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/dsnet/golib/memfile v1.0.0
 	github.com/pion/dtls/v3 v3.1.16
-	github.com/pion/dtls/v4 v4.0.3
+	github.com/pion/dtls/v4 v4.0.4
 	github.com/pion/transport/v5 v5.1.7
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/crypto v0.62.0
