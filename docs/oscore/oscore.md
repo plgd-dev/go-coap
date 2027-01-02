@@ -967,6 +967,13 @@ timeouts, and response-size limits.
   of a response with Observe is fetched by block-wise transfer with a token of
   its own: once that `Do` returned, its remaining blocks may still be fetched,
   but the response is dropped.
+- An Observe registration sent with `Do` or `WriteMessage`, not with `Observe`
+  or `DoObserve`, has no observation that tells when it ends. On all transports,
+  its exchange therefore expires 247 seconds after the last notification that was
+  verified with it, over TCP and TLS after `options.WithOSCOREExchangeTimeout`.
+  The Max-Age of the notification does not matter. Later notifications can no
+  longer be verified and are refused. Use `Observe` or `DoObserve` to observe a
+  resource that may change less often.
 - Classic Block1/Block2 and Observe flows. Inner Blockwise remains the default.
   Blocks of the final response to an Observe registration and of the response to
   its deregistration, which have the same token, are not combined: while the

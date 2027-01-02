@@ -1333,10 +1333,16 @@ func TestTCPOSCOREDoObserveDoesNotLeaveRequestMarkedAsAwaited(t *testing.T) {
 }
 
 // A notification that arrives while the write of an Observe cancellation is
-// failing makes the observation active. The registration restored after the
-// failed write keeps it so: it does not expire, and the notifications that
-// follow are still verified.
+// failing makes the observation active, or extends the expiry of a registration
+// that was not sent with DoObserve. The registration restored after the failed
+// write keeps that, and the notifications that follow are still verified.
 func TestTCPOSCOREFailedCancellationWriteKeepsObservationActivatedMeanwhile(t *testing.T) {
+	for name, managed := range map[string]bool{"registration with DoObserve": true, "WriteMessage": false} {
+		t.Run(name, func(t *testing.T) { testTCPOSCOREFailedCancellationWrite(t, managed) })
+	}
+}
+
+func testTCPOSCOREFailedCancellationWrite(t *testing.T, managed bool) {
 	const exchangeTimeout = 200 * time.Millisecond
 	var clockMu sync.Mutex
 	clock := time.Now()
@@ -1374,15 +1380,29 @@ func TestTCPOSCOREFailedCancellationWriteKeepsObservationActivatedMeanwhile(t *t
 		}
 	}
 
-	// A registration written without a consumer, whose requirement expires.
 	req, err := p.cc.NewGetRequest(context.Background(), "/owned")
 	require.NoError(t, err)
 	defer p.cc.ReleaseMessage(req)
 	req.SetToken(p.token)
 	req.SetObserve(0)
-	require.NoError(t, p.cc.WriteMessage(req))
+	patience := exchangeTimeout * 3 / 4
+	registered := make(chan error, 1)
+	if managed {
+		patience = 3 * exchangeTimeout
+		registration := p.cc.AcquireMessage(context.Background())
+		defer p.cc.ReleaseMessage(registration)
+		require.NoError(t, req.Clone(registration))
+		go func() {
+			_, observeErr := p.cc.DoObserve(registration, func(*pool.Message) { notifications <- struct{}{} })
+			registered <- observeErr
+		}()
+	} else {
+		// Nothing waits for its response, so its requirement expires.
+		registered <- p.cc.WriteMessage(req)
+	}
 	_, p.registration = p.request(t)
 
+	advance(exchangeTimeout * 3 / 4)
 	// The first notification arrives while the cancellation is written.
 	fail := func() error {
 		p.respond(t, p.registration, codes.Content, true)
@@ -1394,9 +1414,16 @@ func TestTCPOSCOREFailedCancellationWriteKeepsObservationActivatedMeanwhile(t *t
 	p.conn.failWrite.Store(nil)
 	requireNotification("the notification during the failed cancellation was not verified")
 
-	p.cc.CheckExpirations(advance(3 * exchangeTimeout))
+	require.NoError(t, <-registered)
+	// An error without protection does not end an active observation.
+	unprotected := p.cc.AcquireMessage(context.Background())
+	defer p.cc.ReleaseMessage(unprotected)
+	unprotected.SetCode(codes.Unauthorized)
+	unprotected.SetToken(p.token)
+	require.NoError(t, p.cc.unprotectResponse(unprotected))
+	p.cc.CheckExpirations(advance(patience))
 	p.respond(t, p.registration, codes.Content, true)
-	requireNotification("a notification of the active observation was not verified after the exchange timeout")
+	requireNotification("a notification was not verified after the failed write")
 }
 
 // returnsAfterFirstCheck is a Do that returns right after the first check of

@@ -20,6 +20,8 @@ import (
 // gets the code of every response that reaches the application outside of Do
 // and that is authenticated or not marked as an unprotected error.
 type tcpOSCORERefreshPeer struct {
+	// managed tells that DoObserve made the observation.
+	managed bool
 	*tcpOSCOREObservePeer
 	notified chan codes.Code
 }
@@ -35,7 +37,7 @@ func forTCPOSCOREObservers(t *testing.T, test func(t *testing.T, p *tcpOSCORERef
 
 func newTCPOSCORERefreshPeer(t *testing.T, managed bool) *tcpOSCORERefreshPeer {
 	t.Helper()
-	p := &tcpOSCORERefreshPeer{notified: make(chan codes.Code, 16)}
+	p := &tcpOSCORERefreshPeer{managed: managed, notified: make(chan codes.Code, 16)}
 	notify := func(r *pool.Message) {
 		if !oscore.IsUnprotectedError(r.Context()) {
 			p.notified <- r.Code()
@@ -63,6 +65,14 @@ func newTCPOSCORERefreshPeer(t *testing.T, managed bool) *tcpOSCORERefreshPeer {
 	require.NoError(t, <-registered)
 	<-p.notified
 	return p
+}
+
+// patience is a time without a notification after which the observation goes on.
+func (p *tcpOSCORERefreshPeer) patience() time.Duration {
+	if p.managed {
+		return time.Hour
+	}
+	return tcpOSCOREObserveCancelBackstop - 10*time.Second
 }
 
 func (p *tcpOSCORERefreshPeer) registrationRequest(t *testing.T) *pool.Message {
@@ -146,7 +156,7 @@ func TestTCPOSCORERefreshKeepsObservation(t *testing.T) {
 		for range 2 {
 			refresh := p.refresh(t)
 			p.requirePlaintextRefused(t)
-			p.cc.CheckExpirations(time.Now().Add(time.Hour))
+			p.cc.CheckExpirations(time.Now().Add(p.patience()))
 			p.requirePlaintextRefused(t)
 			p.requireDelivered(t, p.notification(t, refresh))
 			p.requireDelivered(t, p.notification(t, refresh))
@@ -346,12 +356,50 @@ func TestTCPOSCOREUnsentOverlappingRefreshesWithCancellation(t *testing.T) {
 	p.requireDelivered(t, p.protect(t, cancellation, codes.Content))
 }
 
-// A refresh does not expire, also when nothing checks the expirations.
+// An observation stays active after a time without a notification, unless it was
+// not made with DoObserve: then each notification extends the time, and it
+// expires after the last one.
+func TestTCPOSCOREObservationWithoutNotification(t *testing.T) {
+	forTCPOSCOREObservers(t, func(t *testing.T, p *tcpOSCORERefreshPeer) {
+		clock := time.Now()
+		p.cc.oscoreNow = func() time.Time { return clock }
+		pass := func(d time.Duration) {
+			clock = clock.Add(d)
+			p.cc.CheckExpirations(clock)
+			p.requirePlaintextRefused(t)
+		}
+		for range 3 {
+			pass(p.patience())
+			p.requireDelivered(t, p.notification(t, p.registration))
+		}
+		pass(tcpOSCOREObserveCancelBackstop)
+		if p.managed {
+			p.requireDelivered(t, p.notification(t, p.registration))
+			return
+		}
+		p.requireNoOSCOREState(t)
+		p.requireRefused(t, p.notification(t, p.registration))
+	})
+}
+
+// A registration that is sent again and never answered expires too, if it was not
+// made with DoObserve.
+func TestTCPOSCOREUnansweredRefreshExpires(t *testing.T) {
+	p := newTCPOSCORERefreshPeer(t, false)
+	refresh := p.refresh(t)
+	p.cc.CheckExpirations(time.Now().Add(tcpOSCOREObserveCancelBackstop + time.Second))
+	_, ok := p.exchange(t)
+	require.False(t, ok)
+	p.requireRefused(t, p.notification(t, refresh))
+}
+
+// A refresh does not expire before the observation, also when nothing checks the
+// expirations.
 func TestTCPOSCORELateResponseToRefresh(t *testing.T) {
 	forTCPOSCOREObservers(t, func(t *testing.T, p *tcpOSCORERefreshPeer) {
 		refresh := p.refresh(t)
 		p.cc.oscoreMu.Lock()
-		p.cc.oscoreNow = func() time.Time { return time.Now().Add(time.Hour) }
+		p.cc.oscoreNow = func() time.Time { return time.Now().Add(p.patience()) }
 		p.cc.oscoreMu.Unlock()
 		p.requireDelivered(t, p.notification(t, refresh))
 	})
@@ -371,7 +419,7 @@ func TestTCPOSCORERegistrationThatRefreshesNothing(t *testing.T) {
 	})
 	for name, end := range map[string]func(*tcpOSCOREExchange){
 		"ended":          func(e *tcpOSCOREExchange) { e.answered = true },
-		"never answered": func(e *tcpOSCOREExchange) { e.expires = time.Now().Add(time.Minute) },
+		"never answered": func(e *tcpOSCOREExchange) { e.notified = false },
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newTCPOSCORERefreshPeer(t, false)

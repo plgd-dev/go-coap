@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -490,9 +491,9 @@ func TestOSCOREEndOfObservationKeepsStateOfLaterRequest(t *testing.T) {
 }
 
 // A registration that a caller sends with Do has no observation of the
-// observation handler: a notification that answers it keeps its OSCORE
-// exchange from expiring, as before owners were recorded.
-func TestOSCORERegistrationSentWithDoKeepsExchange(t *testing.T) {
+// observation handler, so nothing tells when it ends: each notification only
+// extends the time until its OSCORE exchange expires.
+func TestOSCORERegistrationSentWithDoExpires(t *testing.T) {
 	p := newUDPOSCOREObservePeer(t)
 	req, err := p.cc.NewGetRequest(context.Background(), "/owned")
 	require.NoError(t, err)
@@ -515,17 +516,160 @@ func TestOSCORERegistrationSentWithDoKeepsExchange(t *testing.T) {
 
 	p.respond(t, exchange, codes.Content, true)
 	require.NoError(t, <-responded)
-	current, ok = p.exchange(t)
+
+	p.cc.oscoreMu.Lock()
+	current = p.cc.oscoreExchanges[string(p.token)]
+	current.expires = time.Now().Add(time.Minute)
+	p.cc.oscoreExchanges[string(p.token)] = current
+	p.cc.oscoreMu.Unlock()
+	p.respond(t, exchange, codes.Content, true)
+	require.Eventually(t, func() bool {
+		current, ok = p.exchange(t)
+		return ok && current.expires.After(time.Now().Add(ExchangeLifetime-time.Minute))
+	}, time.Second, time.Millisecond, "a notification did not extend the time")
+	p.requireOSCOREStateExpires(t)
+}
+
+// A notification that arrives while the write of an Observe cancellation is
+// failing makes the observation active, or extends the time of a registration
+// that was not sent with Observe. The registration restored after the failed
+// write keeps that.
+func TestOSCOREFailedCancellationWriteKeepsExpiryOfNotification(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("managed=%t", managed), func(t *testing.T) {
+			p := newUDPOSCOREObservePeer(t)
+			req, err := p.cc.NewGetRequest(context.Background(), "/owned")
+			require.NoError(t, err)
+			defer p.cc.ReleaseMessage(req)
+			req.SetObserve(0)
+			if managed {
+				p.observe(t)
+			} else {
+				require.NoError(t, p.cc.WriteMessage(req))
+				_, p.registration = p.request(t)
+			}
+			// As if no notification arrived for some time, or none yet.
+			p.cc.oscoreMu.Lock()
+			current := p.cc.oscoreExchanges[string(p.token)]
+			current.expires = time.Now().Add(time.Minute)
+			p.cc.storeOSCOREExchangeLocked(string(p.token), current)
+			p.cc.oscoreMu.Unlock()
+			extended := func() bool {
+				updated, exists := p.exchange(t)
+				if managed {
+					return exists && updated.expires.IsZero()
+				}
+				return exists && updated.expires.After(time.Now().Add(ExchangeLifetime-time.Minute))
+			}
+
+			errWrite := errors.New("write failed")
+			session, ok := p.cc.session.(*responseRecordingSession)
+			require.True(t, ok)
+			session.onWrite = func(*pool.Message) error {
+				// The first write of the cancellation fails at once.
+				p.respond(t, p.registration, codes.Content, true)
+				require.Eventually(t, extended, time.Second, time.Millisecond)
+				return errWrite
+			}
+			req.SetObserve(1)
+			req.SetMessageID(p.cc.GetMessageID())
+			require.ErrorIs(t, p.cc.WriteMessage(req), errWrite)
+
+			current, ok = p.exchange(t)
+			require.True(t, ok)
+			require.Nil(t, current.cancelContext, "the cancellation was not sent")
+			require.True(t, extended(), "the restored registration lost the time that the notification gave it")
+		})
+	}
+}
+
+// A notification that answers a new registration while its write is failing does
+// not extend the time of the registration before it, which has another exchange.
+func TestOSCOREFailedRegistrationWriteKeepsExpiryOfEarlierRegistration(t *testing.T) {
+	p := newUDPOSCOREObservePeer(t)
+	req, err := p.cc.NewGetRequest(context.Background(), "/owned")
+	require.NoError(t, err)
+	defer p.cc.ReleaseMessage(req)
+	req.SetObserve(0)
+	require.NoError(t, p.cc.WriteMessage(req))
+	p.request(t)
+	earlier, ok := p.exchange(t)
 	require.True(t, ok)
-	require.True(t, current.expires.IsZero(),
-		"a notification did not keep the OSCORE exchange of a registration sent with Do from expiring")
+
+	errWrite := errors.New("write failed")
+	session, ok := p.cc.session.(*responseRecordingSession)
+	require.True(t, ok)
+	session.onWrite = func(r *pool.Message) error {
+		wire, wireErr := udpPoolMessageToOSCOREMessage(r)
+		require.NoError(t, wireErr)
+		_, exchange, unprotectErr := p.server.UnprotectRequest(wire)
+		require.NoError(t, unprotectErr)
+		published, exists := p.exchange(t)
+		require.True(t, exists)
+		p.respond(t, exchange, codes.Content, true)
+		require.Eventually(t, func() bool {
+			current, found := p.exchange(t)
+			return found && current.expires.After(published.expires)
+		}, time.Second, time.Millisecond)
+		return errWrite
+	}
+	req.SetMessageID(p.cc.GetMessageID())
+	require.ErrorIs(t, p.cc.WriteMessage(req), errWrite)
+
+	restored, ok := p.exchange(t)
+	require.True(t, ok)
+	require.Equal(t, earlier.exchange, restored.exchange)
+	require.Equal(t, earlier.expires, restored.expires)
+}
+
+// A notification does not extend the time until the OSCORE exchange of an ended
+// observation expires.
+func TestOSCORENotificationOfEndedObservationDoesNotExtendExpiry(t *testing.T) {
+	p := newUDPOSCOREObservePeer(t)
+	o := p.observe(t)
+	require.True(t, p.cc.observationHandler.ForgetObservation(p.token))
+	p.cc.CancelObservationInstance(p.token, o)
+	ended, ok := p.exchange(t)
+	require.True(t, ok)
+	require.False(t, ended.expires.IsZero())
+	require.NoError(t, p.cc.updateOSCOREExchangeResponse(string(p.token), ended, false, true, nil))
+	current, ok := p.exchange(t)
+	require.True(t, ok)
+	require.Equal(t, ended.expires, current.expires)
+}
+
+// The OSCORE exchange of a later Q-Block1 payload of a registration, which has a
+// token of its own, expires also if a response with Observe answers it.
+func TestOSCORELaterQBlock1PayloadOfRegistrationExpires(t *testing.T) {
+	p := newUDPOSCOREObservePeer(t, func(cfg *Config) {
+		cfg.BlockwiseEnable = true
+		cfg.QBlockwiseMode = blockwise.QBlockwiseOnly
+		cfg.GetToken = message.GetToken
+	})
+	p.cc.blockWise = blockwise.New(p.cc, time.Minute, func(error) {}, p.cc.GetObservationRequest)
+	req, err := p.cc.NewFetchRequest(context.Background(), "/owned", message.AppOctets, bytes.NewReader(make([]byte, 1500)))
+	require.NoError(t, err)
+	t.Cleanup(func() { p.cc.ReleaseMessage(req) })
+	req.SetType(message.Confirmable)
+	req.SetObserve(0)
+	registered := make(chan error, 1)
+	go func() {
+		_, observeErr := p.cc.DoObserve(req, func(*pool.Message) {})
+		registered <- observeErr
+	}()
+	p.request(t)
+	payload, exchange := p.request(t)
+	p.token = payload.Token
+	p.respond(t, exchange, codes.NotFound, true)
+	require.Error(t, <-registered)
+	p.requireOSCOREStateExpires(t)
 }
 
 // A caller may send the message of an observation that has ended again with
 // Do. That registration is not one of the observation handler: a notification
-// that answers it keeps its OSCORE exchange from expiring, as for one that
+// that answers it does not keep its OSCORE exchange from expiring, as for one that
 // never registered an observation.
-func TestOSCORERegistrationSentWithDoAfterObserveKeepsExchange(t *testing.T) {
+func TestOSCORERegistrationSentWithDoAfterObserveExpires(t *testing.T) {
 	p := newUDPOSCOREObservePeer(t)
 	req, err := p.cc.NewGetRequest(context.Background(), "/owned")
 	require.NoError(t, err)
@@ -555,10 +699,9 @@ func TestOSCORERegistrationSentWithDoAfterObserveKeepsExchange(t *testing.T) {
 	require.Zero(t, observe)
 	p.respond(t, exchange, codes.Content, true)
 	require.NoError(t, <-responded)
-	current, ok := p.exchange(t)
+	_, ok := p.exchange(t)
 	require.True(t, ok)
-	require.True(t, current.expires.IsZero(),
-		"a notification did not keep the OSCORE exchange of a registration sent with Do from expiring")
+	p.requireOSCOREStateExpires(t)
 }
 
 // A FETCH registration whose body is sent in Block1 blocks is sent as

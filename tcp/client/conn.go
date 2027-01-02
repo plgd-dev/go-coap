@@ -144,6 +144,9 @@ type tcpOSCOREExchange struct {
 	// responses that are still in flight and for an Observe cancellation that
 	// may follow, and a notification does not make it active again.
 	released bool
+	// notified reports that a notification extended the expiry of exchange, that
+	// of a registration sent with Do.
+	notified bool
 	// registration is shared by the copies of the entry of an Observe
 	// registration, also those taken before a response is verified, so that
 	// they see when the observation ends (see tcpOSCOREResponseWait).
@@ -330,11 +333,21 @@ func (w tcpOSCOREResponseWait) observationEnded() bool {
 var errTCPOSCOREExchangeAnswered = fmt.Errorf("%w: OSCORE exchange already answered", oscore.ErrNoSecurityContext)
 
 // activeObservation reports whether e belongs to an observation that has
-// received a protected notification and has not been canceled. It may be the
+// received a protected notification and has not been canceled. That of a
+// registration sent with Do still expires (see expired). It may be the
 // entry of a registration that refreshes the observation (RFC 7641 section
 // 3.3.1) and waits for its response.
 func (e tcpOSCOREExchange) activeObservation() bool {
-	return e.observe && (e.expires.IsZero() || e.refresh != nil && !e.released)
+	return e.observe && (e.expires.IsZero() || !e.released && (e.notified || e.refresh != nil))
+}
+
+// expired reports whether e has expired at now. The entry of an active
+// observation has not, unless it was registered with Do: nothing tells when that
+// one ends, so a notification only extends the time. An entry with a pending
+// cancellation has not expired either.
+func (e tcpOSCOREExchange) expired(now time.Time) bool {
+	return !e.expires.IsZero() && !now.Before(e.expires) && !e.pendingCancellation(now) &&
+		(e.owner == nil || !e.activeObservation())
 }
 
 // setCancellation gives e the Observe cancellation of other, if any.
@@ -1157,6 +1170,9 @@ func withLaterTCPOSCOREState(previous, current tcpOSCOREExchange, failed oscore.
 		// is active, so its exchange must not expire again.
 		previous.expires = time.Time{}
 	}
+	if current.notified {
+		previous.expires, previous.notified = current.expires, true
+	}
 	return previous
 }
 
@@ -1341,7 +1357,7 @@ func (cc *Conn) oscoreExchangeForResponse(key string) (tcpOSCOREExchange, bool) 
 	exchange, ok := cc.oscoreExchanges[key]
 	if ok {
 		now := cc.now()
-		if !exchange.expires.IsZero() && !exchange.activeObservation() && now.After(exchange.expires) && !exchange.pendingCancellation(now) &&
+		if exchange.expired(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, key)
@@ -1412,7 +1428,15 @@ func (cc *Conn) updateTCPOSCOREExchangeResponse(
 		return err
 	}
 	if current.observe && !current.released && !usedCancelExchange && hasObserve {
-		current.expires = time.Time{}
+		if current.owner != nil {
+			current.expires = time.Time{}
+		} else {
+			// Nothing tells when a registration sent with Do ends. The peer must
+			// not decide for how long its exchange is kept, so the Max-Age of the
+			// notification does not count.
+			current.expires = cc.oscoreExpiry()
+			current.notified = true
+		}
 	}
 	if !usedCancelExchange && !hasObserve && current.pendingCancellation(cc.now()) {
 		// The final response of the exchange: the entry stays for the
@@ -2462,7 +2486,7 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 			}
 			cc.oscoreExchanges[token] = exchange
 		}
-		if !exchange.expires.IsZero() && !exchange.activeObservation() && !now.Before(exchange.expires) && !exchange.pendingCancellation(now) &&
+		if exchange.expired(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, token)
