@@ -88,6 +88,11 @@ type Engine[C Client] struct {
 	// notification borrows while it copies its body, even after that body
 	// was retired. It has an entry only while such a copy runs.
 	q2Loans map[string]*q2SendTransfer
+	// q2NotificationTurns counts the notifications in the order in which they
+	// were written. The turn of one is taken before its body is copied, so that
+	// it does not take the place of a newer one whose copy ended first. Calls that
+	// overlap have no order: either may be the newer one.
+	q2NotificationTurns atomic.Uint64
 	// qTerminalObservations holds, by observation key, the retained terminal
 	// notification body that keeps the observation slot of its token
 	// (heldObservationSlot), so that a new registration with that token takes

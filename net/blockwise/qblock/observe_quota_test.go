@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -222,6 +223,118 @@ func TestQBlockNotificationReplacementSupersededDuringCopy(t *testing.T) {
 	require.Equal(t, bytesBefore+6, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 	qTestRequireSlots(t, engine, 0, 1)
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}
+
+// A notification that is overtaken while its body is copied, with the budget for
+// it reserved, does not take the place of the newer one.
+func TestQBlockReservedNotificationSupersededDuringCopy(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		final   bool
+		expired bool
+	}{
+		{name: "by a notification"},
+		{name: "by a notification that expired", expired: true},
+		{name: "by a final notification", final: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			engine, generation, _ := qTestNotificationEngine(t)
+			var newer *q2SendTransfer
+			handled, err := engine.WriteNotification(qTestNotificationReading(qTestSlotBytes+12, func() {
+				sequence := new(uint32(3))
+				if tt.final {
+					sequence = nil
+				}
+				_, newerErr := engine.WriteNotification(qTestNotification(sequence, qTestSlotBytes+6), nil)
+				require.NoError(t, newerErr)
+				if tt.expired {
+					engine.CheckExpirations(time.Now().Add(time.Hour))
+				}
+				newer = engine.q2Senders[generation.key]
+			}), nil)
+			require.True(t, handled)
+			require.ErrorIs(t, err, ErrQBlockNotificationSuperseded)
+			require.Equal(t, tt.expired, newer == nil)
+			require.Same(t, newer, engine.q2Senders[generation.key])
+			qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+		})
+	}
+}
+
+// A final notification ends the observation also when another one was written
+// while its body was copied.
+func TestQBlockFinalNotificationOvertakenDuringCopy(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, _ := qTestNotificationEngine(t)
+	final := qTestNotificationReading(qTestSlotBytes+12, func() {
+		_, err := engine.WriteNotification(qTestNotification(new(uint32(3)), qTestSlotBytes+6), nil)
+		require.NoError(t, err)
+	})
+	final.Remove(message.Observe)
+	_, err := engine.WriteNotification(final, nil)
+	require.NoError(t, err)
+	require.Empty(t, engine.qObservations)
+	require.Equal(t, int64(qTestSlotBytes+12), engine.q2Senders[generation.key].size)
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}
+
+// The observation goes on when its final notification was not sent. A
+// notification that was overtaken before is still refused.
+func TestQBlockUnsentFinalNotificationKeepsTheOrder(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, _, _ := qTestNotificationEngine(t)
+	copying, resume, overtaken := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	notSent := &requestnotsent.Error{Err: context.DeadlineExceeded}
+	final := qTestNotificationReading(qTestSlotBytes+12, func() {
+		go func() {
+			_, err := engine.WriteNotification(qTestNotificationReading(qTestSlotBytes+10, func() {
+				close(copying)
+				<-resume
+			}), nil)
+			overtaken <- err
+		}()
+		<-copying
+		_, err := engine.WriteNotification(qTestNotification(new(uint32(3)), qTestSlotBytes+6), nil)
+		require.NoError(t, err)
+		engine.cc.sendErr = notSent
+	})
+	final.Remove(message.Observe)
+	_, err := engine.WriteNotification(final, nil)
+	require.ErrorIs(t, err, notSent)
+	require.Len(t, engine.qObservations, 1)
+	engine.cc.sendErr = nil
+	close(resume)
+	require.ErrorIs(t, <-overtaken, ErrQBlockNotificationSuperseded)
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}
+
+// A notification whose copy ends while a newer one copies its body with
+// borrowed quota gives way to it.
+func TestQBlockReservedNotificationKeepsNewerCopy(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, old := qTestNotificationEngine(t)
+	unfill := qTestFillBytes(engine, 0)
+	copying, resume, newerErr := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	// Its body fits in the observation slot, so it needs no other budget.
+	_, err := engine.WriteNotification(qTestNotificationReading(6, func() {
+		go func() {
+			_, errN := engine.WriteNotification(qTestNotificationReading(qTestSlotBytes+10, func() {
+				close(copying)
+				<-resume
+			}), nil)
+			newerErr <- errN
+		}()
+		<-copying
+	}), nil)
+	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded)
+	require.Same(t, old, engine.q2Senders[generation.key])
+	close(resume)
+	require.NoError(t, <-newerErr)
+	unfill()
+	require.NotSame(t, old, engine.q2Senders[generation.key])
+	require.Equal(t, int64(qTestSlotBytes+10), engine.q2Senders[generation.key].size)
 	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
 }
 

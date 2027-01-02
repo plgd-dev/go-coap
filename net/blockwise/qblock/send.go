@@ -80,6 +80,9 @@ type q2SendTransfer struct {
 	// borrows while it copies its body outside q2SendMu. Retiring the transfer
 	// then leaves its bytes charged until that replacement settles.
 	quotaLent bool
+	// loanTurn is the turn of the notification that borrows the quota (see
+	// Engine.q2NotificationTurns).
+	loanTurn uint64
 	// setClaims holds the pending claims of whole-body NON requests on their
 	// sets (claimQ2Set).
 	setClaims map[*q2SetClaim]struct{}
@@ -1432,13 +1435,13 @@ func (b *Engine[C]) cacheQBlock2ResponseForRequest(ctx context.Context, key, ide
 func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity string, response *pool.Message,
 	mode message.Type, generation *qObservation, origin *q2RequestOrigin,
 ) (*q2SendTransfer, error) {
+	turn := b.q2NotificationTurns.Add(1)
 	claim := origin.observationClaim(generation, response)
 	reserveTransfer := generation == nil && claim == nil
 	stored, size, cost, err := b.snapshotQ2NotificationBody(ctx, response, mode, reserveTransfer)
 	if err != nil {
 		if generation != nil && errors.Is(err, ErrQBlockTooLarge) {
-			return b.cacheQBlock2NotificationWithExistingBody(ctx, key, identity, response, mode, generation,
-				origin)
+			return b.cacheQBlock2NotificationWithExistingBody(ctx, key, response, mode, generation, turn)
 		}
 		return nil, err
 	}
@@ -1460,7 +1463,7 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		b.cc.ReleaseMessage(stored)
 		return nil, err
 	}
-	if err := b.validateQNotificationLocked(generation); err != nil {
+	if err := b.validateQNotificationTurnLocked(key, generation, response, turn); err != nil {
 		b.q2SendMu.Unlock()
 		b.cc.ReleaseMessage(stored)
 		return nil, err
@@ -1481,7 +1484,7 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	b.markQ2BodylessRequestLocked(key, transfer, origin, generation)
 	retained = true
 	claim.passTo(transfer)
-	b.finishQNotificationLocked(key, generation, transfer, response.HasOption(message.Observe))
+	b.finishQNotificationLocked(key, generation, transfer, turn)
 	b.q2SendMu.Unlock()
 	return transfer, nil
 }
@@ -1491,9 +1494,10 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 // old body's byte quota (quotaLent) and reserves only the growth, so at most
 // one such replacement per retained body copies a body at a time. The body is
 // read without q2SendMu; the borrowed quota stays charged until the copy
-// settles, even when the old body is retired meanwhile.
-func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context, key, identity string,
-	response *pool.Message, mode message.Type, generation *qObservation, origin *q2RequestOrigin,
+// settles, even when the old body is retired meanwhile. turn is that of the
+// notification (see Engine.q2NotificationTurns).
+func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context, key string,
+	response *pool.Message, mode message.Type, generation *qObservation, turn uint64,
 ) (*q2SendTransfer, error) {
 	size, err := q2NotificationBodySize(response)
 	if err != nil {
@@ -1506,7 +1510,7 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		b.q2SendMu.Unlock()
 		return nil, closedErr
 	}
-	if validateErr := b.validateQNotificationLocked(generation); validateErr != nil {
+	if validateErr := b.validateQNotificationTurnLocked(key, generation, response, turn); validateErr != nil {
 		b.q2SendMu.Unlock()
 		return nil, validateErr
 	}
@@ -1528,6 +1532,7 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		return nil, ErrQBlockTooLarge
 	}
 	old.quotaLent = true
+	old.loanTurn = turn
 	if b.q2Loans == nil {
 		b.q2Loans = make(map[string]*q2SendTransfer)
 	}
@@ -1576,11 +1581,11 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 	b.endQ2LoanLocked(key, old)
 	b.qReleaseBytes(charged - cost)
 	b.q2SendBytes += size
-	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, origin)
+	transfer := b.newQ2SendTransfer(response, stored, size, generation.identity, mode, generation, nil)
 	transfer.cost = cost
 	b.q2Senders[key] = transfer
-	b.markQ2BodylessRequestLocked(key, transfer, origin, generation)
-	b.finishQNotificationLocked(key, generation, transfer, response.HasOption(message.Observe))
+	b.markQ2BodylessRequestLocked(key, transfer, nil, generation)
+	b.finishQNotificationLocked(key, generation, transfer, turn)
 	return transfer, nil
 }
 

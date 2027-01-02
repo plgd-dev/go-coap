@@ -301,7 +301,8 @@ section 1.3 aims at eventual consistency). The application should soon send
 a notification with the current state again, or end the observation with a
 non-2.xx notification, which carries no Observe option (RFC 7641 section
 3.2). A notification overtaken by a newer one returns
-`qblock.ErrQBlockNotificationSuperseded`, and so does one, final or not, that may
+`qblock.ErrQBlockNotificationSuperseded` (of two that are written at the same time,
+either may count as the newer one), and so does one, final or not, that may
 have been sent before the client registered again; write a new final notification
 if the new registration is to end too. A notification, final or not, that was not
 sent because the client registered again, also while the handler of the new
