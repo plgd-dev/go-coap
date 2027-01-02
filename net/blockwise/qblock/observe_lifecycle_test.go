@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
@@ -1446,6 +1447,28 @@ func TestQBlockObserveNotificationWhileRegistrationHandled(t *testing.T) {
 				refuse(w)
 			})
 		}},
+		{name: "deregistration refused", renew: func(t *testing.T, s scope) {
+			s.handle(1, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				require.NoError(t, s.write())
+				require.NoError(t, w.SetResponse(codes.ServiceUnavailable, message.TextPlain, nil))
+			})
+		}},
+		{name: "deregistration accepted", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			s.handle(1, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+			})
+		}},
+		{name: "notification of the peer with the same token", renew: func(_ *testing.T, s scope) {
+			notification := newTestNotification(&pool.Message{}, 1)
+			notification.SetToken(message.Token(token))
+			s.b.Deregistration(notification, nil)(notification.Code())
+		}},
+		{name: "registered while a deregistration is handled", renew: func(t *testing.T, s scope) {
+			s.handle(1, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				s.handle(0, register)
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+			})
+		}},
 		{name: "closed meanwhile", closed: true, renew: func(_ *testing.T, s scope) {
 			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
 				s.b.CloseQBlockTransfers()
@@ -1466,6 +1489,7 @@ func TestQBlockObserveNotificationWhileRegistrationHandled(t *testing.T) {
 					request.SetCode(codes.FETCH)
 					request.SetType(message.NonConfirmable)
 					request.SetToken(message.Token(token))
+					request.SetMessageID(int32(tag))
 					request.SetObserve(observe)
 					block, err := EncodeQBlockOption(SZX16, 0, true)
 					require.NoError(t, err)
@@ -1478,9 +1502,11 @@ func TestQBlockObserveNotificationWhileRegistrationHandled(t *testing.T) {
 					}
 					w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
 					handled := false
-					require.True(t, b.Handle(w, request, SZX16, nil, func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+					require.True(t, b.Handle(w, request, SZX16, nil, func(w *responsewriter.ResponseWriter[*qTestTransport], r *pool.Message) {
 						handled = true
+						answered := b.Deregistration(r, nil)
 						handler(w)
+						answered(deregistration.AnswerCode(w))
 					}))
 					require.True(t, handled)
 				}

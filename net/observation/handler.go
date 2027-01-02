@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -1301,11 +1302,17 @@ func (o *Observation[C]) deregister() {
 // ended by it at the server. The observation is no longer active then, so no
 // notification is delivered, and the transport handles one as unmatched.
 //
-// When the deregistration request fails, or its response is an unprotected
-// OSCORE error, Cancel returns the error and the next call repeats the
-// deregistration. Each call sends the request with its own opts, not those of
-// the call that failed: a caller that passed opts passes the same opts again
-// to repeat the same deregistration. Cancel returns nil without sending anything when it
+// When the deregistration request fails, its response is an unprotected
+// OSCORE error, or the server refuses it with a code that tells that it did not
+// process it (4.02, 4.08, 4.13, 4.29 or 5.03), Cancel returns the error and the
+// next call repeats the deregistration. A server that is overloaded may refuse
+// that one too, so a caller that repeats it until Cancel returns nil should
+// wait between the calls. It should also give up in the end: a server that
+// accepted the deregistration with a response that is too large answers each
+// repeated one with 4.13. After any other error response the observation has
+// ended. Each call sends the request with its own opts, not those of the call
+// that failed: a caller that passed opts passes the same opts again to repeat
+// the same deregistration. Cancel returns nil without sending anything when it
 // has nothing to deregister: the observation already ended, another call is
 // deregistering it, or a failed deregistration can no longer be repeated,
 // because the connection is closed or a newer observation holds the token,
@@ -1343,8 +1350,9 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 		// path could have sent it (RFC 8613 Appendix D.5.3, section 8.4), and
 		// a proxy that sent one may or may not have forwarded the request.
 		// Whether the server processed the deregistration is unknown, and
-		// repeating it is harmless, so the next call repeats it.
-		if isUnprotectedError(resp) {
+		// repeating it is harmless, so the next call repeats it. A server that
+		// refused the deregistration still has this client as an observer.
+		if isUnprotectedError(resp) || deregistration.IsRefusal(resp.Code()) {
 			failed = true
 		}
 		return fmt.Errorf("unexpected return code(%v)", resp.Code())

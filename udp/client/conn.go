@@ -2706,8 +2706,9 @@ func (cc *Conn) outerBlockwiseProxyRequestHandler(next HandlerFunc) HandlerFunc 
 
 func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next HandlerFunc) HandlerFunc {
 	return func(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) {
+		accepted := func(codes.Code) { /* Nothing waits for the answer. */ }
 		if !hasOSCORERequestContext(rm) {
-			answered, ok := cc.unprotectReassembledOuterOSCORERequest(m, rm)
+			requestAnswered, answered, ok := cc.unprotectReassembledOuterOSCORERequest(m, rm)
 			if !ok {
 				// The handler never sees this request, so block-wise must not
 				// wait for a separate response to it.
@@ -2715,6 +2716,7 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 				return
 			}
 			defer func() { answered(rw) }()
+			accepted = requestAnswered
 			// The writer was created with the options of the outer request,
 			// which cannot carry No-Response: it is in the decrypted request.
 			rw.SetRequestOptions(rm.Options()...)
@@ -2728,6 +2730,7 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 		} else {
 			next(rw, rm)
 		}
+		accepted(deregistration.AnswerCode(rw))
 		if hasOSCOREContext(ctx) {
 			blockoptions.RemoveResponseBlock1(rw.Message())
 			cc.protectOuterBlockwiseResponse(ctx, rw, request)
@@ -2947,16 +2950,18 @@ func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsReq
 
 // unprotectReassembledOuterOSCORERequest unprotects rm, the request that the
 // Outer Block-wise blocks starting with m reassembled, and records it (see
-// rememberOSCORERequest). It reports whether rm is handled, and returns the
-// function to call with the response writer once the handler has run.
-func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (answered func(*responsewriter.ResponseWriter[*Conn]), ok bool) {
+// rememberOSCORERequest). It reports whether rm is handled, and returns two
+// functions to call once the handler has run: accepted with the code
+// of its response (see blockwise.BlockWise.RequestAccepted), and answered with
+// the response writer once the response is protected.
+func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (accepted func(codes.Code), answered func(*responsewriter.ResponseWriter[*Conn]), ok bool) {
 	processed, err := cc.processReassembledOuterOSCORERequest(rm, m.MessageID())
 	if err != nil {
 		cc.errors(err)
-		return nil, false
+		return nil, nil, false
 	}
 	if !processed {
-		return nil, false
+		return nil, nil, false
 	}
 	m.SetContext(rm.Context())
 	receivedcontext.Update(rm)
@@ -2964,12 +2969,13 @@ func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (ans
 	exchange, protected, dispatch := cc.rememberOSCORERequest(rm.Context(), request, false)
 	if !dispatch {
 		cc.errors(fmt.Errorf("%v: dropped a plaintext request with the token of a protected exchange", cc.RemoteAddr()))
-		return nil, false
+		return nil, nil, false
 	}
+	accepted = func(codes.Code) { /* Nothing waits for the answer. */ }
 	if cc.blockWise != nil {
-		cc.blockWise.RequestAccepted(rm, cc.peerEndpoint())
+		accepted = cc.blockWise.RequestAccepted(rm, cc.peerEndpoint())
 	}
-	return func(rw *responsewriter.ResponseWriter[*Conn]) {
+	return accepted, func(rw *responsewriter.ResponseWriter[*Conn]) {
 		if protected && rw.Message().IsModified() && rw.Message().Code() != codes.Empty {
 			cc.endPendingOSCOREResponse(request.token, exchange, true)
 		}

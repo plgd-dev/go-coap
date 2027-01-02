@@ -1038,7 +1038,7 @@ func (b *Engine[C]) prepareQBlock2Response(
 	claim *qObservationClaim, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) error {
 	if observe, observeErr := q2Request.Observe(); observeErr == nil && observe == 0 {
-		b.cancelQObservationOf(q2Request, remoteAddr, false)
+		b.cancelQObservationOf(q2Request, remoteAddr)
 	}
 	// The response is sent at the block size handleQBlock2 negotiates.
 	szx, err := b.q2ResponseSZX(q2Request, maxSZX)
@@ -1049,14 +1049,15 @@ func (b *Engine[C]) prepareQBlock2Response(
 	// observation slot, which registerCompletedQ1Observation takes over.
 	if err := b.cacheQBlock2ResponseForRequest(r.Context(), q2TransferKey(q2Request, remoteAddr),
 		qTransferKey(q2Request, remoteAddr, nil, true), w.Message(), r.Type(),
-		q2RequestOrigin{claim: claim, szx: szx}); err != nil {
+		q2RequestOrigin{messageID: q2Request.MessageID(), hasMessageID: true, claim: claim, szx: szx}); err != nil {
 		return err
 	}
 	// q2Request has no payload and, when the upload had no Q-Block2 option,
 	// asks for the entire body (ensureQBlock2Capability). It still keeps the
 	// Request-Tag that every Q-Block1 request carries (validateQBlock1, RFC
 	// 9177 Section 4.3), so isQ2NewRequest does not take it for a new request
-	// and handleQBlock2 answers it from the response just cached.
+	// and handleQBlock2 answers it from the response just cached. That of a
+	// deregistration is found by the message ID.
 	return b.handleQBlock2(w, q2Request, maxSZX, remoteAddr, next)
 }
 

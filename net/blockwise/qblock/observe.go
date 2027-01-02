@@ -5,15 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
@@ -81,23 +84,65 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 }
 
 // cancelQObservationOf is CancelQBlockObservation for the token of the request
-// r, unless its observation is one of another OSCORE identity. With client,
-// the client is no longer an observer, also while a registration that replaces
-// the observation is handled.
-func (b *Engine[C]) cancelQObservationOf(r *pool.Message, remote net.Addr, client bool) {
+// r, unless its observation is one of another OSCORE identity. A registration
+// that replaces the observation goes on.
+func (b *Engine[C]) cancelQObservationOf(r *pool.Message, remote net.Addr) {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	key := qObservationKey(r.Token(), remote)
 	if !b.ofAnotherQPeerLocked(key, qPeer(r)) {
-		b.cancelQObservationOfKeyLocked(key, client)
+		b.cancelQObservationOfKeyLocked(key, false)
 	}
 }
 
-// EndDeregisteredObservation ends the observation of the token of the request r
-// if r is a deregistration (Observe 1) of the same OSCORE identity.
-func (b *Engine[C]) EndDeregisteredObservation(r *pool.Message, remote net.Addr) {
-	if observe, err := r.Observe(); err == nil && observe == 1 {
-		b.cancelQObservationOf(r, remote, true)
+// Deregistration returns the function to call with the code of the answer to the
+// request r. If r is a deregistration (Observe 1), that ends the observation that
+// its token has now for the same OSCORE identity, and what renews it, unless the
+// code refuses r: the application then still has the observer. A later
+// registration with the token stays.
+func (b *Engine[C]) Deregistration(r *pool.Message, remote net.Addr) func(code codes.Code) {
+	if !deregistration.IsReceivedRequest(r) {
+		return func(codes.Code) { /* It ends no observation. */ }
+	}
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	key := qObservationKey(r.Token(), remote)
+	if b.ofAnotherQPeerLocked(key, qPeer(r)) {
+		return func(codes.Code) { /* It ends no observation. */ }
+	}
+	observation := b.qObservations[key]
+	if terminal, ok := b.qTerminalObservations[key]; ok && observation == nil {
+		observation = terminal.observation
+	}
+	renewals := maps.Clone(b.qRenewals[key])
+	return func(code codes.Code) {
+		if !deregistration.IsRefusal(code) {
+			b.endDeregisteredObservation(key, observation, renewals)
+		}
+	}
+}
+
+func (b *Engine[C]) endDeregisteredObservation(key string, observation *qObservation, renewals map[*qObservationClaim]struct{}) {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	current := b.qRenewals[key]
+	for claim := range renewals {
+		if _, renewing := current[claim]; !renewing {
+			continue
+		}
+		delete(current, claim)
+		if len(current) == 0 {
+			delete(b.qRenewals, key)
+			b.rememberQCancellationLocked(key, latestQOrder(renewals))
+		}
+	}
+	if observation == nil {
+		return
+	}
+	// Its final notification may have ended it already.
+	observation.canceled = true
+	if b.qObservations[key] == observation {
+		b.cancelQObservationLocked(observation)
 	}
 }
 

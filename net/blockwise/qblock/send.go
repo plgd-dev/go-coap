@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -498,8 +499,9 @@ func negotiateQ2SZX(r *pool.Message, szx SZX, num int64, maxSZX SZX) (SZX, bool,
 	return maxSZX, true, nil
 }
 
-// prepareQ2ObservationRequest ends the observation of r's token when r
-// carries Observe. A registration (Observe 0) passes its observation slot, and
+// prepareQ2ObservationRequest prepares the observation of r's token when r
+// carries Observe. A deregistration ends it only once the handler answered (see
+// Deregistration). A registration (Observe 0) ends it and passes its observation slot, and
 // for NUM=0 that of a terminal notification body of the token, to claim
 // (takeOverQObservationSlotLocked).
 func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.Addr, num int64, claim *qObservationClaim) {
@@ -511,7 +513,6 @@ func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.
 		return
 	}
 	if observe != 0 {
-		b.cancelQObservationOf(r, remoteAddr, true)
 		return
 	}
 	b.q2SendMu.Lock()
@@ -659,7 +660,8 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, ctx q2ResponseLoadContext) (s
 	key := q2TransferKey(r, ctx.remote)
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
-	newRequest := isQ2NewRequest(r, ctx)
+	// A deregistration is for the handler, whatever body is retained.
+	newRequest := isQ2NewRequest(r, ctx) || deregistration.IsReceivedRequest(r)
 	if newRequest {
 		if transfer := b.q2Senders[key]; transfer != nil &&
 			transfer.hasRequestMessageID && transfer.mode == r.Type() &&

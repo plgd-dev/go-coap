@@ -83,6 +83,6 @@ func TestQBlockUnverifiedDeregistrationKeepsObservation(t *testing.T) {
 
 	verified := request(1)
 	verified.SetContext(oscore.ContextWithRequestInfo(verified.Context(), info))
-	b.EndDeregisteredObservation(verified, remote)
+	b.Deregistration(verified, remote)(codes.Content)
 	require.Empty(t, b.qObservations)
 }

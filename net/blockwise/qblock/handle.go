@@ -11,7 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 )
 
-// Handle processes Q requests and observation cancellations. It returns false
+// Handle processes Q requests. It returns false
 // for messages that should continue through the legacy or application handler.
 func (b *Engine[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX,
 	remoteAddr net.Addr, next func(*responsewriter.ResponseWriter[C], *pool.Message),
@@ -19,7 +19,6 @@ func (b *Engine[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message,
 	if !isRequestCode(r.Code()) {
 		return false
 	}
-	b.EndDeregisteredObservation(r, remoteAddr)
 	if b.q1ResponseContinuation(w, r, maxSZX, remoteAddr) {
 		return true
 	}

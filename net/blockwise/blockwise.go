@@ -4178,21 +4178,38 @@ func (b *BlockWise[C]) settleEndingFetchObservation(match sendingMatch, notSent 
 // WriteMessage stored with its token, the FETCH observation of its token (RFC
 // 7641 section 4.1) and, for a deregistration, the Q-Block one. Handling the
 // blocks did none of it, as anyone could have sent them.
-func (b *BlockWise[C]) RequestAccepted(r *pool.Message, remoteAddr net.Addr) {
+//
+// It returns the function to call with the code of the response that the handler
+// set: a deregistration ends its observation only then, and not if the code
+// refuses it (see deregistration.IsRefusal).
+func (b *BlockWise[C]) RequestAccepted(r *pool.Message, remoteAddr net.Addr) (answered func(code codes.Code)) {
+	answered = func(codes.Code) { /* Nothing waits for the answer. */ }
 	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isRequestCode(r.Code()) {
 		// Whatever its Block2 option asks for: r goes to the handler and not to
 		// that response, whose entry it may have reserved (see
 		// reserveReplacedTransfer).
 		b.removeWriteMessageTransfer(r.Token(), remoteAddr, blockwiseKey{}, blockProtectionIdentityFor(r))
 	}
-	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isInitialBlockRequest(r) {
-		identity := blockProtectionIdentityFor(r)
-		if r.Code() == codes.GET || r.Code() == codes.FETCH {
-			b.endFetchObservation(newFetchObservation(remoteAddr.String(), r.Token(), identity))
-		}
-		b.qblock.EndDeregisteredObservation(r, remoteAddr)
-	}
+	// Before newestFetchObservation: a registration that is newer than what it
+	// returns keeps its state.
 	b.requestAccepted(r, remoteAddr)
+	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isInitialBlockRequest(r) {
+		observation := newFetchObservation(remoteAddr.String(), r.Token(), blockProtectionIdentityFor(r))
+		replaces := r.Code() == codes.GET || r.Code() == codes.FETCH
+		if deregistration.IsReceivedRequest(r) {
+			endQBlock := b.qblock.Deregistration(r, remoteAddr)
+			generation := b.newestFetchObservation()
+			answered = func(code codes.Code) {
+				endQBlock(code)
+				if replaces && !deregistration.IsRefusal(code) {
+					b.endFetchObservationUpTo(observation, generation)
+				}
+			}
+		} else if replaces {
+			b.endFetchObservation(observation)
+		}
+	}
+	return answered
 }
 
 // requestAccepted tells that the handler is about to get r, which came from
@@ -4222,11 +4239,15 @@ func (b *BlockWise[C]) hasEndingFetchObservations() bool {
 	return len(b.endingFetchObservations) > 0
 }
 
-// acceptingRequests returns next, preceded by requestAccepted.
+// acceptingRequests returns next, preceded by requestAccepted. A deregistration
+// ends the Q-Block observation of its token once the handler has answered it,
+// unless the answer refuses it.
 func (b *BlockWise[C]) acceptingRequests(remoteAddr net.Addr, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*responsewriter.ResponseWriter[C], *pool.Message) {
 	return func(w *responsewriter.ResponseWriter[C], r *pool.Message) {
 		b.requestAccepted(r, remoteAddr)
+		answered := b.qblock.Deregistration(r, remoteAddr)
 		next(w, r)
+		answered(deregistration.AnswerCode(w))
 	}
 }
 
@@ -4307,6 +4328,41 @@ func (b *BlockWise[C]) endFetchObservation(observation fetchObservation) (sendin
 	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
 	return match, ok
+}
+
+// endFetchObservationUpTo is endFetchObservation that keeps a registration newer
+// than generation, and its transfers.
+func (b *BlockWise[C]) endFetchObservationUpTo(observation fetchObservation, generation uint64) {
+	if generation == 0 || !b.hasFetchObservationState(observation) {
+		return
+	}
+	b.fetchNotificationsMutex.Lock()
+	b.forgetFetchObservationUpToLocked(observation, generation)
+	dropped := b.unlinkFetchObservationTransfersUpTo(observation, generation)
+	b.fetchNotificationsMutex.Unlock()
+	disableFetchObservationTransfers(dropped)
+}
+
+// forgetFetchObservationUpToLocked is forgetFetchObservationLocked that keeps a
+// registration newer than generation. The caller holds fetchNotificationsMutex.
+func (b *BlockWise[C]) forgetFetchObservationUpToLocked(observation fetchObservation, generation uint64) {
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	if ending := b.endingFetchObservations[observation]; ending != nil && ending.entry.match.generation <= generation {
+		delete(b.endingFetchObservations, observation)
+	}
+	if entry, ok := b.fetchObservations[observation]; ok && entry.match.generation <= generation {
+		b.removeFetchObservation(observation)
+	}
+}
+
+// newestFetchObservation returns a generation that those of all registrations
+// made so far do not exceed, while that of each later one does; 0 if none was
+// made.
+func (b *BlockWise[C]) newestFetchObservation() uint64 {
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	return b.fetchObservationsClock
 }
 
 // fetchObservationMatch returns the match of a FETCH Observe registration for
@@ -5654,8 +5710,9 @@ func (b *BlockWise[C]) startSendingResponse(w *responsewriter.ResponseWriter[C],
 // Observe registration replaces and remembers a FETCH registration for its
 // notifications. A request with the token of a FETCH observation replaces it
 // (RFC 7641 section 4.1), including a transfer of its earlier response; a
-// response without Observe ends it. A registration that the handler answers
-// later, in a separate response (RFC 7252 section 5.2.2), is remembered too,
+// response without Observe ends it, unless it refuses a deregistration. A
+// registration that the handler answers later, in a separate response (RFC 7252
+// section 5.2.2), is remembered too,
 // but as pending until a notification is written for it. The same holds for
 // one whose response with Observe was discarded, e.g. by No-Response: the
 // handler may have added the observer, or not. A discarded response without
@@ -5668,9 +5725,13 @@ func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnap
 	if match.endpoint == "" || (discarded && discardedCode == codes.Empty) {
 		return 0
 	}
+	observation := newFetchObservation(match.endpoint, received.token, ctx.identity)
+	if value, err := received.options.Observe(); err == nil && value == 1 && deregistration.IsRefusal(deregistration.AnswerCode(w)) {
+		// The application still has the observer.
+		return 0
+	}
 	response := w.Message()
 	observe := isObserveResponse(response)
-	observation := newFetchObservation(match.endpoint, received.token, ctx.identity)
 	switch received.code {
 	case codes.GET:
 		// A GET with the token of a FETCH observation replaces it (RFC 7641

@@ -33,7 +33,7 @@ func (*deregistrationClient) AcquireMessage(ctx context.Context) *pool.Message {
 }
 
 // deregistrationTest sends each deregistration to respond, which the test
-// sets before each Cancel.
+// sets before each Cancel, and answers it with code.
 type deregistrationTest struct {
 	cc          *deregistrationClient
 	closeConn   context.CancelFunc
@@ -41,6 +41,7 @@ type deregistrationTest struct {
 	observation *Observation[*deregistrationClient]
 	token       message.Token
 	respond     func(req *pool.Message) error
+	code        codes.Code
 	sent        []*pool.Message
 	callbacks   int
 	forwarded   int
@@ -53,6 +54,7 @@ func newDeregistrationTest(t *testing.T) *deregistrationTest {
 		cc:        &deregistrationClient{ctx: ctx},
 		closeConn: closeConn,
 		token:     message.Token("observe"),
+		code:      codes.Content,
 	}
 	d.handler = NewHandler(d.cc, func(*responsewriter.ResponseWriter[*deregistrationClient], *pool.Message) {
 		d.forwarded++
@@ -64,7 +66,7 @@ func newDeregistrationTest(t *testing.T) *deregistrationTest {
 			return nil, err
 		}
 		resp := pool.NewMessage(req.Context())
-		resp.SetCode(codes.Content)
+		resp.SetCode(d.code)
 		resp.SetToken(req.Token())
 		return resp, nil
 	})
@@ -258,4 +260,38 @@ func TestRepeatedCancelSendsItsOwnOptions(t *testing.T) {
 	require.Equal(t, [][]byte{[]byte("first")}, queries(d.sent[0]))
 	require.Equal(t, [][]byte{[]byte("second")}, queries(d.sent[1]))
 	require.Empty(t, queries(d.sent[2]))
+}
+
+// A server that did not process the deregistration still has the client as an
+// observer, so the next Cancel repeats it. Any other error response ends the
+// observation.
+func TestCancelRepeatsRefusedDeregistration(t *testing.T) {
+	for code, repeated := range map[codes.Code]bool{
+		codes.BadOption:               true,
+		codes.RequestEntityIncomplete: true,
+		codes.RequestEntityTooLarge:   true,
+		codes.TooManyRequests:         true,
+		codes.ServiceUnavailable:      true,
+		codes.BadRequest:              false,
+		codes.NotFound:                false,
+		codes.InternalServerError:     false,
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			d := newDeregistrationTest(t)
+			d.respond = succeed
+			d.code = code
+			require.ErrorContains(t, d.observation.Cancel(context.Background()), "unexpected return code")
+
+			d.code = codes.Content
+			want := 1
+			if repeated {
+				want = 2
+			}
+			for range 2 {
+				require.NoError(t, d.observation.Cancel(context.Background()))
+				require.Len(t, d.sent, want)
+			}
+			require.False(t, d.handler.Observing())
+		})
+	}
 }

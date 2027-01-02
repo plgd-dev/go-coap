@@ -714,6 +714,15 @@ func TestFetchObserveNotificationIsNotResumedAfterObservationEnds(t *testing.T) 
 // deregister sends a FETCH deregistration (Observe 1), answered without
 // Observe (RFC 7641 section 3.6).
 func (s *fetchObserveScope) deregister(token message.Token, info oscore.RequestInfo) {
+	code := s.answerDeregistration(token, info, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		require.NoError(s.t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("bye"))))
+	})
+	require.Equal(s.t, codes.Content, code)
+}
+
+// answerDeregistration sends the deregistration of deregister, answered by
+// handler, and returns the code of the response.
+func (s *fetchObserveScope) answerDeregistration(token message.Token, info oscore.RequestInfo, handler func(*responsewriter.ResponseWriter[*testClient], *pool.Message), options ...message.Option) codes.Code {
 	t := s.t
 	req := s.cc.AcquireMessage(t.Context())
 	defer s.cc.ReleaseMessage(req)
@@ -729,10 +738,11 @@ func (s *fetchObserveScope) deregister(token message.Token, info oscore.RequestI
 	resp.SetToken(token)
 	w := responsewriter.New(resp, s.cc)
 	defer func() { s.cc.ReleaseMessage(w.Message()) }()
-	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
-		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("bye"))))
-	})
-	require.Equal(t, codes.Content, w.Message().Code())
+	for _, option := range options {
+		req.AddOptionBytes(option.ID, option.Value)
+	}
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, handler)
+	return w.Message().Code()
 }
 
 func TestFetchObserveNotificationIsNotResumedAfterDeregistration(t *testing.T) {
