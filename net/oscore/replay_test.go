@@ -3,9 +3,14 @@ package oscore
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 )
 
 func TestReplayWindowSlidingAndAuthentication(t *testing.T) {
@@ -405,5 +410,181 @@ func TestContextLoadsReplayWindowStore(t *testing.T) {
 	}
 	if _, err := NewContext(cfg); !errors.Is(err, ErrInvalidReplayState) {
 		t.Fatalf("invalid replay state error = %v, want ErrInvalidReplayState", err)
+	}
+}
+
+// The notifications of a peer take Partial IVs from the same sequence as its
+// requests, so it skips some between them for a good reason. All its requests are
+// accepted, and the saves stay limited.
+func TestReplayWindowAcceptsRequestsOfNotifyingPeer(t *testing.T) {
+	const (
+		rate          = 10 // requests per second
+		notifications = 20 // per request
+		seconds       = 120
+	)
+	for _, margin := range []uint64{16, DefaultReplayHighWaterMargin} {
+		t.Run(strconv.FormatUint(margin, 10), func(t *testing.T) {
+			peer := newEchoRecoveryContext(t, []byte("client"), []byte("server"), false)
+			store := &testReplayWindowHighWaterStore{}
+			receiver, err := NewContext(ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				MasterSecret:                 []byte("Echo replay recovery"),
+				SenderID:                     []byte("server"),
+				RecipientID:                  []byte("client"),
+				ReplayWindowStore:            &testReplayWindowHighWaterMarginStore{store, margin},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1_800_000_000, 0)
+			receiver.replay.now = func() time.Time { return now }
+			for i := range rate * seconds {
+				for range notifications {
+					if _, err := peer.NextPartialIV(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				request, _, err := peer.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := receiver.UnprotectRequest(request); err != nil {
+					t.Fatalf("request %d: %v", i, err)
+				}
+				now = now.Add(time.Second / rate)
+			}
+			if limit := 5*seconds + 32; store.saveAttempts > limit {
+				t.Fatalf("%d saves, want at most %d", store.saveAttempts, limit)
+			}
+		})
+	}
+}
+
+// newSkippingWindow returns a window with a high-water store, a clock that the test
+// moves, and a function that accepts a sequence.
+func newSkippingWindow(t *testing.T, margin uint64) (*testReplayWindowHighWaterStore, *time.Time, *ReplayWindow, func(uint64)) {
+	t.Helper()
+	store := &testReplayWindowHighWaterStore{}
+	window, err := newReplayWindow(4, ReplayWindowState{}, &testReplayWindowHighWaterMarginStore{store, margin}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	window.now = func() time.Time { return now }
+	return store, &now, window, func(sequence uint64) {
+		t.Helper()
+		if err := window.Accept(sequence, func() error { return nil }); err != nil {
+			t.Fatalf("accept %d: %v", sequence, err)
+		}
+		if store.highWater <= sequence {
+			t.Fatalf("saved mark %d does not cover the accepted sequence %d", store.highWater, sequence)
+		}
+	}
+}
+
+// A peer that skips past the saved mark with each request cannot cause more than
+// some hundred saves before its Partial IVs are used up, and no request is refused.
+func TestReplayWindowLimitsSavesOfSkippingPeer(t *testing.T) {
+	for _, margin := range []uint64{3, DefaultReplayHighWaterMargin, MaxReplayHighWaterMargin} {
+		store, _, window, accept := newSkippingWindow(t, margin)
+		for sequence := uint64(0); sequence <= maxPartialIV; sequence = store.highWater {
+			accept(sequence)
+			if store.saveAttempts > 400 {
+				t.Fatalf("margin %d: %d saves up to sequence %d", margin, store.saveAttempts, sequence)
+			}
+		}
+		if store.highWater != maxPartialIV+1 {
+			t.Fatalf("margin %d: saved mark %d, want %d", margin, store.highWater, maxPartialIV+1)
+		}
+		// Nothing that was accepted is accepted again after a restart.
+		if err := store.restart(t, 4).Accept(window.highest, func() error { return nil }); !errors.Is(err, ErrReplay) {
+			t.Fatalf("margin %d: error after restart = %v, want %v", margin, err, ErrReplay)
+		}
+	}
+}
+
+// Pauses, which let the step go back, do not give a peer more saves than twice the
+// budget.
+func TestReplayWindowLimitsSavesOfPausingPeer(t *testing.T) {
+	for _, pause := range []int{1, 2, 7, 8, 40} {
+		store, now, _, accept := newSkippingWindow(t, DefaultReplayHighWaterMargin)
+		intervals := 0
+		for range 50 {
+			for range pause {
+				*now = now.Add(replaySkipSaveInterval)
+				intervals++
+				accept(store.highWater)
+			}
+			for range 2 * replaySkipSaveBurst {
+				accept(store.highWater)
+			}
+			if store.highWater > maxPartialIV/2 {
+				break
+			}
+		}
+		if limit := 2*intervals + 300; store.saveAttempts > limit {
+			t.Fatalf("pause %d: %d saves in %d intervals, want at most %d", pause, store.saveAttempts, intervals, limit)
+		}
+	}
+}
+
+// A peer that does not skip, or of which half of the requests are lost, has the
+// mark saved one margin ahead, however fast it sends.
+func TestReplayWindowKeepsMarginOfConsecutivePeer(t *testing.T) {
+	for _, margin := range []uint64{1, 2, 3, 16, 255, DefaultReplayHighWaterMargin, MaxReplayHighWaterMargin} {
+		for _, skip := range []uint64{1, 2} {
+			if skip > margin {
+				continue
+			}
+			store, _, _, accept := newSkippingWindow(t, margin)
+			for sequence := uint64(0); store.saveAttempts < 20*replaySkipSaveBurst; sequence += skip {
+				accept(sequence)
+				if store.highWater > sequence+margin {
+					t.Fatalf("margin %d: saved mark %d at sequence %d", margin, store.highWater, sequence)
+				}
+			}
+		}
+	}
+}
+
+// When a peer stops to skip, the step goes back to the margin.
+func TestReplayWindowSaveStepReturnsToMargin(t *testing.T) {
+	const margin = DefaultReplayHighWaterMargin
+	store, now, window, accept := newSkippingWindow(t, margin)
+	for range 2 * replaySkipSaveBurst {
+		accept(store.highWater)
+	}
+	if store.highWater <= window.highest+margin {
+		t.Fatalf("saved mark %d at sequence %d, want it further ahead", store.highWater, window.highest)
+	}
+	for range 2 * replaySkipSaveBurst {
+		*now = now.Add(replaySkipSaveBurst * replaySkipSaveInterval)
+		for saves := store.saveAttempts; store.saveAttempts == saves; {
+			accept(window.highest + 1)
+		}
+	}
+	if want := window.highest + margin; store.highWater != want {
+		t.Fatalf("saved mark %d, want %d", store.highWater, want)
+	}
+}
+
+// Saves that fail do not move the next mark further ahead.
+func TestReplayWindowFailedSaveKeepsStep(t *testing.T) {
+	const margin = DefaultReplayHighWaterMargin
+	store, _, window, accept := newSkippingWindow(t, margin)
+	for range replaySkipSaveBurst {
+		accept(store.highWater)
+	}
+	errSave := errors.New("disk failure")
+	store.saveHighWaterErr = errSave
+	for range 10 {
+		if err := window.Accept(store.highWater, func() error { return nil }); !errors.Is(err, errSave) {
+			t.Fatalf("error = %v, want %v", err, errSave)
+		}
+	}
+	store.saveHighWaterErr = nil
+	accept(store.highWater)
+	if want := window.highest + 2*margin; store.highWater != want {
+		t.Fatalf("saved mark %d, want %d", store.highWater, want)
 	}
 }
