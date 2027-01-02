@@ -713,7 +713,7 @@ func TestOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		notification := uint32(2)
 		require.NoError(t, cc.unprotectIncomingResponse(
 			protectedResponse(t, f, f.serverObserveExchange, &notification, "notification")))
-		require.True(t, cc.oscoreExchanges[key].expires.IsZero(), "the observation must be established")
+		require.Contains(t, cc.oscoreExchanges, key, "the observation must be established")
 		f.serverCancelExchange, f.finishCancel = send(1)
 		if !cancelWritePending {
 			f.finishCancel(true)

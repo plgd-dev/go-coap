@@ -428,8 +428,8 @@ func (m *oscoreRegistrationMarks) marked(token string) bool {
 
 // isOSCOREObservationExchangeActive reports whether a notification may keep
 // exchange, the OSCORE exchange with key, from expiring: when it is the
-// exchange of a registration that has no owner, or whose owner is still the
-// active observation of the observation handler. The owner can end before or
+// exchange of a registration whose owner is still the active observation of the
+// observation handler. The owner can end before or
 // while its registration is sent, and its release then lets the exchange
 // expire, or finds nothing, as the exchange is not published yet. A
 // registration is published with an expiry, and a notification must not lift
@@ -439,11 +439,8 @@ func (m *oscoreRegistrationMarks) marked(token string) bool {
 // expire. The handler does not call the connection while it looks the
 // observation up, so oscoreMu may be held.
 func (cc *Conn) isOSCOREObservationExchangeActive(key string, exchange udpOSCOREExchange) bool {
-	if !exchange.observe {
+	if !exchange.observe || exchange.owner == nil {
 		return false
-	}
-	if exchange.owner == nil {
-		return true
 	}
 	o, ok := cc.observationHandler.GetObservationByToken(message.Token(key))
 	return ok && any(o) == exchange.owner
@@ -966,8 +963,9 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 	if usedCancelExchange && current.cancelExchange != exchange.cancelExchange {
 		return oscore.ErrInvalidOSCOREMessage
 	}
-	if !usedCancelExchange && hasObserve && cc.isOSCOREObservationExchangeActive(key, current) {
-		current.expires = time.Time{}
+	if !usedCancelExchange && hasObserve {
+		current.expires = cc.expiryAfterNotificationLocked(key, current)
+		current.record.setExpiry(current.exchange, current.expires)
 	}
 	final := !usedCancelExchange && isFinalOSCOREResponse(current, hasObserve, options)
 	if final && current.pendingCancellation(time.Now()) {
@@ -993,6 +991,32 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 	}
 	cc.storeOSCOREExchangeLocked(key, current)
 	return nil
+}
+
+// setExpiry sets when exchange expires in r and the records before it, which a
+// failed write, e.g. of an Observe cancellation, would restore.
+func (r *udpOSCOREExchangeRecord) setExpiry(exchange oscore.Exchange, expires time.Time) {
+	for ; r != nil; r = r.previous {
+		if r.exchange.exchange == exchange {
+			r.exchange.expires = expires
+		}
+	}
+}
+
+// expiryAfterNotificationLocked returns when exchange expires once a
+// notification was verified with it: never while its observation is active.
+func (cc *Conn) expiryAfterNotificationLocked(key string, exchange udpOSCOREExchange) time.Time {
+	switch {
+	case cc.isOSCOREObservationExchangeActive(key, exchange):
+		return time.Time{}
+	case exchange.observe && exchange.owner == nil:
+		// Nothing tells when a registration sent with Do ends, so each
+		// notification only extends its exchange. The peer must not decide
+		// for how long, so its Max-Age does not count.
+		return time.Now().Add(ExchangeLifetime)
+	default:
+		return exchange.expires
+	}
 }
 
 // isFinalOSCOREResponse reports whether a response verified with the
