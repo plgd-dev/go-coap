@@ -39,60 +39,78 @@ func TestGoQBlockObserveLifecycle(t *testing.T) {
 	}
 }
 
-//nolint:tparallel // Cases share the same libcoap resource and must remain sequential.
 func TestQBlockLibcoapObserveGoClient(t *testing.T) {
 	t.Parallel()
-	acquireQInterop(t)
 	if qLibcoapMode(t) != qLibcoapEnabled {
 		// The Q-disabled job exercises fallback, not Q notification payloads.
 		return
 	}
 	binary := qLibcoapBinary(t, "coap-server")
-	addr := startQLibcoapServer(t, binary, true, blockwise.SZX128)
 	for _, secure := range []bool{false, true} {
 		for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
 			t.Run(fmt.Sprintf("secure=%v/type=%v", secure, typ), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				defer cancel()
-				counts := new(qWireCounts)
-				cc := qDial(t, qSecureAddr(t, addr, secure), secure, blockwise.SZX128, options.QBlockwiseOnly, counts)
-				original := bytes.Repeat([]byte{1, 2, 3}, 901)
-				updated := bytes.Repeat([]byte{4, 5, 6}, 1001)
-				response := qDo(t, cc, codes.PUT, "/example_data", original, typ)
-				require.Contains(t, []codes.Code{codes.Created, codes.Changed}, response.Code())
-				events := make(chan []byte, 8)
-				req, err := cc.NewObserveRequest(ctx, "/example_data")
-				require.NoError(t, err)
-				defer cc.ReleaseMessage(req)
-				req.SetType(typ)
-				observation, err := cc.DoObserve(req, func(response *pool.Message) {
-					body, readErr := response.ReadBody()
-					if readErr != nil {
-						t.Error(readErr)
-						return
-					}
-					events <- body
-				})
-				require.NoError(t, err)
-				next := func(want []byte) {
-					t.Helper()
-					select {
-					case got := <-events:
-						require.Equal(t, want, got)
-					case <-ctx.Done():
-						t.Fatal(ctx.Err())
-					}
-				}
-				next(original)
-				before := counts.q2.Load()
-				response = qDo(t, cc, codes.PUT, "/example_data", updated, typ)
-				require.Contains(t, []codes.Code{codes.Created, codes.Changed}, response.Code())
-				next(updated)
-				require.Greater(t, counts.q2.Load(), before)
-				require.NoError(t, observation.Cancel(ctx))
+				t.Parallel()
+				acquireQInterop(t)
+				// With a server of its own, no case waits for the observation of
+				// another one, and the log of a failure shows only its messages.
+				addr := startQLibcoapServer(t, binary, true, blockwise.SZX128)
+				testQLibcoapObserveGoClient(t, qSecureAddr(t, addr, secure), secure, typ)
 			})
 		}
 	}
+}
+
+func testQLibcoapObserveGoClient(t *testing.T, addr string, secure bool, typ message.Type) {
+	// Each step has the time of one transfer, as qDo allows it. libcoap answers a
+	// NON request with the message ID of the request, which may be one it used
+	// for a notification before: the payload is then a duplicate (RFC 7252
+	// Section 4.5), and its recovery can take most of that time.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	deadline := time.AfterFunc(qTransferTimeout, cancel)
+	defer deadline.Stop()
+	put := func(cc *client.Conn, body []byte) {
+		t.Helper()
+		deadline.Stop()
+		response := qDo(t, cc, codes.PUT, "/example_data", body, typ)
+		require.Contains(t, []codes.Code{codes.Created, codes.Changed}, response.Code())
+		deadline.Reset(qTransferTimeout)
+	}
+	counts := new(qWireCounts)
+	cc := qDial(t, addr, secure, blockwise.SZX128, options.QBlockwiseOnly, counts)
+	original := bytes.Repeat([]byte{1, 2, 3}, 901)
+	updated := bytes.Repeat([]byte{4, 5, 6}, 1001)
+	put(cc, original)
+	events := make(chan []byte, 8)
+	req, err := cc.NewObserveRequest(ctx, "/example_data")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetType(typ)
+	observation, err := cc.DoObserve(req, func(response *pool.Message) {
+		body, readErr := response.ReadBody()
+		if readErr != nil {
+			t.Error(readErr)
+			return
+		}
+		events <- body
+	})
+	require.NoError(t, err)
+	next := func(want []byte) {
+		t.Helper()
+		select {
+		case got := <-events:
+			require.Equal(t, want, got)
+		case <-ctx.Done():
+			t.Fatal("no notification in time")
+		}
+	}
+	next(original)
+	before := counts.q2.Load()
+	put(cc, updated)
+	next(updated)
+	require.Greater(t, counts.q2.Load(), before)
+	deadline.Reset(qTransferTimeout)
+	require.NoError(t, observation.Cancel(ctx))
 }
 
 func TestQBlockLibcoapObserveGoServer(t *testing.T) {

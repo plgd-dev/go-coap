@@ -336,9 +336,14 @@ func qSecureAddr(t *testing.T, addr string, secure bool) string {
 	return net.JoinHostPort(host, strconv.Itoa(port+1))
 }
 
+// qTransferTimeout is the time of one transfer. The default parameters of RFC
+// 9177 Section 7.2 leave room in it for three timeouts of the receiver, which
+// take 4 s, 8 s and 16 s.
+const qTransferTimeout = 30 * time.Second
+
 func qDo(t *testing.T, cc *client.Conn, method codes.Code, path string, payload []byte, typ message.Type, opts ...message.Option) *pool.Message {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), qTransferTimeout)
 	defer cancel()
 	var req *pool.Message
 	var err error
