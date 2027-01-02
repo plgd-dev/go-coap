@@ -1636,7 +1636,7 @@ func TestFailedOSCOREWriteRemovesExchange(t *testing.T) {
 	require.False(t, exists, "failed writes must not retain an OSCORE exchange")
 }
 
-func TestOSCOREExchangeSurvivesAcknowledgmentTimeoutAfterWrite(t *testing.T) {
+func TestOSCOREExchangeSurvivesEndOfAcknowledgmentWait(t *testing.T) {
 	securityContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
 		AcceptReplayStateLoss:        true,
@@ -1650,23 +1650,28 @@ func TestOSCOREExchangeSurvivesAcknowledgmentTimeoutAfterWrite(t *testing.T) {
 	session := newRecordingSession()
 	defer session.Close()
 	cfg := DefaultConfig
+	cfg.TransmissionAcknowledgeTimeout = time.Hour // no retransmission
 	cfg.OSCORE = processor
 	cc := NewConnWithOpts(session, &cfg)
 	defer cc.Close()
 
-	requestCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	requestCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	request := cc.AcquireMessage(requestCtx)
 	defer cc.ReleaseMessage(request)
 	request.SetCode(codes.GET)
 	request.SetToken(message.Token{0x75})
-	err = cc.WriteMessage(request)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, 1, session.writtenCount(), "the protected request was sent before the ACK wait expired")
+	written := make(chan error, 1)
+	go func() { written <- cc.WriteMessage(request) }()
+	// The wait for the ACK ends only once the request is sent.
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, 10*time.Second, time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-written, context.Canceled)
+	require.Equal(t, 1, session.writtenCount(), "the protected request was sent once")
 	cc.oscoreMu.Lock()
 	_, exists := cc.oscoreExchanges[string(request.Token())]
 	cc.oscoreMu.Unlock()
-	require.True(t, exists, "ACK timeout must not roll back an exchange for a request already sent")
+	require.True(t, exists, "the end of the ACK wait must not roll back an exchange for a request already sent")
 }
 
 func TestFailedOSCOREWriteDoesNotRemoveReplacementExchange(t *testing.T) {
