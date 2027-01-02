@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -930,10 +931,10 @@ func TestLimitParallelRequestsDequeueKeepsGrantedWaiter(t *testing.T) {
 
 func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 	const endpointLimit = 2
-	var active, maxActive, completed atomic.Int32
+	var active, maxActive, completed, canceled, unexpected atomic.Int32
 	errCompleted := errors.New("request completed")
 	do := func(*pool.Message) (*pool.Message, error) {
-		completed.Add(1)
+		first := completed.Add(1) <= endpointLimit
 		n := active.Add(1)
 		for {
 			m := maxActive.Load()
@@ -941,12 +942,20 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 				break
 			}
 		}
+		// The first requests hold all slots until a waiter is canceled, so there
+		// is one also when the scheduler runs the requests one after another.
+		for deadline := time.Now().Add(10 * time.Second); first && canceled.Load() == 0 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
 		time.Sleep(100 * time.Microsecond)
 		active.Add(-1)
 		return nil, errCompleted
 	}
 	c := New(0, endpointLimit, do, (&mockClient{}).doObserve)
-	var canceled, unexpected atomic.Int32
+	start := time.Now()
+	debugf := func(format string, args ...any) {
+		t.Logf("%v: "+format, append([]any{time.Since(start)}, args...)...)
+	}
 	var wg sync.WaitGroup
 	for i := range 500 {
 		req := newReq(context.Background(), t)
@@ -963,11 +972,15 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 			case errors.Is(err, context.DeadlineExceeded):
 				canceled.Add(1)
 			case !errors.Is(err, errCompleted):
+				debugf("request %d: unexpected error: %v", i, err)
 				unexpected.Add(1)
 			}
 		}()
 	}
+	debugf("all requests started, GOMAXPROCS %d", runtime.GOMAXPROCS(0))
 	wg.Wait()
+	debugf("completed %d, canceled %d, unexpected %d, at most %d at once, %d queues left", completed.Load(), canceled.Load(),
+		unexpected.Load(), maxActive.Load(), c.endpointQueues.Length())
 	// The test is only meaningful if some waiters were canceled.
 	require.Positive(t, canceled.Load())
 	require.Positive(t, completed.Load())
