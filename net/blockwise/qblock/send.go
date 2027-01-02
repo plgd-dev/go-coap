@@ -373,7 +373,10 @@ func (b *Engine[C]) respondQBlock2(w *responsewriter.ResponseWriter[C], request 
 	if built != nil && request.Type() == message.NonConfirmable {
 		var handled bool
 		var prepareErr error
-		handled, claim, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody, built)
+		// The handler has just run: w holds the whole response, which must not
+		// stay there in place of its first payload.
+		fresh := w.Message().Code() >= codes.Created
+		handled, claim, prepareErr = b.prepareQ2NonSend(request, load, nums, count, wholeBody, built, fresh)
 		if handled || prepareErr != nil {
 			b.cc.ReleaseMessage(response)
 			return prepareErr
@@ -1062,15 +1065,18 @@ func maxQ2Claim(claims map[*q2SetClaim]struct{}, now time.Time) int64 {
 // did not, the caller sends them from the transfer of the returned claim and
 // ends the claim with the result of scheduling them. A transfer other than
 // built, one that replaced it since, is neither delayed nor given a set: its
-// count and progress are not those the response was built for.
-func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
-	built *q2SendTransfer,
+// count and progress are not those the response was built for. A fresh
+// response, one whose handler has just run, always gets its first payload, so
+// none of its payloads is handled here.
+func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, load q2ResponseLoadContext, nums []int64, count int64, wholeBody bool,
+	built *q2SendTransfer, fresh bool,
 ) (bool, q2Claim, error) {
+	key, szx := load.key, load.szx
 	var claim q2Claim
 	if wholeBody {
 		var sent bool
 		if claim, sent = b.claimQ2Set(key, szx, nums[0], r.Type()); sent {
-			return true, q2Claim{}, nil
+			return !fresh, q2Claim{}, nil
 		}
 	}
 	transport, ok := any(b.cc).(Transport)
@@ -1082,7 +1088,7 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	transfer, recoveryUntil, sameMode := b.q2NonSendTransfer(transport, key, r.Type(), wholeBody, built)
 	if !sameMode {
 		claim.end(errQBlockBadOption)
-		return true, q2Claim{}, nil
+		return !fresh, q2Claim{}, nil
 	}
 	if transfer != built || wholeBody && transfer != claim.transfer {
 		// The transfer the first payload was built from, or the set claimed
@@ -1098,8 +1104,10 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	// A set whose first payload is over the datagram budget is not deferred:
 	// the caller answers with that payload, which the connection replaces
 	// with 4.13, and ends the claim without counting the set as sent
-	// (q2FirstPayloadReplaced).
-	if wholeBody && recoveryUntil.After(time.Now()) && !b.q2SetFirstOverDatagramBudget(r, key, szx, nums[0], transfer) {
+	// (q2FirstPayloadReplaced). Neither is that of a fresh response, whose first
+	// payload is sent now: the job with the rest of the set waits for the end of
+	// the recovery window by itself (q2SetJob.recoveryDeadline).
+	if !fresh && wholeBody && recoveryUntil.After(time.Now()) && !b.q2SetFirstOverDatagramBudget(r, key, szx, nums[0], transfer) {
 		err := b.scheduleQ2Set(q2BodyContext(r.Context()), &q2SetJob[C]{
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
 			nums: nums, count: count, wholeBody: true, generation: claim.transfer,

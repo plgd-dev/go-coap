@@ -435,3 +435,97 @@ func TestQBlock2SingleBlockResponseIgnoresBlocksBeyondBody(t *testing.T) {
 		func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) { respond(w) })
 	require.ErrorIs(t, err, ErrQBlockInvalidNUM, "a superseded representation answers only its own token")
 }
+
+// A response of a handler whose first set is deferred is answered with its first
+// payload, not with the whole body.
+func TestQBlock2FreshResponseIsSplitWithinRecoveryWindow(t *testing.T) {
+	for _, upload := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upload=%t", upload), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, func(err error) { t.Error(err) })
+			defer b.CloseQBlockTransfers()
+			recoveryUntil := time.Now().Add(time.Hour)
+			scheduled := 0
+			cc.scheduleHook = func(string) { scheduled++ }
+			// Stands in for the missing-block request; q2SendMu is held here.
+			cc.delayQBlockHook = func(string) {
+				for _, transfer := range b.q2Senders {
+					transfer.recoveryUntil = recoveryUntil
+				}
+			}
+			// exchange sends the request once more and returns what answers it.
+			exchange := func() *pool.Message {
+				request := qTestRequest(t, q2TestTokenAlpha, q2Control{num: 0, more: true})
+				if upload {
+					request.SetCode(codes.FETCH)
+					require.NoError(t, request.SetRequestTag([]byte("tag")))
+					request.SetOptionUint32(message.QBlock1, 0)
+					request.SetOptionUint32(message.Size1, 3)
+					request.SetBody(bytes.NewReader([]byte("all")))
+				}
+				w := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+				require.True(t, b.Handle(w, request, SZX16, nil,
+					func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+						require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(make([]byte, 128))))
+					}))
+				return w.Message()
+			}
+			requireFirstPayload := func(response *pool.Message) {
+				defer cc.ReleaseMessage(response)
+				require.True(t, response.IsModified())
+				require.Zero(t, q2BlockNum(t, response))
+				size, err := response.BodySize()
+				require.NoError(t, err)
+				require.Equal(t, SZX16.Size(), size)
+			}
+			requireFirstPayload(exchange())
+			require.Equal(t, 1, scheduled, "only the payloads after the first are scheduled")
+			if upload {
+				// The response stored for a repeated payload of the body.
+				requireFirstPayload(exchange())
+			}
+
+			require.Len(t, cc.jobs, 1)
+			for key, job := range cc.jobs {
+				delete(cc.jobs, key)
+				require.NoError(t, job.run())
+				require.Equal(t, recoveryUntil, cc.jobs[key].deadline, "the open recovery window must hold back the rest of the set")
+			}
+			require.Empty(t, cc.sent)
+			q2OnlyTransfer(t, b).recoveryUntil = time.Time{}
+			require.Equal(t, q2Range(1, 7), runQ2Jobs(t, cc))
+		})
+	}
+}
+
+// So is one whose transfer was replaced by one of the other message type.
+func TestQBlock2FreshResponseIsSplitAfterReplacementOfOtherType(t *testing.T) {
+	for _, wholeBody := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wholeBody=%t", wholeBody), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, func(err error) { t.Error(err) })
+			defer b.CloseQBlockTransfers()
+			request := qTestRequest(t, q2TestTokenAlpha, q2Control{num: 0, more: wholeBody})
+			w := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+			defer func() { cc.ReleaseMessage(w.Message()) }()
+
+			load := q2ResponseLoadContext{key: "key", szx: SZX16, claim: &qObservationClaim{}}
+			response, built, single, err := b.loadQ2Response(w, request, load,
+				func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+					require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte{1}, 128))))
+				})
+			require.NoError(t, err)
+			newer := pool.NewMessage(context.Background())
+			newer.SetCode(codes.Content)
+			newer.SetBody(bytes.NewReader(bytes.Repeat([]byte{2}, 128)))
+			require.NoError(t, b.cacheQBlock2Response(context.Background(), load.key, "", newer, message.Confirmable, SZX16))
+			require.NoError(t, b.respondQBlock2(w, request, load, response, built, single))
+
+			payload, err := w.Message().ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte{1}, int(SZX16.Size())), payload)
+			require.Empty(t, cc.jobs, "the CON body must not send any payload for a NON request")
+			require.EqualValues(t, -1, q2OnlyTransfer(t, b).sentPrefix)
+		})
+	}
+}

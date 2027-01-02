@@ -129,16 +129,17 @@ func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) I
 // Idle reports whether the connection has no work in flight: no active
 // handler, no received message waiting to be dispatched, no confirmable
 // message waiting for its acknowledgement, no request waiting for its
-// response and no observation. A blockwise transfer between its blocks is not
-// counted. The answer may be stale as soon as it is returned.
+// response, sent with Q-Block or without, and no observation. A blockwise
+// transfer between its blocks is counted only while such a request waits for
+// it. The answer may be stale as soon as it is returned.
 //
 // Idle only takes the internal locks of the connection's handler containers
-// briefly and calls out to nothing, so a server may call it while holding its
-// own locks; nothing that holds those internal locks calls back into the
-// server.
+// and Q-Block routes briefly and calls out to nothing, so a server may call it
+// while holding its own locks; nothing that holds those internal locks calls
+// back into the server.
 func (cc *Conn) Idle() bool {
 	if cc.midHandlerContainer.Length() > 0 || cc.tokenHandlerContainer.Length() > 0 ||
-		cc.tokenlessHandler.Pending() || cc.observationHandler.Observing() {
+		cc.tokenlessHandler.Pending() || cc.observationHandler.Observing() || cc.hasQBlockRoutes() {
 		return false
 	}
 	return cc.receivedMessageReader == nil || cc.receivedMessageReader.Idle()

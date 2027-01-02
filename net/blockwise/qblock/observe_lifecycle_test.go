@@ -127,15 +127,15 @@ func TestQBlockContinueDoesNotSkipOrUseNeverSentSet(t *testing.T) {
 	request := pool.NewMessage(context.Background())
 	request.SetType(message.NonConfirmable)
 
-	handled, _, err := b.prepareQ2NonSend(request, key, SZX16, []int64{50}, 100, true, q2OnlyTransfer(t, b))
+	handled, _, err := b.prepareQ2NonSend(request, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{50}, 100, true, q2OnlyTransfer(t, b), false)
 	require.NoError(t, err)
 	require.True(t, handled, "a Continue beyond the sent prefix must be ignored")
 
-	handled, _, err = b.prepareQ2NonSend(request, key, SZX16, []int64{9}, 100, true, q2OnlyTransfer(t, b))
+	handled, _, err = b.prepareQ2NonSend(request, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{9}, 100, true, q2OnlyTransfer(t, b), false)
 	require.NoError(t, err)
 	require.True(t, handled, "an already sent set must not be retransmitted")
 
-	handled, claim, err := b.prepareQ2NonSend(request, key, SZX16, []int64{10}, 100, true, q2OnlyTransfer(t, b))
+	handled, claim, err := b.prepareQ2NonSend(request, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{10}, 100, true, q2OnlyTransfer(t, b), false)
 	require.NoError(t, err)
 	require.False(t, handled, "the next set in the sent prefix may be requested")
 	claim.end(nil)
@@ -146,11 +146,11 @@ func TestQBlockNotificationContinueAcceptedAfterFirstSet(t *testing.T) {
 	key := f.notify(10, 3, false)
 	next := f.b.config.MaxPayloads
 
-	handled, _, err := f.b.prepareQ2NonSend(f.continueRequest(), key, SZX16, []int64{next + 1}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, _, err := f.b.prepareQ2NonSend(f.continueRequest(), q2ResponseLoadContext{key: key, szx: SZX16}, []int64{next + 1}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.True(t, handled, "a Continue beyond the sent prefix must be ignored")
 
-	handled, claim, err := f.b.prepareQ2NonSend(f.continueRequest(), key, SZX16, []int64{next}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, claim, err := f.b.prepareQ2NonSend(f.continueRequest(), q2ResponseLoadContext{key: key, szx: SZX16}, []int64{next}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.False(t, handled, "a Continue for the set after the notification's first set must be served")
 	claim.end(nil)
@@ -167,13 +167,13 @@ func TestQBlockStaleContinueOfReplacedNotificationIsDropped(t *testing.T) {
 	key := f.notify(11, 2, false)
 
 	stale := f.continueRequest()
-	handled, claim, err := f.b.prepareQ2NonSend(stale, key, SZX16, []int64{2 * maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, claim, err := f.b.prepareQ2NonSend(stale, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{2 * maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.True(t, handled, "a Continue for a set after one never sent must be dropped")
 	require.Nil(t, claim.finish)
 	require.Empty(t, f.cc.jobs)
 
-	handled, claim, err = f.b.prepareQ2NonSend(stale, key, SZX16, []int64{maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, claim, err = f.b.prepareQ2NonSend(stale, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.False(t, handled, "the Continue for the next set of the new body must be served")
 	require.NotNil(t, claim.finish)
@@ -190,7 +190,7 @@ func TestQBlockContinueClaimedBeforeReplacementSendsNoSetOfNewBody(t *testing.T)
 	key := f.notify(10, 1, false)
 
 	request := f.continueRequest()
-	handled, claim, err := f.b.prepareQ2NonSend(request, key, SZX16, []int64{maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, claim, err := f.b.prepareQ2NonSend(request, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.False(t, handled, "the Continue is valid for the body it was checked against")
 	require.Equal(t, key, f.notify(11, 2, false))
@@ -209,7 +209,7 @@ func TestQBlockContinueClaimedBeforeReplacementSendsNoSetOfNewBody(t *testing.T)
 	require.Equal(t, maxPayloads-1, sentPrefix)
 	require.Equal(t, maxPayloads-1, sentThrough)
 
-	handled, claim, err = f.b.prepareQ2NonSend(request, key, SZX16, []int64{maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, claim, err = f.b.prepareQ2NonSend(request, q2ResponseLoadContext{key: key, szx: SZX16}, []int64{maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.False(t, handled, "the Continue for the next set of the newer body must be served")
 	claim.end(nil)
@@ -225,7 +225,7 @@ func TestQBlockNotificationCompletesAfterDroppedStaleContinue(t *testing.T) {
 	fallback, ok := f.cc.jobs["q2:"+key]
 	require.True(t, ok, "the next set of the newer notification is scheduled")
 
-	handled, _, err := f.b.prepareQ2NonSend(f.continueRequest(), key, SZX16, []int64{2 * maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, _, err := f.b.prepareQ2NonSend(f.continueRequest(), q2ResponseLoadContext{key: key, szx: SZX16}, []int64{2 * maxPayloads}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Empty(t, f.cc.sent, "a dropped Continue must not send payloads before the scheduled set")
@@ -340,7 +340,7 @@ func TestQBlockNonRequestDroppedAfterConNotificationReplacesNon(t *testing.T) {
 	require.Nil(t, claim.finish)
 
 	for _, wholeBody := range []bool{true, false} {
-		handled, claim, err := f.b.prepareQ2NonSend(f.continueRequest(), key, SZX16, []int64{maxPayloads}, f.count, wholeBody, built)
+		handled, claim, err := f.b.prepareQ2NonSend(f.continueRequest(), q2ResponseLoadContext{key: key, szx: SZX16}, []int64{maxPayloads}, f.count, wholeBody, built, false)
 		require.NoError(t, err)
 		require.True(t, handled, "a NON request must not be answered from a CON body")
 		require.Nil(t, claim.finish)
@@ -799,7 +799,7 @@ func TestQBlockNotificationFirstPayloadOverDatagramBudgetIsNotRecorded(t *testin
 		key = k
 	}
 	f.b.q2SendMu.Unlock()
-	handled, claim, err := f.b.prepareQ2NonSend(f.continueRequest(), key, SZX16, []int64{1}, f.count, true, q2OnlyTransfer(t, f.b))
+	handled, claim, err := f.b.prepareQ2NonSend(f.continueRequest(), q2ResponseLoadContext{key: key, szx: SZX16}, []int64{1}, f.count, true, q2OnlyTransfer(t, f.b), false)
 	require.NoError(t, err)
 	claim.end(nil)
 	require.True(t, handled, "a Continue after a first payload that was not written must be dropped")

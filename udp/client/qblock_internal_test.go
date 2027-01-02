@@ -2346,3 +2346,29 @@ func TestQBlockObservationRouteLegacyBlock2OuterBlockwise(t *testing.T) {
 		})
 	}
 }
+
+func TestQBlock2PayloadWithCode408IsNotChargedAsControl(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.RequestEntityIncomplete)
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(123)
+	msg.SetContentFormat(message.AppMissingBlocksCBORSeq)
+	msg.SetOptionUint32(message.QBlock1, 8)
+	msg.SetBody(bytes.NewReader([]byte{0}))
+	control, _, charge, err := qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control, "the missing-payload report stays a control")
+	require.True(t, charge)
+
+	// A handler chooses the code and may set these options; Q-Block2 alone
+	// marks a payload of a response body.
+	msg.SetOptionUint32(message.QBlock2, 24)
+	_, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.False(t, charge, "a body payload with the options of a report is not charged")
+	msg.Remove(message.QBlock1)
+	msg.SetContentFormat(message.TextPlain)
+	_, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.False(t, charge, "a body payload with code 4.08 is not charged")
+}
