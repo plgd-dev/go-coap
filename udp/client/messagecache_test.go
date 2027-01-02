@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -178,6 +179,33 @@ func TestMessageCacheKeepsLargeResponse(t *testing.T) {
 	_, hit := loadResponse(t, m, "7")
 	require.True(t, hit)
 	require.False(t, m.evicted("7", time.Now()))
+}
+
+// A response that is too large for a datagram is never sent, so the cache does
+// not hold it. Its message ID is remembered, so a duplicate of the request is
+// not processed again.
+func TestMessageCacheSkipsResponseLargerThanDatagram(t *testing.T) {
+	const overhead = 4 + 1 // header and payload marker
+	for _, tt := range []struct {
+		size int
+		want responseState
+	}{
+		{size: math.MaxUint16, want: responseCached},
+		{size: math.MaxUint16 + 1, want: responseEvicted},
+	} {
+		t.Run(strconv.Itoa(tt.size), func(t *testing.T) {
+			m := newMessageCacheWithLimit(4)
+			msg := pool.NewMessage(context.Background())
+			msg.SetType(message.Acknowledgement)
+			msg.SetMessageID(42)
+			msg.SetCode(codes.Content)
+			msg.SetBody(bytes.NewReader(make([]byte, tt.size-overhead)))
+			require.NoError(t, m.Store("7", msg))
+			require.Equal(t, tt.want, m.responseState("7", time.Now()))
+			_, hit := loadResponse(t, m, "7")
+			require.Equal(t, tt.want == responseCached, hit)
+		})
+	}
 }
 
 // A tombstone never outlives the response it stands for, whenever in the

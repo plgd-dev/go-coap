@@ -1,6 +1,7 @@
 package client
 
 import (
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -159,6 +160,12 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 		m.remove(entry)
 	}
 	m.expire(now)
+	if len(marshaledResp) > math.MaxUint16 {
+		// No UDP datagram carries it, so it is not sent and cannot be repeated.
+		// Only its message ID is kept, as for an evicted response.
+		m.addTombstone(&messageCacheEntry{key: key, expires: expires, emptyAck: emptyAck}, now)
+		return false, nil
+	}
 	cacheMsg := make([]byte, len(marshaledResp))
 	copy(cacheMsg, marshaledResp)
 	// Insert first: the response of a late store may itself be the one that

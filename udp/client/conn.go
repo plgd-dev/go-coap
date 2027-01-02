@@ -3666,6 +3666,10 @@ func (cc *Conn) cacheResponseIfRequested(cacheResponse bool, ctx responseContext
 	if !cacheResponse {
 		return nil
 	}
+	if ctx.qResponse {
+		// Cache what is sent, for a duplicate of the request.
+		cc.limitQBlockResponse(response)
+	}
 	// messageCache.Store serializes the response into an owned byte slice, so
 	// callers may safely release or reuse response after this returns.
 	if err := cc.addOrderedResponseToCache(ctx.reqID, ctx.arrival, response); err != nil {
@@ -4036,6 +4040,19 @@ func (cc *Conn) cacheFinalReply(requestContext context.Context, req handlerReque
 	return cc.addOrderedResponseToCache(received.id, received.arrival, resp)
 }
 
+// limitQBlockResponse replaces response, to a request with a Q-Block option,
+// with 4.13 when it does not fit in a datagram.
+func (cc *Conn) limitQBlockResponse(response *pool.Message) {
+	err := cc.validateQBlockDatagram(response)
+	if err == nil {
+		return
+	}
+	cc.errors(err)
+	response.SetCode(codes.RequestEntityTooLarge)
+	response.ResetOptionsTo(nil)
+	response.SetBody(nil)
+}
+
 func (cc *Conn) processHandlerResponse(
 	requestContext context.Context,
 	req handlerRequest,
@@ -4053,12 +4070,7 @@ func (cc *Conn) processHandlerResponse(
 		return
 	}
 	if req.qResponse {
-		if err := cc.validateQBlockDatagram(w.Message()); err != nil {
-			cc.errors(err)
-			w.Message().SetCode(codes.RequestEntityTooLarge)
-			w.Message().ResetOptionsTo(nil)
-			w.Message().SetBody(nil)
-		}
+		cc.limitQBlockResponse(w.Message())
 	}
 	if isRequestCode(req.code) {
 		cc.replaceUnprotectedReplyWithOSCOREOption(requestContext, w)
