@@ -109,6 +109,10 @@ large group may evict an idle connection. With
 Non-confirmable response from a new peer creates a connection and takes a slot,
 also one that the handler then does not claim.
 
+A datagram that comes from a multicast address or from a broadcast address of a
+local IPv4 network is dropped: no host sends from one (RFC 1122 section
+3.2.1.3), and an answer would go to the whole network.
+
 This changes what a datagram from a new peer does: a CoAP ping, for example
 one a client sends to keep a NAT binding open, no longer creates a
 connection, and `OnNewConn` is not called for it. The ping is still answered

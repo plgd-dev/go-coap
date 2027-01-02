@@ -22,6 +22,9 @@ func TestIsBroadcast(t *testing.T) {
 	}
 	for _, ip := range []net.IP{
 		net.IPv4bcast,
+		// Also without a local link-local network.
+		net.IPv4(169, 254, 255, 255),
+		net.IPv4(169, 254, 255, 255).To4(),
 		net.IPv4(192, 168, 1, 127),
 		net.IPv4(192, 168, 1, 127).To4(),
 		net.IPv4(10, 0, 255, 255),
@@ -32,6 +35,7 @@ func TestIsBroadcast(t *testing.T) {
 		net.IPv4(192, 168, 1, 10),
 		net.IPv4(192, 168, 1, 255),
 		net.IPv4(10, 0, 1, 255),
+		net.IPv4(169, 254, 1, 255),
 		net.IPv4(198, 51, 100, 1),
 		net.IPv4(203, 0, 113, 7),
 		net.ParseIP("2001:db8::ffff:ffff:ffff:ffff"),

@@ -649,7 +649,11 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 
 // handleDatagram handles a datagram that Serve read from l. It returns an
 // error only when the local address of l cannot be read, which ends Serve.
+// A datagram from a group address is dropped, see broadcastaddrs.Addrs.IsGroup.
 func (s *Server) handleDatagram(l *coapNet.UDPConn, packet incomingDatagram) error {
+	if s.broadcastAddrs.IsGroup(packet.raddr.IP) {
+		return nil
+	}
 	laddr, err := s.resolvePacketLocalAddr(l, packet.cm)
 	if err != nil {
 		return err

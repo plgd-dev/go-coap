@@ -10,12 +10,14 @@ import (
 )
 
 // sentTo is a packetConn that reads one datagram for each control message,
-// whose payload is its index, and then fails.
+// whose payload is its index, and then fails. The datagrams come from sources,
+// where given.
 type sentTo struct {
 	packetConn
-	cms  []*ControlMessage
-	next int
-	err  error
+	cms     []*ControlMessage
+	sources []net.IP
+	next    int
+	err     error
 }
 
 func (s *sentTo) ReadFrom(b []byte) (int, *ControlMessage, net.Addr, error) {
@@ -24,7 +26,11 @@ func (s *sentTo) ReadFrom(b []byte) (int, *ControlMessage, net.Addr, error) {
 	}
 	b[0] = byte(s.next)
 	s.next++
-	return 1, s.cms[s.next-1], &net.UDPAddr{Port: s.next}, nil
+	addr := &net.UDPAddr{Port: s.next}
+	if s.sources != nil {
+		addr.IP = s.sources[s.next-1]
+	}
+	return 1, s.cms[s.next-1], addr, nil
 }
 
 // TestDTLSUnicastConnDropsDatagramsSentToGroup checks which destinations are
@@ -63,4 +69,37 @@ func TestDTLSUnicastConnDropsDatagramsSentToGroup(t *testing.T) {
 	n, _, err := conn.ReadFrom(buf)
 	require.Zero(t, n)
 	require.Same(t, reader.err, err, "the listener tells the errors of its socket by their type")
+}
+
+// TestDTLSUnicastConnDropsDatagramsFromGroup checks that a datagram from a group
+// address is dropped, whether its destination is known or not.
+func TestDTLSUnicastConnDropsDatagramsFromGroup(t *testing.T) {
+	unicast := &ControlMessage{Dst: net.IPv4(192, 168, 1, 10).To4()}
+	reader := &sentTo{
+		cms: []*ControlMessage{unicast, unicast, nil, nil, unicast, unicast, nil},
+		sources: []net.IP{
+			net.IPv4(192, 168, 1, 255).To4(),
+			net.IPv4(224, 0, 1, 187).To4(),
+			net.IPv4bcast,
+			net.ParseIP("::ffff:192.168.1.255"),
+			net.ParseIP("ff02::fd"),
+			net.IPv4(192, 168, 1, 20).To4(),
+			net.ParseIP("2001:db8::1"),
+		},
+		err: net.ErrClosed,
+	}
+	conn := &dtlsUnicastConn{
+		reader: reader,
+		broadcastAddrs: broadcastaddrs.New(func() ([]net.Addr, error) {
+			return []net.Addr{&net.IPNet{IP: net.IPv4(192, 168, 1, 10).To4(), Mask: net.CIDRMask(24, 32)}}, nil
+		}),
+	}
+	buf := make([]byte, 1)
+	for _, want := range []byte{5, 6} {
+		_, _, err := conn.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, want, buf[0])
+	}
+	_, _, err := conn.ReadFrom(buf)
+	require.ErrorIs(t, err, net.ErrClosed)
 }

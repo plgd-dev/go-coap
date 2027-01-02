@@ -318,6 +318,34 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 	require.False(t, cm.IsGroup())
 }
 
+// TestHandleDatagramDropsGroupSource checks that a datagram from a multicast or
+// broadcast address, which no endpoint sends from, creates no connection.
+func TestHandleDatagramDropsGroupSource(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	s.broadcastAddrs = broadcastaddrs.New(func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.CIDRMask(8, 32)}}, nil
+	})
+	get := func(source net.IP) incomingDatagram {
+		return incomingDatagram{buf: []byte{0x50, 0x01, 0x00, 0x01}, raddr: &net.UDPAddr{IP: source, Port: 5683}}
+	}
+	for _, source := range []net.IP{
+		net.IPv4(127, 255, 255, 255),
+		net.IPv4(127, 255, 255, 255).To4(),
+		net.IPv4bcast,
+		net.IPv4(224, 0, 1, 187),
+		net.ParseIP("ff02::fd"),
+	} {
+		require.NoError(t, s.handleDatagram(l, get(source)))
+		require.Empty(t, s.getConns(), source)
+	}
+	require.NoError(t, s.handleDatagram(l, get(net.IPv4(127, 0, 0, 2))))
+	require.Len(t, s.getConns(), 1)
+}
+
 func TestResetControlMessageLeavesFromTheConnAddress(t *testing.T) {
 	session := &Session{}
 	session.setLocalIP(net.IPv4(127, 0, 0, 2).To4())

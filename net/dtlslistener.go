@@ -141,7 +141,7 @@ func listenDTLSv4(network string, laddr *net.UDPAddr, opts ...piondtlsv4.ServerO
 // a *dtls.Config or a DTLSServerOptions value built with NewDTLSServerOptions.
 //
 // The listener drops datagrams sent to a multicast or broadcast address, where
-// the system tells the destination of a datagram.
+// the system tells the destination of a datagram, and those that come from one.
 //
 // With pion/dtls v3, AcceptWithContext returns the error of an attempt that
 // the OnConnectionAttempt callback refused as a DTLSConnectionAttemptError.

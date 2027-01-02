@@ -34,7 +34,19 @@ func New(interfaceAddrs func() ([]net.Addr, error)) *Addrs {
 	return &Addrs{interfaceAddrs: interfaceAddrs}
 }
 
-// IsBroadcast reports whether ip is the limited broadcast address or the directed broadcast
+// IsWellKnown reports whether ip is a broadcast address known without the local
+// networks: the limited broadcast address 255.255.255.255, or 169.254.255.255, the
+// broadcast address of the IPv4 link-local network (RFC 3927 section 2.1), which
+// net.IP.IsLinkLocalUnicast reports as unicast.
+func IsWellKnown(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return ip4.Equal(net.IPv4bcast) || [net.IPv4len]byte(ip4) == [net.IPv4len]byte{169, 254, 255, 255}
+}
+
+// IsBroadcast reports whether ip is a well-known broadcast address or the directed broadcast
 // address of a local IPv4 network. Such a destination does not identify a local address
 // of the server, so it must not be used as a connection key or as a source address.
 // When the local networks overlap, an address that is the broadcast address of any of them counts.
@@ -43,11 +55,18 @@ func (b *Addrs) IsBroadcast(ip net.IP) bool {
 	if ip4 == nil {
 		return false
 	}
-	if ip4.Equal(net.IPv4bcast) {
+	if IsWellKnown(ip4) {
 		return true
 	}
 	_, ok := b.current()[[net.IPv4len]byte(ip4)]
 	return ok
+}
+
+// IsGroup reports whether ip is a multicast address or a broadcast address as of
+// IsBroadcast. No endpoint sends from one (RFC 1122 section 3.2.1.3, RFC 4291
+// section 2.7), and a reply to it would reach every host of the group.
+func (b *Addrs) IsGroup(ip net.IP) bool {
+	return ip.IsMulticast() || b.IsBroadcast(ip)
 }
 
 // current returns the cached broadcast addresses, re-reading them when they are stale.

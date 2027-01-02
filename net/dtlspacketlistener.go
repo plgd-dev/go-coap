@@ -113,7 +113,7 @@ func unexportedField[T any](s reflect.Value, name string) (T, bool) {
 // datagrams that wait for the reader of a connection are bounded (see
 // dtlsMaxQueuedSize), and that a datagram larger than the read buffer does not
 // end it. Windows fails the read of such a datagram, other systems truncate it. It
-// also gets no datagrams that were sent to a group (see dtlsUnicastConn).
+// also gets no datagrams that were sent to or from a group (see dtlsUnicastConn).
 type dtlsPacketListener struct {
 	conn net.PacketConn
 	// cidSize is the size of the connection IDs that the server generates, or
