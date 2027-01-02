@@ -22,8 +22,10 @@ import (
 // fuzzedConn is the connection of an identityfuzz.Fuzzer.
 type fuzzedConn struct {
 	*Conn
-	fuzzer  *identityfuzz.Fuzzer
-	t       *testing.T
+	fuzzer *identityfuzz.Fuzzer
+	t      *testing.T
+	// paths holds the Uri-Path of the requests by their arrival, under oscoreMu.
+	paths   map[uint64]string
 	session *recordingSession
 
 	mu sync.Mutex
@@ -38,6 +40,11 @@ func (c *fuzzedConn) Receive(request message.Message) {
 	datagram, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(c.t, err)
 	require.False(c.t, c.processIncomingOSCOREMessage(msg, datagram))
+	path, err := msg.Options().GetString(message.URIPath)
+	require.NoError(c.t, err)
+	c.oscoreMu.Lock()
+	c.paths[observationidentity.RequestArrival(msg.Context())] = path
+	c.oscoreMu.Unlock()
 	c.ProcessReceivedMessageWithHandler(msg, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		c.fuzzer.Arrived()
 		c.handleReq(w, r)
@@ -64,9 +71,7 @@ func (c *fuzzedConn) Waiting() identityfuzz.WaitingRequest {
 	if state != protectedtokens.Pending {
 		return identityfuzz.WaitingRequest{}
 	}
-	value, err := pending.binding.options.GetString(message.URIPath)
-	require.NoError(c.t, err)
-	value = identityfuzz.PathOf(value, func(payload *observationidentity.Payload) bool {
+	value := identityfuzz.PathOf(c.paths[pending.binding.arrival], func(payload *observationidentity.Payload) bool {
 		named := pending.binding.request()
 		named.Payload = payload
 		return named.Code == codes.FETCH && named.Same(pending.binding.request())
@@ -106,7 +111,7 @@ func (c *fuzzedConn) FailNextWrite() {
 // newFuzzedConn returns a connection that sends its messages to fuzzer.
 func newFuzzedConn(t *testing.T, fuzzer *identityfuzz.Fuzzer) *fuzzedConn {
 	t.Helper()
-	conn := &fuzzedConn{t: t, fuzzer: fuzzer, session: newRecordingSession()}
+	conn := &fuzzedConn{t: t, paths: make(map[uint64]string), fuzzer: fuzzer, session: newRecordingSession()}
 	conn.session.writeErrorHook = func() { conn.session.setWriteError(nil) }
 	conn.session.writeHook = func(msg *pool.Message) {
 		conn.mu.Lock()

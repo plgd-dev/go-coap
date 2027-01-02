@@ -207,6 +207,51 @@ func WithOSCOREOuterBlockwiseMaxReassembledPayloadSize(size uint32) OSCOREOuterB
 	return OSCOREOuterBlockwiseMaxReassembledPayloadSizeOpt{size: size}
 }
 
+// OSCOREMaxObservationsOpt limits the protected observations of a connection.
+type OSCOREMaxObservationsOpt struct {
+	maxObservations int
+}
+
+func (o OSCOREMaxObservationsOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.OSCOREMaxObservations = o.maxObservations
+}
+
+func (o OSCOREMaxObservationsOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.OSCOREMaxObservations = o.maxObservations
+}
+
+func (o OSCOREMaxObservationsOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.OSCOREMaxObservations = o.maxObservations
+}
+
+func (o OSCOREMaxObservationsOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.OSCOREMaxObservations = o.maxObservations
+}
+
+func (o OSCOREMaxObservationsOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.OSCOREMaxObservations = o.maxObservations
+}
+
+// WithOSCOREMaxObservations limits the observations protected with OSCORE that
+// a peer can register on one connection (default:
+// config.DefaultOSCOREMaxObservations, 4096). A zero or negative value means
+// unlimited. The limit is per connection, also when several OSCORE identities
+// share it.
+//
+// The response to a registration over the limit is sent without Observe, so the
+// client knows that it does not observe, and the error callback is called. A
+// registration that refreshes an observation is still accepted.
+//
+// The limit is approximate: registrations answered at the same time may each
+// take the last place, so that the connection keeps at most as many more
+// observations as it answers registrations at once. A registration that was
+// accepted stays so when its answer is not sent, also if another one takes its
+// place until it is answered again: that adds at most as many observations as
+// there are waiting requests.
+func WithOSCOREMaxObservations(maxObservations int) OSCOREMaxObservationsOpt {
+	return OSCOREMaxObservationsOpt{maxObservations: maxObservations}
+}
+
 // OSCOREProxyOpt enables opaque OSCORE option forwarding on UDP, DTLS and TCP server endpoints.
 // The configured handler must validate and forward protected messages.
 type OSCOREProxyOpt struct{}

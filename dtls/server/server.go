@@ -384,6 +384,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.OSCOREErrorResponses = s.cfg.OSCOREErrorResponses
 	cfg.OSCOREOuterBlockwise = s.cfg.OSCOREOuterBlockwise
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
+	cfg.OSCOREMaxObservations = s.cfg.OSCOREMaxObservations
 	cfg.ReceivedMessageQueueSize = s.receivedMessageQueueSize()
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 

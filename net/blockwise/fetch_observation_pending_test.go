@@ -218,7 +218,7 @@ func TestAnswerToOtherRequestKeepsPendingRegistration(t *testing.T) {
 	token := message.Token{0x01}
 	answered := func(code codes.Code, options ...message.Option) func(context.Context) context.Context {
 		return func(ctx context.Context) context.Context {
-			request := observationidentity.Request{Code: code, Options: options}
+			request := observationidentity.Request{Code: code, Options: observationidentity.NewRequestOptions(options)}
 			return responseadmission.WithAnswerToOther(observationidentity.WithAnsweredRequest(ctx, request))
 		}
 	}

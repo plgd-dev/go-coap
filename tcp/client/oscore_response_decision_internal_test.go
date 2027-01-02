@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -119,7 +120,7 @@ func TestOSCOREResponseDecisionTable(t *testing.T) {
 							require.NoError(t, errP)
 							arrival++
 							return tcpOSCORERequestContext{
-								context: server, exchange: exchange, code: codes.GET, options: oscore.CloneOptions(unprotected.Options),
+								context: server, exchange: exchange, code: codes.GET, options: observationidentity.NewRequestOptions(unprotected.Options),
 								arrival: arrival, conn: cc, token: key,
 							}, clientExchange
 						}

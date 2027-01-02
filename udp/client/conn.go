@@ -690,6 +690,7 @@ type Conn struct {
 	oscoreErrorResponses                          bool
 	oscoreOuterBlockwise                          bool
 	oscoreOuterBlockwiseMaxReassembledPayloadSize uint32
+	oscoreMaxObservations                         int
 	oscoreOuterBlockwiseErr                       error
 	oscoreMu                                      sync.Mutex
 	oscoreExchanges                               oscore.ExchangeTracker[udpOSCOREExchange]
@@ -1020,6 +1021,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		oscoreProcessor:                               cfg.OSCORE,
 		oscoreProxy:                                   cfg.OSCOREProxy,
 		oscoreErrorResponses:                          cfg.OSCOREErrorResponses,
+		oscoreMaxObservations:                         cfg.OSCOREMaxObservations,
 		oscoreOuterBlockwise:                          cfg.OSCOREOuterBlockwise,
 		oscoreOuterBlockwiseMaxReassembledPayloadSize: cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize,
 		oscoreExchanges:                               oscore.NewExchangeTracker[udpOSCOREExchange](),
@@ -2769,6 +2771,9 @@ func (cc *Conn) handlerLimitReached() bool {
 // message is sent under a new Message ID, confirmable or not as it says, or else
 // as the request. A confirmable one waits for its acknowledgement in another
 // goroutine. Without OSCORE, a response is sent as the handler set it.
+//
+// The response to a protected registration is limited here too (see
+// limitObservations), before Q-Block and block-wise store or split it.
 func (cc *Conn) separatingOtherExchanges(handler HandlerFunc) HandlerFunc {
 	if handler == nil {
 		return nil
@@ -2782,11 +2787,13 @@ func (cc *Conn) separatingOtherExchanges(handler HandlerFunc) HandlerFunc {
 		// Taken now: the handler may keep r or pass it on.
 		ctx := r.Context()
 		exchange := otherexchange.Of(w, r, protected)
+		registration, _ := cc.registrationOf(r)
 		handler(w, r)
 		msg := otherexchange.Take(cc, w, exchange, func() bool { return cc.hasProtectedExchange(nil) })
 		if msg == nil {
 			if protected {
 				replaceReplyWithOSCOREOption(w, cc.errors)
+				cc.limitObservations(w.Message(), registration, true)
 			}
 			return
 		}

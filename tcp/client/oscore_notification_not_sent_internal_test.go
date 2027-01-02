@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -238,7 +239,7 @@ func notSentTestRegistration(t *testing.T, peer, server *oscore.Context) (tcpPen
 	require.NoError(t, err)
 	_, exchange, err := server.UnprotectRequest(protected)
 	require.NoError(t, err)
-	return tcpPendingOSCOREResponse{binding: tcpOSCORERequestContext{context: server, exchange: exchange, options: observeResource}}, clientExchange
+	return tcpPendingOSCOREResponse{binding: tcpOSCORERequestContext{context: server, exchange: exchange, options: observationidentity.NewRequestOptions(observeResource)}}, clientExchange
 }
 
 // The final response of an observation that the separate response of its

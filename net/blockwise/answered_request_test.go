@@ -24,6 +24,13 @@ func TestAnsweredRequestAdmits(t *testing.T) {
 	}
 	block := message.Option{ID: message.Block2, Value: []byte{0x10}}
 	qBlock := message.Option{ID: message.QBlock2, Value: []byte{0x18}}
+	newRequest := func(code codes.Code, options message.Options, payload []byte) answeredRequest {
+		response := pool.NewMessage(observationidentity.WithAnsweredRequest(context.Background(), observationidentity.Request{
+			Code: code, Options: observationidentity.NewRequestOptions(options),
+			Payload: observationidentity.NewPayload(message.Message{Code: code, Payload: payload}),
+		}))
+		return answeredRequestOf(response, remote)
+	}
 	for _, test := range []struct {
 		name         string
 		request      message.Options
@@ -42,21 +49,23 @@ func TestAnsweredRequestAdmits(t *testing.T) {
 		{name: "Q-Block2", request: message.Options{path("a"), {ID: message.QBlock2, Value: []byte{0x08}}}, code: codes.POST, continuation: message.Options{path("a"), qBlock}, want: true},
 		{name: "Q-Block2, another resource", request: message.Options{path("a")}, code: codes.POST, continuation: message.Options{path("b"), qBlock}},
 		{name: "another resource", request: message.Options{path("a")}, code: codes.POST, continuation: message.Options{path("b"), block}},
+		{name: "added Content-Format", request: message.Options{path("a")}, code: codes.POST, continuation: message.Options{path("a"), format(50), block}},
 		{name: "another method", request: message.Options{path("a")}, code: codes.PUT, continuation: message.Options{path("a"), block}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			answered := newAnsweredRequest(codes.POST, test.request, remote)
+			answered := newRequest(codes.POST, test.request, nil)
 			require.Equal(t, test.want, answered.admits(receivedMessageSnapshot{code: test.code, options: test.continuation}, remote))
 		})
 	}
-	fetch := newAnsweredRequest(codes.FETCH, message.Options{path("a")}, remote)
-	fetch.payload = observationidentity.NewPayload(message.Message{Code: codes.FETCH, Payload: []byte("query")})
+	fetch := newRequest(codes.FETCH, message.Options{path("a"), format(50)}, []byte("query"))
 	for payload, want := range map[string]bool{"query": true, "": true, "another": false} {
 		r := pool.NewMessage(context.Background())
 		r.SetCode(codes.FETCH)
 		r.SetBody(bytes.NewReader([]byte(payload)))
-		received := receivedMessageSnapshot{code: codes.FETCH, options: message.Options{path("a"), block}, payload: fetchPayloadOf(r)}
+		received := receivedMessageSnapshot{code: codes.FETCH, options: message.Options{path("a"), format(50), block}, payload: fetchPayloadOf(r)}
 		require.Equal(t, want, fetch.admits(received, remote), payload)
+		received.options = message.Options{path("a"), block}
+		require.False(t, fetch.admits(received, remote), "Content-Format of a FETCH names the resource")
 	}
 	require.True(t, answeredRequest{}.admits(receivedMessageSnapshot{code: codes.GET}, remote), "the request is not known")
 }

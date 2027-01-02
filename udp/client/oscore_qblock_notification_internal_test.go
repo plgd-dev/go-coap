@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -946,6 +947,9 @@ func TestOSCOREQBlock1PayloadSentAgainAfterAnswer(t *testing.T) {
 			cfg.OSCORE = processor
 			cfg.QBlockwiseMode = blockwise.QBlockwiseOnly
 			cfg.BlockwiseSZX = blockwise.SZX16
+			// The observation of the body is the only one that the connection
+			// may have: a repeated answer is for that one.
+			cfg.OSCOREMaxObservations = 1
 			handled := 0
 			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 				handled++
@@ -1190,7 +1194,7 @@ func TestOSCOREQBlock1UploadSince(t *testing.T) {
 		}
 		options = append(options, message.Option{ID: message.RequestTag, Value: []byte{1}})
 		return context.WithValue(context.Background(), udpOSCORERequestContextKey{}, udpOSCORERequestContext{
-			options: options, arrival: arrival, token: key,
+			options: observationidentity.NewRequestOptions(options), arrival: arrival, token: key,
 		}), handlerRequest{code: code, token: message.Token(key)}
 	}
 	for _, test := range []struct {

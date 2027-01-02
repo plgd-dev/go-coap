@@ -154,6 +154,38 @@ func TestBlockwiseSendingMessagesCacheMaxEntriesOption(t *testing.T) {
 	require.Equal(t, maxEntries, udpClientCfg.BlockwiseSendingMessagesCacheMaxEntries)
 }
 
+func TestOSCOREMaxObservationsOption(t *testing.T) {
+	const maxObservations = 17
+	opt := options.WithOSCOREMaxObservations(maxObservations)
+	for _, limit := range []int{
+		client.DefaultConfig.OSCOREMaxObservations, server.DefaultConfig.OSCOREMaxObservations,
+		udpClient.DefaultConfig.OSCOREMaxObservations, udpServer.DefaultConfig.OSCOREMaxObservations,
+		dtlsServer.DefaultConfig.OSCOREMaxObservations,
+	} {
+		require.Equal(t, 4096, limit)
+	}
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.Equal(t, maxObservations, tcpServerCfg.OSCOREMaxObservations)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.Equal(t, maxObservations, tcpClientCfg.OSCOREMaxObservations)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.Equal(t, maxObservations, udpServerCfg.OSCOREMaxObservations)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.Equal(t, maxObservations, dtlsServerCfg.OSCOREMaxObservations)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.Equal(t, maxObservations, udpClientCfg.OSCOREMaxObservations)
+}
+
 func TestCommonTCPClientApply(t *testing.T) {
 	cfg := client.Config{}
 	handler := func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {

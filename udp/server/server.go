@@ -1519,6 +1519,7 @@ func (s *Server) newConnConfig() client.Config {
 	cfg.OSCOREErrorResponses = s.cfg.OSCOREErrorResponses
 	cfg.OSCOREOuterBlockwise = s.cfg.OSCOREOuterBlockwise
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
+	cfg.OSCOREMaxObservations = s.cfg.OSCOREMaxObservations
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 	cfg.ReceivedMessageQueueSize = s.receivedMessageQueueSize()
 	return cfg

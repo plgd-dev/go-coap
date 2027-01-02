@@ -409,6 +409,19 @@ only refreshes an observation, for the same identity, method, resource and
 payload, changes nothing: its notifications need no context, also while its
 payload still arrives in blocks or when the client starts to send it again.
 
+A peer can register at most 4096 protected observations on one connection,
+however many identities share it. `options.WithOSCOREMaxObservations` changes
+the limit for a client or a server over UDP, DTLS, TCP and TLS; zero or a
+negative value disables it. The response to a registration over the limit is
+sent without Observe, so the client knows that it does not observe (RFC 7641
+section 4.1), and the error callback of the connection is called. A notification
+for it is refused with `oscore.ErrOSCORERequired`: drop that observer. A
+registration that refreshes an observation is still accepted. A final
+notification or `CancelObservation` makes room for another one. Registrations
+answered at the same time may exceed the limit by their number. So may accepted
+registrations whose answer was not sent, as they stay accepted until they are
+answered again: by at most the number of waiting requests.
+
 `CancelObservation` ends the current observation of the token or, if the token
 has none, the last one that a request ended, e.g. a refresh that the application
 refused. It does not end that of an earlier observer: when a notification for
