@@ -45,7 +45,8 @@ import (
 // the address (none is up and multicast capable, or none has an address of the
 // address's family), or when a failure on an interface is reported to a
 // WithMulticastInterfaceError callback, which is not set by default, instead of
-// being returned. With WithAnyMulticastInterface a write failure is always
+// being returned. Without the callback, a failure is returned only when no
+// interface has sent. With WithAnyMulticastInterface a write failure is always
 // returned. A write that fails once the server has started to stop is reported
 // as a shutdown, even if it failed for another reason: the error then wraps
 // both the write error and ErrServerClosed.
@@ -97,7 +98,8 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // no interface is usable for the address (none is up and multicast capable, or
 // none has an address of the address's family), or when a failure on an
 // interface is reported to a WithMulticastInterfaceError callback, which is not
-// set by default, instead of being returned. With WithAnyMulticastInterface a
+// set by default, instead of being returned. Without the callback, a failure is
+// returned only when no interface has sent. With WithAnyMulticastInterface a
 // write failure is always returned. A write that fails once the server has
 // started to stop is reported as a shutdown, even if it failed for another
 // reason: the error then wraps both the write error and ErrServerClosed.

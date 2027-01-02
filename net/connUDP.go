@@ -515,6 +515,8 @@ func discoverMulticastTargets(ctx context.Context, raddr *net.UDPAddr, opt Multi
 // WriteMulticast sends multicast to the remote multicast address.
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
+// When some interfaces or source addresses fail and others send, the failures go only to the callback of
+// WithMulticastInterfaceError, if set; without it, they are returned only when nothing was sent.
 func (c *UDPConn) WriteMulticast(ctx context.Context, raddr *net.UDPAddr, buffer []byte, opts ...MulticastOption) error {
 	opt := MulticastOptions{
 		HopLimit: 1,
@@ -558,34 +560,39 @@ func (c *UDPConn) WriteMulticast(ctx context.Context, raddr *net.UDPAddr, buffer
 	return err
 }
 
-func (c *UDPConn) writeMulticastWithInterface(ctx context.Context, raddr *net.UDPAddr, buffer []byte, opt MulticastOptions, target multicastTarget) error {
+// writeMulticastWithInterface sends from every source address of target. It
+// reports whether one of them sent, also when it returns the errors of others.
+func (c *UDPConn) writeMulticastWithInterface(ctx context.Context, raddr *net.UDPAddr, buffer []byte, opt MulticastOptions, target multicastTarget) (sent bool, _ error) {
 	if target.err != nil {
-		return target.err
+		return false, target.err
 	}
 	var errs []error
 	for _, source := range target.sources {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+			return sent, ctxErr
 		}
 		err := c.writeToAddr(target.iface, source, opt.HopLimit, raddr, buffer)
 		if err != nil {
 			if ctxErr := udpWriteContextError(ctx); ctxErr != nil {
-				return errors.Join(ctxErr, err)
+				return sent, errors.Join(ctxErr, err)
 			}
 			errs = append(errs, err)
+			continue
 		}
+		sent = true
 	}
 	if errs == nil {
-		return nil
+		return sent, nil
 	}
 	if len(errs) == 1 {
-		return errs[0]
+		return sent, errs[0]
 	}
-	return fmt.Errorf("%v", errs)
+	return sent, fmt.Errorf("%v", errs)
 }
 
 func (c *UDPConn) writeMulticastToAllInterfaces(ctx context.Context, raddr *net.UDPAddr, buffer []byte, opt MulticastOptions, targets []multicastTarget) error {
 	var errs []error
+	anySent := false
 	for _, target := range targets {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -593,7 +600,8 @@ func (c *UDPConn) writeMulticastToAllInterfaces(ctx context.Context, raddr *net.
 		specificOpt := opt
 		specificOpt.Iface = target.iface
 		specificOpt.IFaceMode = MulticastSpecificInterface
-		err := c.writeMulticastWithInterface(ctx, raddr, buffer, specificOpt, target)
+		sent, err := c.writeMulticastWithInterface(ctx, raddr, buffer, specificOpt, target)
+		anySent = anySent || sent
 		if err != nil {
 			if ctxErr := udpWriteContextError(ctx); ctxErr != nil {
 				return errors.Join(ctxErr, err)
@@ -605,7 +613,9 @@ func (c *UDPConn) writeMulticastToAllInterfaces(ctx context.Context, raddr *net.
 			errs = append(errs, err)
 		}
 	}
-	if errs == nil {
+	// An address that cannot send, such as a tentative IPv6 address, must not
+	// fail the write that others have sent.
+	if errs == nil || anySent {
 		return nil
 	}
 	if len(errs) == 1 {
@@ -648,13 +658,16 @@ func (c *UDPConn) writeMulticast(ctx context.Context, raddr *net.UDPAddr, buffer
 		if len(targets) == 0 {
 			return errors.New("cannot write multicast to invalid interface: no target found")
 		}
-		err := c.writeMulticastWithInterface(ctx, raddr, buffer, opt, targets[0])
+		sent, err := c.writeMulticastWithInterface(ctx, raddr, buffer, opt, targets[0])
 		if err != nil {
 			if ctxErr := udpWriteContextError(ctx); ctxErr != nil {
 				return errors.Join(ctxErr, err)
 			}
 			if opt.InterfaceError != nil {
 				opt.InterfaceError(opt.Iface, err)
+				return nil
+			}
+			if sent {
 				return nil
 			}
 			if opt.Iface == nil {

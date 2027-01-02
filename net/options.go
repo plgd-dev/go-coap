@@ -116,8 +116,9 @@ func (m MulticastInterfaceErrorOpt) applyMC(o *MulticastOptions) {
 	o.InterfaceError = m.interfaceError
 }
 
-// WithMulticastInterfaceError sets the callback for interface errors. Callbacks
-// run after socket writes finish. Interface errors are not returned by
+// WithMulticastInterfaceError sets the callback for interface errors, also those
+// of a source address when another one of the interface has sent. Callbacks run
+// after socket writes finish. Interface errors are not returned by
 // WriteMulticast when a callback is set, but context cancellation and deadline
 // errors are returned.
 func WithMulticastInterfaceError(interfaceError InterfaceError) MulticastOption {
