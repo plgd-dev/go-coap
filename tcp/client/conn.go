@@ -557,6 +557,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		closeSocket: cfg.CloseSocket, inactivityMonitor: cfgOpts.InactivityMonitor,
 		requestMonitor: cfgOpts.RequestMonitor, connectionCacheSize: cfg.ConnectionCacheSize,
 		messagePool: cfg.MessagePool, writeTimeout: cfg.WriteTimeout,
+		requirePeerCSM: cfg.RequirePeerCSM,
 	})
 	cc.session = session
 	if cc.processReceivedMessage == nil {

@@ -216,6 +216,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor client.I
 	cfg.BlockwiseSZX = s.cfg.BlockwiseSZX
 	cfg.DisablePeerTCPSignalMessageCSMs = s.cfg.DisablePeerTCPSignalMessageCSMs
 	cfg.DisableTCPSignalMessageCSM = s.cfg.DisableTCPSignalMessageCSM
+	cfg.RequirePeerCSM = !s.cfg.DisablePeerTCPSignalMessageCSMs
 	cfg.CloseSocket = true
 	cfg.ConnectionCacheSize = s.cfg.ConnectionCacheSize
 	cfg.MessagePool = s.cfg.MessagePool

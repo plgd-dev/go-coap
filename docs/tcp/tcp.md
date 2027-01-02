@@ -31,6 +31,21 @@ The 4.02 Bad Option diagnostic for a request is limited so the reply is no
 larger than the triggering message. The diagnostic option list may therefore
 be truncated (marked with `,...`) or omitted.
 
+## First message of a client
+
+The first message on a connection must be a CSM (RFC 8323 section 5.3). A server
+checks this on TCP and TLS. When the first message of a client is another one,
+also an Empty message or a Ping, the server sends an Abort, closes the connection
+and reports an error. This keeps a client of another protocol, whose bytes may
+form valid CoAP messages, from reaching the handlers. A TLS certificate does not
+tell which protocol a client meant to speak.
+
+Clients of this library send a CSM unless they are created with
+`options.WithDisableTCPSignalMessageCSM`. To serve such clients, use
+`options.WithDisablePeerTCPSignalMessageCSMs` on the server. It turns the check
+off and ignores the CSM of every client, so the server does not learn which
+clients support block-wise transfer.
+
 ## Server handshake limits
 
 TCP-TLS servers allow at most 1,024 concurrent handshakes by default, with a

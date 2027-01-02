@@ -12,8 +12,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
 )
 
-// request is an empty GET.
-var request = []byte{0x00, 0x01}
+// request is the CSM that a client has to send first, and an empty GET.
+var request = []byte{0x00, 0xe1, 0x00, 0x01}
 
 func newStopServer() stopwait.Server {
 	s := New()

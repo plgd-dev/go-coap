@@ -19,7 +19,10 @@ func (o DisablePeerTCPSignalMessageCSMsOpt) TCPClientApply(cfg *tcpClient.Config
 	cfg.DisablePeerTCPSignalMessageCSMs = true
 }
 
-// WithDisablePeerTCPSignalMessageCSMs ignor peer's CSM message.
+// WithDisablePeerTCPSignalMessageCSMs ignores the CSM of the peer. A server with
+// this option also serves clients that do not send a CSM as their first message,
+// such as those with WithDisableTCPSignalMessageCSM; without it, it aborts their
+// connections (RFC 8323 section 5.3).
 func WithDisablePeerTCPSignalMessageCSMs() DisablePeerTCPSignalMessageCSMsOpt {
 	return DisablePeerTCPSignalMessageCSMsOpt{}
 }
@@ -35,6 +38,8 @@ func (o DisableTCPSignalMessageCSMOpt) TCPClientApply(cfg *tcpClient.Config) {
 	cfg.DisableTCPSignalMessageCSM = true
 }
 
+// WithDisableTCPSignalMessageCSM sends no CSM to the peer. A server refuses such
+// a client unless it has WithDisablePeerTCPSignalMessageCSMs.
 func WithDisableTCPSignalMessageCSM() DisableTCPSignalMessageCSMOpt {
 	return DisableTCPSignalMessageCSMOpt{}
 }
