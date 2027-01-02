@@ -808,7 +808,9 @@ rejects reparse points and checks directory and state-file ownership and ACLs.
 The trusted-principal policy allows write-capable allow ACEs only for the
 current process account, SYSTEM, and Administrators; the directory owner must
 also be one of those principals. Arbitrary local or foreign account grants are
-rejected. Keep the directory
+rejected. The store creates its files with an ACL for these principals only,
+whatever the directory passes on, and restricts files that others can read when
+it opens them. Keep the directory
 writable only by the trusted application account. The store does not persist
 master secrets or encrypt state at rest. It detects sender-state
 corruption, missing individual sender-state files, and mismatches caused by

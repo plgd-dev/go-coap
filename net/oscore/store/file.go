@@ -40,19 +40,15 @@ type HighWaterFileStoreOption struct {
 }
 
 func createStoreTemp(root *os.Root, dir string) (*os.File, string, error) {
-	if root == nil {
-		file, err := os.CreateTemp(dir, ".oscore-state-*")
-		if err != nil {
-			return nil, "", err
-		}
-		return file, file.Name(), nil
-	}
 	for range 10 {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return nil, "", fmt.Errorf("generate OSCORE state temporary name: %w", err)
 		}
 		path := ".oscore-state-" + hex.EncodeToString(random[:])
+		if root == nil {
+			path = filepath.Join(dir, path)
+		}
 		file, err := openStoreFile(root, path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if errors.Is(err, os.ErrExist) {
 			continue
@@ -296,6 +292,13 @@ type replayHighWaterPendingFile struct {
 // rejected on the next start. Set fsGroupChangePolicy to OnRootMismatch, so
 // that the permissions are changed only while the volume root does not match,
 // or keep the store on a volume without fsGroup.
+//
+// On Windows, state and lock files are created with an ACL for the user of the
+// process, SYSTEM and Administrators only, and a file that others can read gets
+// this ACL when it is opened. The user of the process must own such a file or
+// have full control of it. When the process is to run as another user, make that
+// user the owner of these files, give it full control of them and remove the
+// access of the previous user: they do not inherit from the directory.
 //
 // The checks use the owner and mode bits only. Access control lists, for
 // example on macOS or on NFSv4 and ZFS file systems, are not inspected: the
