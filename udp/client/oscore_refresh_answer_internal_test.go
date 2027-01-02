@@ -124,12 +124,14 @@ func blockOptions(t *testing.T, id message.OptionID, num int64, more bool, size 
 	return msg.Options()
 }
 
-// outerBlocks returns datagram, a protected response, in two blocks.
+// outerBlocks returns datagram, a protected response, in two blocks. They do
+// not repeat Observe, which is not protected outside of the ciphertext.
 func (p *oscoreObservePeer) outerBlocks(t *testing.T, datagram []byte) [][]byte {
 	t.Helper()
 	whole := pool.NewMessage(context.Background())
 	_, err := whole.UnmarshalWithDecoder(coder.DefaultCoder, datagram)
 	require.NoError(t, err)
+	whole.Remove(message.Observe)
 	body, err := whole.ReadBody()
 	require.NoError(t, err)
 	size := int(blockwise.SZX64.Size())
@@ -341,6 +343,98 @@ func TestOSCORERefusalOfRefreshInAcknowledgementOfDeregistration(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 			p.messageID = next
 			p.process(t, p.protect(t, exchange, message.NonConfirmable, nil, deregistered))
+			wait(t, deregistered)
+			p.requireNoErrors(t)
+		})
+	}
+}
+
+// asAcknowledgement returns datagram, a protected response, with the type and
+// the message ID of an acknowledgement of messageID.
+func asAcknowledgement(datagram []byte, messageID int32) []byte {
+	datagram = bytes.Clone(datagram)
+	datagram[0] = datagram[0]&^0x30 | byte(message.Acknowledgement)<<4
+	datagram[2], datagram[3] = byte(messageID>>8), byte(messageID)
+	return datagram
+}
+
+// Neither does a notification: it is verified with the exchange of the
+// registration.
+func TestOSCORENotificationInAcknowledgementOfDeregistration(t *testing.T) {
+	whole := func(t *testing.T, p *oscoreObservePeer, notification []byte, messageID int32) {
+		t.Helper()
+		p.process(t, asAcknowledgement(notification, messageID))
+	}
+	for _, tt := range []struct {
+		name      string
+		configure func(*Config)
+		qBlock2   bool
+		// early verifies the notification before the deregistration is sent.
+		early  bool
+		notify func(t *testing.T, p *oscoreObservePeer, notification []byte, messageID int32)
+	}{
+		{name: "block-wise", notify: whole},
+		{name: "no block-wise", configure: withoutBlockwise, notify: whole},
+		{name: "context replaced", configure: withNewContext, notify: whole},
+		{name: "in a Q-Block2 payload", configure: withQBlockwise, qBlock2: true, notify: whole},
+		{name: "verified before", early: true},
+		{
+			name: "outer block-wise in blocks", configure: withOuterBlockwise,
+			notify: func(t *testing.T, p *oscoreObservePeer, notification []byte, messageID int32) {
+				t.Helper()
+				blocks := p.outerBlocks(t, notification)
+				p.process(t, asAcknowledgement(blocks[0], messageID))
+				require.True(t, receiveWrite(t, p.exchangeHarness).HasOption(message.Block2), "the rest was not requested")
+				p.process(t, blocks[1])
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var configure []func(*Config)
+			if tt.configure != nil {
+				configure = append(configure, tt.configure)
+			}
+			p := newOSCOREObservePeer(t, configure...)
+			var options message.Options
+			if tt.qBlock2 {
+				options = blockOptions(t, message.QBlock2, 0, false, 80)
+			}
+			options, _, err := options.SetObserve(make([]byte, 4), 3)
+			require.NoError(t, err)
+			notification := p.protect(t, p.registration, message.NonConfirmable, options, strings.Repeat("n", 80))
+			messageID := (p.cc.GetMessageID() + 1) & 0xffff
+			var wait func(t *testing.T, body string)
+			var wire *pool.Message
+			deregister := func() {
+				wait = deregisterWithDo(t, p)
+				wire = receiveWrite(t, p.exchangeHarness)
+			}
+			if tt.early {
+				// The monitor is called once the notification is verified,
+				// and before it is matched by its message ID.
+				p.cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
+					deregister()
+					return false, nil
+				}
+				p.process(t, asAcknowledgement(notification, messageID))
+				p.cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) { return false, nil }
+			} else {
+				deregister()
+				tt.notify(t, p, notification, messageID)
+			}
+			require.Equal(t, message.Confirmable, wire.Type())
+			require.Equal(t, messageID, wire.MessageID())
+			outer, err := udpPoolMessageToOSCOREMessage(wire)
+			require.NoError(t, err)
+			_, exchange, err := p.server.UnprotectRequest(outer)
+			require.NoError(t, err)
+			// Give a wrong response time to end the deregistration.
+			time.Sleep(20 * time.Millisecond)
+			options = nil
+			if tt.qBlock2 {
+				options = blockOptions(t, message.QBlock2, 0, false, len(deregistered))
+			}
+			p.process(t, p.protect(t, exchange, message.NonConfirmable, options, deregistered))
 			wait(t, deregistered)
 			p.requireNoErrors(t)
 		})

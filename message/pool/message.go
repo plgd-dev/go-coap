@@ -717,7 +717,8 @@ func (r *Message) SetAnswersRegistration(answers bool) {
 // response to such a request: the message then does not answer a
 // later deregistration with the same token. With OSCORE it also reports that
 // for a response that refuses such a request and that was verified with the
-// exchange of it, e.g. a separate response. Without OSCORE a separate response
+// exchange of it, e.g. a separate response, and over UDP and DTLS for a
+// notification. Without OSCORE a separate response
 // cannot be told so. Like MatchedByMessageID, it is set on receipt, and Reset
 // clears it.
 func (r *Message) AnswersRegistration() bool {
