@@ -799,8 +799,18 @@ func (s *HighWaterFileStore) ResetReplayState() error {
 }
 
 // Load supplies the empty ReplayWindowStore fallback when no high-water mark
-// has been persisted. Use LoadHighWater to read the persisted cutoff.
+// has been persisted. It fails when there is one: only LoadHighWater can
+// return the cutoff, and a caller that does not use it would start with an
+// empty replay window.
 func (s *HighWaterFileStore) Load() (oscore.ReplayWindowState, error) {
+	_, exists, err := s.LoadHighWater()
+	if err != nil {
+		return oscore.ReplayWindowState{}, err
+	}
+	if exists {
+		return oscore.ReplayWindowState{}, fmt.Errorf("%w: the persisted high-water mark can only be read with LoadHighWater",
+			oscore.ErrInvalidReplayState)
+	}
 	return oscore.ReplayWindowState{}, nil
 }
 

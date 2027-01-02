@@ -735,7 +735,11 @@ Margins from 1 through 1024 are supported. After restart,
 every sequence below the cutoff is treated as replay, including requests that
 may not have arrived before shutdown; this intentionally trades availability
 for fewer durable writes. Use only one active receiver `Context` for this
-store. The replay cutoff has a matching guard and a pending transaction record;
+store. A type that wraps the store must also forward
+`ReplayWindowHighWaterStore` and `ReplayWindowHighWaterMarginProvider`, for
+example by embedding `*HighWaterFileStore`. With a wrapper that has only `Load`
+and `Save`, `NewContext` fails as soon as a cutoff has been persisted.
+The replay cutoff has a matching guard and a pending transaction record;
 startup completes an interrupted pair update before loading or saving the
 cutoff. Deletion of either individual cutoff/guard file or an invalid
 transaction fails closed. Deleting or rolling back both replay files together,
