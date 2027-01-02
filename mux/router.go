@@ -9,6 +9,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
@@ -92,7 +93,8 @@ func NewRouter() *Router {
 			w.Message().SetType(message.Reset)
 			return
 		}
-		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
+		// A response that No-Response suppresses is no error: the peer asked for it.
+		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil && !errors.Is(err, noresponse.ErrMessageNotInterested) {
 			router.m.RLock()
 			errorHandler := router.errors
 			router.m.RUnlock()

@@ -96,7 +96,6 @@ func New(opt ...Option) *Server {
 		cfg.GetToken = message.GetToken
 	}
 	errorsFunc := cfg.Errors
-	// assign updated func to opts.errors so opts.handler also uses the updated error handler
 	cfg.Errors = func(err error) {
 		if coapNet.IsCancelOrCloseError(err) {
 			// this error was produced by cancellation context or closing connection.

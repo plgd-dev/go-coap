@@ -130,7 +130,6 @@ func New(opt ...Option) *Server {
 	}
 
 	errorsFunc := cfg.Errors
-	// assign updated func to cfg.errors so cfg.handler also uses the updated error handler
 	cfg.Errors = func(err error) {
 		var acceptErr *coapNet.DTLSAcceptError
 		var attemptErr *coapNet.DTLSConnectionAttemptError
