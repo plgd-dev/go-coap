@@ -85,7 +85,7 @@ go run ./examples/qblockwise/client
 ```go
     // Server
 
-    // Middleware function, which will be called for each request.
+    // Middleware function, which will be called for each request the router handles.
     func loggingMiddleware(next mux.Handler) mux.Handler {
         return mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
             log.Printf("ClientAddress %v, %v\n", w.Conn().RemoteAddr(), r.String())

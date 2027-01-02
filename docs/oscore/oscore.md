@@ -306,8 +306,9 @@ the connection or its Message ID is that of a message the connection still
 remembers; with `options.WithOSCOREOuterBlockwise()`, a refused Confirmable
 response with a Block1 or Block2 option always gets a Reset, unless it is a 2.31
 with the token of a protected request that waits for a response, which is only
-acknowledged. The discovery of a UDP server is sent without protection, so its
-plaintext responses are accepted, unless a protected request of the connection
+acknowledged. The discovery of a UDP server is sent without protection, so
+nothing authenticates its responses (see [Discovery](../udp/udp.md#discovery)), and
+its plaintext responses are accepted, unless a protected request of the connection
 waits for a response with the same token: the server tells its connections their
 tokens with `AwaitsPlaintextResponse` of the UDP client configuration. A
 Confirmable one that is repeated after the discovery ended, as its Empty ACK was
@@ -849,7 +850,21 @@ also be one of those principals. Arbitrary local or foreign account grants are
 rejected. The store creates its files with an ACL for these principals only,
 whatever the directory passes on, and restricts files that others can read when
 it opens them. Keep the directory
-writable only by the trusted application account. The store does not persist
+writable only by the trusted application account.
+
+The checks on Unix-like systems compare user and group IDs as the process sees
+them. In a user namespace, as in a rootless container, every ID that the
+namespace does not map reads as the same overflow ID, usually 65534 (`nobody`,
+`nogroup`). The store rejects a directory of such an owner as long as the process
+itself has the overflow ID neither as its user nor as one of its groups. It has it
+when one of its own IDs is not mapped, and also when it runs as `nobody` or
+`nogroup` and the namespace maps that ID; the store then cannot tell its own
+directories from those of users and groups that are not mapped. `id`, run in the
+namespace as the service, shows which IDs the process has. Run the service as
+another user and without such a group, and keep the store in a directory that
+this user owns, below directories that only this user or root can write to.
+
+The store does not persist
 master secrets or encrypt state at rest. It detects sender-state
 corruption, missing individual sender-state files, and mismatches caused by
 individual sender-state file rollback. Restoring matching older sender-state and
