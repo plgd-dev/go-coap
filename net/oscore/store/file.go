@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -39,19 +40,15 @@ type HighWaterFileStoreOption struct {
 }
 
 func createStoreTemp(root *os.Root, dir string) (*os.File, string, error) {
-	if root == nil {
-		file, err := os.CreateTemp(dir, ".oscore-state-*")
-		if err != nil {
-			return nil, "", err
-		}
-		return file, file.Name(), nil
-	}
 	for range 10 {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return nil, "", fmt.Errorf("generate OSCORE state temporary name: %w", err)
 		}
 		path := ".oscore-state-" + hex.EncodeToString(random[:])
+		if root == nil {
+			path = filepath.Join(dir, path)
+		}
 		file, err := openStoreFile(root, path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if errors.Is(err, os.ErrExist) {
 			continue
@@ -273,6 +270,11 @@ type replayHighWaterPendingFile struct {
 // directory that contains an allowed symlink, and an allowed symlink must be
 // owned by the current user or root.
 //
+// A lock file that group or others can open, or that another user owns, is
+// rejected, unless the store directory denies them search access. The store
+// sets the mode itself, but a file system such as vfat ignores that and must be
+// mounted with a private mask, such as umask=0077.
+//
 // A group-writable ancestor extends trust to every member of its group when
 // that group is the effective or a supplementary group of the process, such
 // as staff on macOS, the primary group of every local user. Members of such a
@@ -296,6 +298,13 @@ type replayHighWaterPendingFile struct {
 // that the permissions are changed only while the volume root does not match,
 // or keep the store on a volume without fsGroup.
 //
+// On Windows, state and lock files are created with an ACL for the user of the
+// process, SYSTEM and Administrators only, and a file that others can read gets
+// this ACL when it is opened. The user of the process must own such a file or
+// have full control of it. When the process is to run as another user, make that
+// user the owner of these files, give it full control of them and remove the
+// access of the previous user: they do not inherit from the directory.
+//
 // The checks use the owner and mode bits only. Access control lists, for
 // example on macOS or on NFSv4 and ZFS file systems, are not inspected: the
 // store must not be placed below a directory whose ACL grants write access to
@@ -303,14 +312,33 @@ type replayHighWaterPendingFile struct {
 // overflow user ID, such as 65534 (nobody) for files of unmapped users in a
 // user namespace, for files created by root through an NFS export with
 // root_squash, or for owners an NFSv4 client cannot map, is not owned by root
-// or the current user, so every store below it is rejected. On macOS, the
-// supplementary groups of the process may be reported only up to 16 groups,
-// so a group-writable ancestor owned by another group of the user can be
-// rejected.
+// or the current user, so every store below it is rejected, unless the process
+// runs as that user ID itself.
+//
+// In a user namespace, every user and group without a mapping has the same
+// overflow ID, so the checks cannot tell them apart: a process that runs as the
+// overflow user, or has the overflow group among its groups, also passes them
+// for directories of other unmapped users or groups. Map every ID the process
+// runs with to an ID other than the overflow ID, or keep the store below
+// directories that only root and the process can write.
+//
+// On macOS, the supplementary groups of the process may be reported only up to
+// 16 groups, so a group-writable ancestor owned by another group of the user
+// can be rejected.
 //
 // The configured path is walked with the allowed symlinks, the directory it
 // resolves to is validated and opened by its resolved path, and the path is
 // walked again after opening; each walk must reach the opened directory.
+//
+// Every directory that the path and the targets of its allowed symlinks pass
+// through is then synced, so a path that was created shortly before, by the
+// store or by something else, survives a power loss together with the state.
+// A directory that the process may not read, or whose file system cannot sync
+// directories, is skipped: whatever creates an entry in it must make the entry
+// durable. Any other sync error is returned.
+//
+// A symlink listed in WithAllowedSymlinks that is missing from dir is an error,
+// and no directory is created in its place.
 func NewHighWaterFileStore(dir, id string, options ...HighWaterFileStoreOption) (*HighWaterFileStore, error) {
 	if id == "" {
 		return nil, ErrInvalidStoreID
@@ -379,13 +407,19 @@ func prepareStoreDirectory(dir string, allowedSymlinks []string) (string, storeD
 	if err != nil {
 		return "", nil, fmt.Errorf("open OSCORE file store directory: %w", err)
 	}
+	if err = syncStoreDirectoryPath(absoluteDir, allowedSymlinks); err != nil {
+		_ = closeStoreDirectoryGuard(directoryGuard)
+		return "", nil, fmt.Errorf("sync OSCORE file store directory path: %w", err)
+	}
 	return absoluteDir, directoryGuard, nil
 }
 
 // createStoreDirectoriesUnderTrustedParent creates the missing directories of
 // absoluteDir below its deepest existing ancestor, after checking that the
 // ancestor is trusted and is the directory the creation guard holds open.
-// Nothing is done when no directory is missing.
+// Nothing is done when no directory is missing. A missing component that is
+// listed as an allowed symlink is not created: a store that was kept behind
+// the symlink would silently start again from an empty directory.
 func createStoreDirectoriesUnderTrustedParent(absoluteDir string, allowedSymlinks []string) error {
 	missing, existingParent, err := findMissingStoreDirectories(absoluteDir)
 	if err != nil {
@@ -393,6 +427,11 @@ func createStoreDirectoriesUnderTrustedParent(absoluteDir string, allowedSymlink
 	}
 	if len(missing) == 0 {
 		return nil
+	}
+	for _, path := range missing {
+		if slices.Contains(allowedSymlinks, path) {
+			return fmt.Errorf("allowed OSCORE store symlink %q does not exist", path)
+		}
 	}
 	creationGuard, err := openWalkedStoreDirectory(
 		existingParent, allowedSymlinks, validateStoreDirectoryParent, validateOpenedStoreDirectoryParent,
@@ -765,8 +804,18 @@ func (s *HighWaterFileStore) ResetReplayState() error {
 }
 
 // Load supplies the empty ReplayWindowStore fallback when no high-water mark
-// has been persisted. Use LoadHighWater to read the persisted cutoff.
+// has been persisted. It fails when there is one: only LoadHighWater can
+// return the cutoff, and a caller that does not use it would start with an
+// empty replay window.
 func (s *HighWaterFileStore) Load() (oscore.ReplayWindowState, error) {
+	_, exists, err := s.LoadHighWater()
+	if err != nil {
+		return oscore.ReplayWindowState{}, err
+	}
+	if exists {
+		return oscore.ReplayWindowState{}, fmt.Errorf("%w: the persisted high-water mark can only be read with LoadHighWater",
+			oscore.ErrInvalidReplayState)
+	}
 	return oscore.ReplayWindowState{}, nil
 }
 

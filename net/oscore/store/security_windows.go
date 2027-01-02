@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -447,45 +448,125 @@ func openFileNoFollow(path string, flags int, perm os.FileMode) (*os.File, error
 	default:
 		disposition = windows.OPEN_EXISTING
 	}
+	// Used only when the file is created. A file that exists keeps its ACL, which
+	// is checked below.
+	descriptor, err := privateStoreFileDescriptor()
+	if err != nil {
+		return nil, err
+	}
+	attributes := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: descriptor,
+	}
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
-	handle, err := windows.CreateFile(name, access, share, nil, disposition,
+	handle, err := windows.CreateFile(name, access, share, attributes, disposition,
 		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, err
 	}
+	if err := secureOpenedStoreFile(handle, path); err != nil {
+		windows.CloseHandle(handle)
+		return nil, err
+	}
+	return os.NewFile(uintptr(handle), path), nil
+}
+
+// secureOpenedStoreFile checks the type, owner and ACL of an opened store file
+// and takes the access away that other principals have to read it.
+func secureOpenedStoreFile(handle windows.Handle, path string) error {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("inspect OSCORE store file %q: %w", path, err)
+		return fmt.Errorf("inspect OSCORE store file %q: %w", path, err)
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("OSCORE store file %q is a reparse point", path)
+		return fmt.Errorf("OSCORE store file %q is a reparse point", path)
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("OSCORE store file %q is a directory", path)
+		return fmt.Errorf("OSCORE store file %q is a directory", path)
 	}
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("read OSCORE store file security %q: %w", path, err)
+		return fmt.Errorf("read OSCORE store file security %q: %w", path, err)
 	}
-	if err := validateStoreFileOwner(descriptor); err != nil {
-		windows.CloseHandle(handle)
-		return nil, err
+	if err = validateStoreFileOwner(descriptor); err != nil {
+		return err
 	}
 	dacl, _, err := descriptor.DACL()
 	if err != nil {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("read OSCORE store file DACL %q: %w", path, err)
+		return fmt.Errorf("read OSCORE store file DACL %q: %w", path, err)
 	}
-	if err := validateStoreDirectoryACL(dacl); err != nil {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("validate OSCORE store file ACL %q: %w", path, err)
+	if err = validateStoreDirectoryACL(dacl); err != nil {
+		return fmt.Errorf("validate OSCORE store file ACL %q: %w", path, err)
 	}
-	return os.NewFile(uintptr(handle), path), nil
+	private, err := isPrivateStoreFileACL(dacl)
+	if err != nil {
+		return fmt.Errorf("check OSCORE store file ACL %q: %w", path, err)
+	}
+	if private {
+		return nil
+	}
+	if err = setPrivateStoreFileACL(path); err != nil {
+		return fmt.Errorf("restrict OSCORE store file ACL %q, which the user of the process must own or have full control of: %w", path, err)
+	}
+	return nil
+}
+
+// privateStoreFileDescriptor returns a security descriptor that gives access
+// only to the current user, SYSTEM and Administrators, and inherits nothing
+// from the directory. Read access is enough to hold the lock of a lock file, or
+// to keep a state file from being replaced.
+func privateStoreFileDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("get the user of the process for OSCORE store files: %w", err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString(
+		"D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err != nil {
+		return nil, fmt.Errorf("create security descriptor for OSCORE store files: %w", err)
+	}
+	return descriptor, nil
+}
+
+// isPrivateStoreFileACL reports whether dacl allows access to trusted
+// principals only.
+func isPrivateStoreFileACL(dacl *windows.ACL) (bool, error) {
+	trustedSIDs, err := storeDirectoryTrustedSIDs()
+	if err != nil {
+		return false, err
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return false, fmt.Errorf("read ACL entry %d: %w", i, err)
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE && !slices.ContainsFunc(trustedSIDs, sid.Equals) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// setPrivateStoreFileACL opens the file again, as only this rare case needs the
+// right to change the ACL. SetSecurityInfo also reads the descriptor it changes.
+func setPrivateStoreFileACL(path string) error {
+	descriptor, err := privateStoreFileDescriptor()
+	if err != nil {
+		return err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return err
+	}
+	handle, err := openWindowsPathNoFollow(path, false, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	return windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
 func openFileAtRoot(root *os.Root, path string, flags int, perm os.FileMode) (*os.File, error) {
@@ -521,5 +602,10 @@ func replaceFileAtomicallyAt(root *os.Root, dir, source, destination string) err
 // checkCreatedStoreDirectoryInfo has nothing to check: directories are
 // created in a rooted guard only on Unix-like systems.
 func checkCreatedStoreDirectoryInfo(string, os.FileInfo, bool) error {
+	return nil
+}
+
+// syncStoreDirectoryPath has nothing to do: directories cannot be synced here.
+func syncStoreDirectoryPath(string, []string) error {
 	return nil
 }

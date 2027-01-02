@@ -286,6 +286,97 @@ func TestLockFileExSerializesTwoStoreInstances(t *testing.T) {
 	}
 }
 
+// allowUsersToRead lets the group Users read path, as a directory below Program
+// Files does. flags are the inheritance flags of the ACL entries.
+func allowUsersToRead(t *testing.T, path, flags string) {
+	t.Helper()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString(
+		"D:P(A;" + flags + ";FA;;;" + user.User.Sid.String() + ")(A;" + flags + ";FA;;;SY)(A;" + flags + ";0x1200a9;;;BU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isPrivateWindowsFile(t *testing.T, path string) bool {
+	t.Helper()
+	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := isPrivateStoreFileACL(dacl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return private
+}
+
+func TestWindowsStoreFilesArePrivateInReadableDirectory(t *testing.T) {
+	dir := t.TempDir()
+	allowUsersToRead(t, dir, "OICI")
+	inherited := filepath.Join(dir, "inherited")
+	if err := os.WriteFile(inherited, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isPrivateWindowsFile(t, inherited) {
+		t.Fatal("a file of the directory does not inherit read access for Users")
+	}
+	store, err := NewHighWaterFileStore(dir, "readable-directory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []string{
+		store.sequenceLock, store.sequencePath, store.sequenceGuardPath,
+		store.replayLock, store.replayHighWaterPath, store.replayGuardPath,
+	}
+	requirePrivate := func() {
+		t.Helper()
+		for _, path := range files {
+			if !isPrivateWindowsFile(t, path) {
+				t.Errorf("other users can read %q", filepath.Base(path))
+			}
+		}
+	}
+	if _, err = store.Reserve(); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.SaveHighWater(256); err != nil {
+		t.Fatal(err)
+	}
+	requirePrivate()
+
+	// Files of an earlier version have the ACL of the directory.
+	for _, path := range files {
+		allowUsersToRead(t, path, "")
+	}
+	store, err = NewHighWaterFileStore(dir, "readable-directory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Reserve(); err != nil {
+		t.Fatal(err)
+	}
+	if highWater, exists, err := store.LoadHighWater(); err != nil || !exists || highWater != 256 {
+		t.Fatalf("LoadHighWater = %d, %t, %v, want 256", highWater, exists, err)
+	}
+	requirePrivate()
+}
+
 func TestWindowsStoreDirectoryGuardBlocksAncestorReplacement(t *testing.T) {
 	root := t.TempDir()
 	parent := filepath.Join(root, "store-parent")

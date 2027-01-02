@@ -735,7 +735,11 @@ Margins from 1 through 1024 are supported. After restart,
 every sequence below the cutoff is treated as replay, including requests that
 may not have arrived before shutdown; this intentionally trades availability
 for fewer durable writes. Use only one active receiver `Context` for this
-store. The replay cutoff has a matching guard and a pending transaction record;
+store. A type that wraps the store must also forward
+`ReplayWindowHighWaterStore` and `ReplayWindowHighWaterMarginProvider`, for
+example by embedding `*HighWaterFileStore`. With a wrapper that has only `Load`
+and `Save`, `NewContext` fails as soon as a cutoff has been persisted.
+The replay cutoff has a matching guard and a pending transaction record;
 startup completes an interrupted pair update before loading or saving the
 cutoff. Deletion of either individual cutoff/guard file or an invalid
 transaction fails closed. Deleting or rolling back both replay files together,
@@ -754,8 +758,16 @@ protect the entire store path and its ancestors against untrusted modification.
 On macOS, the system `/var` alias and sticky `/tmp` alias are
 accepted. On Unix-like systems, `WithAllowedSymlinks` can permit specific
 directory components when their resolved targets are owned by the current user
-or root and are not group- or world-writable. Windows rejects all reparse
-points. For Windows filesystem operations, each path ancestor is opened without
+or root and are not group- or world-writable. A listed symlink that is missing
+from the store path is an error; no directory is created in its place. In a
+Linux user namespace, all users and groups without a mapping share one overflow
+ID, so for a process that runs with that user or group these checks cannot tell
+it from other unmapped ones: map its IDs to others, or keep the store below
+directories that only root and the application can write. On Unix-like systems,
+a store is also rejected when other users can open its lock files. A file system
+that ignores `chmod`, such as vfat, must therefore be mounted with a private
+mask, such as `umask=0077`. Windows rejects all reparse points. For Windows
+filesystem operations, each path ancestor is opened without
 delete sharing and its ACL is checked while state files, lock files, temporary
 files, and renames are accessed. This blocks path-component replacement by
 untrusted principals during an operation. Trusted administrators and the
@@ -788,7 +800,11 @@ ctx, err := oscore.NewContext(oscore.ContextConfig{
 Use the same stable store ID when recreating the same local OSCORE context and
 a different ID for each distinct context. The store creates files with
 restrictive permissions and atomically syncs updates. On Unix it coordinates
-multiple processes with file locks. Windows also uses an OS file lock.
+multiple processes with file locks, and opening a store syncs the directories
+that lead to it, also those of allowed symlinks. A directory that the process
+may not read, or whose file system cannot sync directories, is skipped, so
+whatever creates an entry in it must make the entry durable before the store is
+used. Windows also uses an OS file lock.
 On platforms without process locks, construction fails unless the caller
 explicitly passes `oscorestore.WithSingleProcessOnly()` and guarantees that no
 other process accesses the directory; those platforms cannot sync directory
@@ -799,7 +815,9 @@ rejects reparse points and checks directory and state-file ownership and ACLs.
 The trusted-principal policy allows write-capable allow ACEs only for the
 current process account, SYSTEM, and Administrators; the directory owner must
 also be one of those principals. Arbitrary local or foreign account grants are
-rejected. Keep the directory
+rejected. The store creates its files with an ACL for these principals only,
+whatever the directory passes on, and restricts files that others can read when
+it opens them. Keep the directory
 writable only by the trusted application account. The store does not persist
 master secrets or encrypt state at rest. It detects sender-state
 corruption, missing individual sender-state files, and mismatches caused by

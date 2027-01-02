@@ -1290,6 +1290,39 @@ func assertReplayDeletionResult(t *testing.T, highWater uint64, exists bool, err
 	}
 }
 
+// loadSaveReplayStore has only Load and Save, like a wrapper that embeds the
+// type of ContextConfig.ReplayWindowStore.
+type loadSaveReplayStore struct{ oscore.ReplayWindowStore }
+
+func TestHighWaterFileStoreLoadReportsPersistedCutoff(t *testing.T) {
+	store, err := NewHighWaterFileStore(privateTempDir(t), "wrapped-receiver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		MasterSecret:                 []byte("0123456789abcdef"),
+		SenderID:                     []byte{1},
+		RecipientID:                  []byte{0},
+		ReplayWindowStore:            loadSaveReplayStore{store},
+	}
+	if _, err = oscore.NewContext(cfg); err != nil {
+		t.Fatalf("NewContext on an empty store: %v", err)
+	}
+	if err = store.Save(oscore.ReplayWindowState{HighestSequence: 5, Bitmap: 1, Started: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = oscore.NewContext(cfg); !errors.Is(err, oscore.ErrInvalidReplayState) {
+		t.Fatalf("NewContext with a persisted cutoff error = %v, want ErrInvalidReplayState", err)
+	}
+	if err = os.Remove(store.replayHighWaterPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = oscore.NewContext(cfg); err == nil {
+		t.Fatal("NewContext accepted a store without its high-water mark file")
+	}
+}
+
 func TestHighWaterFileStoreResetReplayState(t *testing.T) {
 	store, err := NewHighWaterFileStore(privateTempDir(t), "reset-replay-state")
 	if err != nil {
