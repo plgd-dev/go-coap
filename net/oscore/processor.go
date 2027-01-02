@@ -49,13 +49,17 @@ func ReplayRecoveryEcho(err error) ([]byte, bool) {
 // authenticated replay-recovery Echo challenge. The supplied response provides
 // transport fields such as type and message ID; its code, token, options, and
 // payload are replaced with the challenge response bound to the authenticated
-// request.
+// request. The request is refused as a replay from then on, so the response
+// must be sent. On an error there is no response to send, and the request is
+// not recorded as used.
 func ProtectReplayRecoveryResponse(err error, response message.Message) (message.Message, bool, error) {
 	return ProtectReplayRecoveryResponseForPeer(err, response, "")
 }
 
 // ProtectReplayRecoveryResponseForPeer applies the replay-recovery challenge
-// budget independently to the supplied peer identity.
+// budget independently to the supplied peer identity. All peers together are
+// limited too, except for the first challenge of each. A copy of a request that
+// was challenged before gets the same challenge again and is not charged.
 func ProtectReplayRecoveryResponseForPeer(
 	err error,
 	response message.Message,
@@ -69,6 +73,17 @@ func ProtectReplayRecoveryResponseForPeer(
 		return message.Message{}, true, ErrInvalidContext
 	}
 	state := recoveryErr.exchange.responseState
+	state.context.replayRecoveryBuild.Lock()
+	defer state.context.replayRecoveryBuild.Unlock()
+	repeated, ok, err := state.context.repeatedReplayRecoveryChallenge(state.requestPartialIV)
+	if err != nil {
+		return message.Message{}, true, err
+	}
+	if ok {
+		repeated.Type, repeated.MessageID = response.Type, response.MessageID
+		repeated.Token = append(message.Token(nil), state.requestToken...)
+		return repeated, true, nil
+	}
 	if err := state.context.allowReplayRecoveryChallengeForPeer(peer); err != nil {
 		return message.Message{}, true, err
 	}
@@ -82,6 +97,10 @@ func ProtectReplayRecoveryResponseForPeer(
 	protected, protectErr := state.context.ProtectResponseWithPartialIV(response, recoveryErr.exchange)
 	if protectErr != nil {
 		return message.Message{}, true, fmt.Errorf("protect replay recovery response: %w", protectErr)
+	}
+	// Last, so that a request that gets no challenge can still be accepted.
+	if err := state.context.recordReplayRecoveryChallenge(state.requestPartialIV, protected); err != nil {
+		return message.Message{}, true, fmt.Errorf("record replay recovery challenge: %w", err)
 	}
 	return protected, true, nil
 }

@@ -66,30 +66,34 @@ func TestReplayRecoveryPeerLimiterPrunesExpiredPeers(t *testing.T) {
 	}
 }
 
-func TestReplayRecoveryPeerLimiterEvictsOldestPeerAtCapacity(t *testing.T) {
+// When there are too many peers, no one is forgotten, and new ones share the budget
+// of the context.
+func TestReplayRecoveryPeerLimiterAtCapacity(t *testing.T) {
 	now := time.Unix(100, 0)
-	ctx := &Context{
-		replayRecoveryPeers: make(map[string]*replayRecoveryPeerState, replayRecoveryPeerLimit),
-		replayRecoveryNow:   func() time.Time { return now },
-	}
-	for i := 0; i < replayRecoveryPeerLimit; i++ {
-		window := now.Add(time.Duration(i) * time.Millisecond)
-		ctx.replayRecoveryPeers[fmt.Sprintf("peer-%d", i)] = &replayRecoveryPeerState{
-			window: window,
-			count:  replayRecoveryChallengeLimit,
+	ctx := &Context{replayRecoveryNow: func() time.Time { return now }}
+	for i := range replayRecoveryPeerLimit {
+		if err := ctx.allowReplayRecoveryChallengeForPeer(fmt.Sprintf("peer-%d", i)); err != nil {
+			t.Fatalf("first challenge of peer %d: %v", i, err)
 		}
 	}
+	for i := range 2 * replayRecoveryContextLimit {
+		want := error(nil)
+		if i >= replayRecoveryContextLimit {
+			want = ErrReplayRecoveryRateLimited
+		}
+		if err := ctx.allowReplayRecoveryChallengeForPeer(fmt.Sprintf("new-peer-%d", i)); !errors.Is(err, want) {
+			t.Fatalf("new peer %d: error = %v, want %v", i, err, want)
+		}
+	}
+	if got := len(ctx.replayRecoveryPeers); got != replayRecoveryPeerLimit {
+		t.Fatalf("peer limiter size = %d, want %d", got, replayRecoveryPeerLimit)
+	}
+	if _, exists := ctx.replayRecoveryPeers["peer-0"]; !exists {
+		t.Fatal("the oldest peer was forgotten")
+	}
+	now = now.Add(replayRecoveryChallengeWindow)
 	if err := ctx.allowReplayRecoveryChallengeForPeer("new-peer"); err != nil {
-		t.Fatalf("new peer challenge rejected at limiter capacity: %v", err)
-	}
-	if len(ctx.replayRecoveryPeers) != replayRecoveryPeerLimit {
-		t.Fatalf("peer limiter size = %d, want %d", len(ctx.replayRecoveryPeers), replayRecoveryPeerLimit)
-	}
-	if _, exists := ctx.replayRecoveryPeers["peer-0"]; exists {
-		t.Fatal("oldest peer entry was not evicted")
-	}
-	if _, exists := ctx.replayRecoveryPeers["new-peer"]; !exists {
-		t.Fatal("new peer entry was not retained")
+		t.Fatalf("new peer in the next window: %v", err)
 	}
 }
 

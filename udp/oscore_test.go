@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -437,6 +439,117 @@ func TestOSCOREUDPReplayRecoveryReturnsEchoBeforeHandler(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "recovered", string(body))
 	require.EqualValues(t, 1, handled.Load(), "only the Echo-authenticated retry should be dispatched")
+}
+
+// A request that got no challenge, as the budget was used up, is not run yet: a
+// retransmission of it is run once after another request completed the recovery.
+func TestOSCOREUDPReplayRecoveryOverBudgetRequestIsHandledOnce(t *testing.T) {
+	newContext := func(senderID, recipientID string, requireRecovery bool) *oscore.Context {
+		securityContext, err := oscore.NewContext(oscore.ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        !requireRecovery,
+			RequireEchoRecovery:          requireRecovery,
+			MasterSecret:                 []byte("UDP replay recovery over budget"),
+			SenderID:                     []byte(senderID),
+			RecipientID:                  []byte(recipientID),
+		})
+		require.NoError(t, err)
+		return securityContext
+	}
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts: []*oscore.Context{newContext("server", "client", true)},
+	})
+	require.NoError(t, err)
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handled atomic.Int32
+	var overBudget atomic.Bool
+	server := udp.NewServer(
+		options.WithOSCORE(processor),
+		options.WithErrors(func(err error) {
+			if errors.Is(err, oscore.ErrReplayRecoveryRateLimited) {
+				overBudget.Store(true)
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handled.Add(1)
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+
+	peer, err := net.Dial("udp", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, peer.Close()) }()
+	clientContext := newContext("client", "server", false)
+	type wireRequest struct {
+		datagram []byte
+		exchange oscore.Exchange
+	}
+	nextMID := int32(0)
+	protect := func(opts message.Options) wireRequest {
+		nextMID++
+		protected, exchange, errP := clientContext.ProtectRequest(message.Message{
+			Code: codes.POST, Token: message.Token{1}, Options: opts,
+			Type: message.Confirmable, MessageID: nextMID,
+		})
+		require.NoError(t, errP)
+		datagram := make([]byte, 1024)
+		n, errP := coder.DefaultCoder.Encode(protected, datagram)
+		require.NoError(t, errP)
+		return wireRequest{datagram: datagram[:n], exchange: exchange}
+	}
+	// send sends request and returns the datagram of its response, or nil when
+	// the server reports that the budget is used up.
+	send := func(request wireRequest) []byte {
+		_, errS := peer.Write(request.datagram)
+		require.NoError(t, errS)
+		buf := make([]byte, 1024)
+		for range 250 {
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
+			n, errR := peer.Read(buf)
+			if errors.Is(errR, os.ErrDeadlineExceeded) {
+				if overBudget.Swap(false) {
+					return nil
+				}
+				continue
+			}
+			require.NoError(t, errR)
+			return buf[:n]
+		}
+		require.Fail(t, "no response")
+		return nil
+	}
+	unprotect := func(request wireRequest, datagram []byte) message.Message {
+		response := message.Message{Options: make(message.Options, 0, 16)}
+		_, errU := coder.DefaultCoder.Decode(datagram, &response)
+		require.NoError(t, errU)
+		plaintext, errU := clientContext.UnprotectResponse(response, request.exchange)
+		require.NoError(t, errU)
+		return plaintext
+	}
+
+	first := protect(nil)
+	challenge := unprotect(first, send(first))
+	echo, err := challenge.Options.GetBytes(message.Echo)
+	require.NoError(t, err)
+	var held, refused wireRequest
+	for answered := true; answered; {
+		held, refused = protect(message.Options{{ID: message.Echo, Value: echo}}), protect(nil)
+		answered = send(refused) != nil
+	}
+	require.Zero(t, handled.Load())
+
+	require.Equal(t, codes.Content, unprotect(held, send(held)).Code)
+	response := send(refused)
+	require.Equal(t, codes.Content, unprotect(refused, response).Code)
+	require.Equal(t, response, send(refused), "a retransmission gets the cached response")
+	require.EqualValues(t, 2, handled.Load(), "each request is handled once")
 }
 
 func TestOSCOREOuterBlockwiseStrictRejectsPlaintextRequests(t *testing.T) {

@@ -160,6 +160,9 @@ func (w *ReplayWindow) RejectedBelowCutoff() uint64 {
 	return w.rejectedBelowCutoff
 }
 
+// acceptRecovery accepts sequence and rejects it and every older one from then
+// on when verify succeeds. It keeps the sequences recorded before the recovery:
+// their requests were answered with an Echo challenge and may be newer.
 func (w *ReplayWindow) acceptRecovery(sequence uint64, verify func() error) error {
 	if verify == nil {
 		return fmt.Errorf("%w: %w: missing authentication function", ErrInternalProcessing, ErrInvalidContext)
@@ -170,9 +173,10 @@ func (w *ReplayWindow) acceptRecovery(sequence uint64, verify func() error) erro
 	if err := verify(); err != nil {
 		return err
 	}
+	highest, mask := max(sequence, w.highest), replayWindowMask(w.size)
 	next := ReplayWindowState{
-		HighestSequence: sequence,
-		Bitmap:          replayWindowMask(w.size),
+		HighestSequence: highest,
+		Bitmap:          (w.bitmap | mask<<(highest-sequence)) & mask,
 		Started:         true,
 		WindowSize:      w.size,
 	}

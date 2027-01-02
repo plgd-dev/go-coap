@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sync"
 	"time"
 
 	"github.com/pion/dtls/v4/pkg/crypto/ccm"
+	"github.com/plgd-dev/go-coap/v3/message"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -22,9 +24,12 @@ const (
 	aeadNonceSize                 = 13
 	maxPartialIV                  = uint64(1<<40 - 1)
 	maxIdentifierSize             = 7
-	replayRecoveryChallengeLimit  = 8
+	replayRecoveryChallengeLimit  = 8 // of one peer
 	replayRecoveryChallengeWindow = time.Second
-	replayRecoveryPeerLimit       = 1024
+	// replayRecoveryContextLimit is the limit of all peers together, without the
+	// first challenge of each.
+	replayRecoveryContextLimit = 2 * replayRecoveryChallengeLimit
+	replayRecoveryPeerLimit    = 1024
 )
 
 // AEADAlgorithm identifies a COSE AEAD algorithm supported by OSCORE.
@@ -164,13 +169,20 @@ type Context struct {
 	replay                   *ReplayWindow
 	// freshResponseNonce reports that the nonce of a request must not protect
 	// its response (see needsFreshResponseNonce).
-	freshResponseNonce       bool
+	freshResponseNonce bool
+	// replayRecoveryBuild is held while a challenge is built, so that copies of
+	// a request that arrive at the same time share one. It is taken before
+	// replayRecoveryMu and the lock of the sender sequence.
+	replayRecoveryBuild      sync.Mutex
 	replayRecoveryMu         sync.Mutex
 	replayRecoveryEcho       []byte
 	replayRecoveryPending    bool
+	replayRecoverySequence   uint64 // of the request that completed the recovery
 	replayRecoveryWindow     time.Time
 	replayRecoveryCount      int
 	replayRecoveryPeers      map[string]*replayRecoveryPeerState
+	replayRecoveryNewest     uint64 // of the requests that needed a challenge
+	replayRecoveryChallenges map[uint64]message.Message
 	qBlock2ObserveWindowSize uint64
 	replayRecoveryNow        func() time.Time
 }
@@ -201,6 +213,10 @@ func (c *Context) ReplayMessagesRejectedBelowCutoff() uint64 {
 	return c.replay.RejectedBelowCutoff()
 }
 
+// allowReplayRecoveryChallengeForPeer charges a new challenge to the budget of the
+// peer and, unless it is the first one of the peer in its window, to that of the
+// context. So requests of others, sent again from other addresses, use up few
+// sender sequence numbers, but do not keep the legitimate peer from a challenge.
 func (c *Context) allowReplayRecoveryChallengeForPeer(peer string) error {
 	c.replayRecoveryMu.Lock()
 	defer c.replayRecoveryMu.Unlock()
@@ -208,55 +224,106 @@ func (c *Context) allowReplayRecoveryChallengeForPeer(peer string) error {
 	if c.replayRecoveryNow != nil {
 		now = c.replayRecoveryNow()
 	}
-	if peer != "" {
-		return c.allowPeerReplayRecoveryChallenge(peer, now)
-	}
 	if c.replayRecoveryWindow.IsZero() ||
 		now.Sub(c.replayRecoveryWindow) >= replayRecoveryChallengeWindow {
 		c.replayRecoveryWindow = now
 		c.replayRecoveryCount = 0
 	}
-	if c.replayRecoveryCount >= replayRecoveryChallengeLimit {
+	state := c.replayRecoveryPeer(peer, now)
+	if state != nil && state.count >= replayRecoveryChallengeLimit {
 		return ErrReplayRecoveryRateLimited
 	}
-	c.replayRecoveryCount++
+	if state == nil || state.count > 0 {
+		if c.replayRecoveryCount >= replayRecoveryContextLimit {
+			return ErrReplayRecoveryRateLimited
+		}
+		c.replayRecoveryCount++
+	}
+	if state != nil {
+		state.count++
+	}
 	return nil
 }
 
-func (c *Context) allowPeerReplayRecoveryChallenge(peer string, now time.Time) error {
+// repeatedReplayRecoveryChallenge returns the challenge that was built before for
+// the request with partialIV, if there is one. Anyone can send copies of a
+// request, so they must not use up the budget of the peer or the sender sequence.
+// It returns ErrReplay for a request that is too old for the replay window, as no
+// challenge is kept for it and each copy would need a new one.
+func (c *Context) repeatedReplayRecoveryChallenge(partialIV []byte) (message.Message, bool, error) {
+	sequence, err := decodePartialIV(partialIV)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	c.replayRecoveryMu.Lock()
+	defer c.replayRecoveryMu.Unlock()
+	if !c.replayRecoveryPending {
+		return message.Message{}, false, nil
+	}
+	c.replayRecoveryNewest = max(c.replayRecoveryNewest, sequence)
+	tooOld := func(sequence uint64, _ message.Message) bool {
+		return c.replayRecoveryNewest-sequence >= uint64(c.replay.size)
+	}
+	maps.DeleteFunc(c.replayRecoveryChallenges, tooOld)
+	if tooOld(sequence, message.Message{}) {
+		return message.Message{}, false, ErrReplay
+	}
+	challenge, ok := c.replayRecoveryChallenges[sequence]
+	return cloneReplayRecoveryChallenge(challenge), ok, nil
+}
+
+func cloneReplayRecoveryChallenge(challenge message.Message) message.Message {
+	challenge.Options = CloneOptions(challenge.Options)
+	challenge.Payload = bytes.Clone(challenge.Payload)
+	return challenge
+}
+
+// recordReplayRecoveryChallenge records the request with partialIV as used, as
+// challenge is about to be sent for it: its sender sends it again as a new
+// request, so this one must not be accepted anymore. It returns ErrReplay, and
+// no challenge may be sent, if a copy of the request may have been accepted
+// after another request completed the recovery. The challenge is kept for copies
+// of the request until then.
+func (c *Context) recordReplayRecoveryChallenge(partialIV []byte, challenge message.Message) error {
+	sequence, err := decodePartialIV(partialIV)
+	if err != nil {
+		return err
+	}
+	c.replayRecoveryMu.Lock()
+	defer c.replayRecoveryMu.Unlock()
+	err = c.replay.Accept(sequence, func() error { return nil })
+	if errors.Is(err, ErrReplay) && (c.replayRecoveryPending || sequence < c.replayRecoverySequence) {
+		// Nothing is accepted before the recovery, and nothing older than the
+		// request that completed it is accepted after it.
+		err = nil
+	}
+	if err == nil && c.replayRecoveryPending {
+		if c.replayRecoveryChallenges == nil {
+			c.replayRecoveryChallenges = make(map[uint64]message.Message)
+		}
+		c.replayRecoveryChallenges[sequence] = cloneReplayRecoveryChallenge(challenge)
+	}
+	return err
+}
+
+// replayRecoveryPeer returns the challenge count of the peer in its window. It
+// returns nil for a new peer when there are too many: to forget another one
+// instead would give that one a new budget.
+func (c *Context) replayRecoveryPeer(peer string, now time.Time) *replayRecoveryPeerState {
 	state := c.replayRecoveryPeers[peer]
-	if state == nil {
-		state = c.newReplayRecoveryPeerState(peer, now)
+	if state != nil && now.Sub(state.window) < replayRecoveryChallengeWindow {
+		return state
 	}
-	if state.window.IsZero() || now.Sub(state.window) >= replayRecoveryChallengeWindow {
-		state.window = now
-		state.count = 0
+	maps.DeleteFunc(c.replayRecoveryPeers, func(_ string, existing *replayRecoveryPeerState) bool {
+		return now.Sub(existing.window) >= replayRecoveryChallengeWindow
+	})
+	if len(c.replayRecoveryPeers) >= replayRecoveryPeerLimit {
+		return nil
 	}
-	if state.count >= replayRecoveryChallengeLimit {
-		return ErrReplayRecoveryRateLimited
-	}
-	state.count++
-	return nil
-}
-
-func (c *Context) newReplayRecoveryPeerState(peer string, now time.Time) *replayRecoveryPeerState {
 	if c.replayRecoveryPeers == nil {
 		c.replayRecoveryPeers = make(map[string]*replayRecoveryPeerState)
 	}
-	oldestKey, oldestWindow := "", time.Time{}
-	for key, existing := range c.replayRecoveryPeers {
-		if now.Sub(existing.window) >= replayRecoveryChallengeWindow {
-			delete(c.replayRecoveryPeers, key)
-			continue
-		}
-		if oldestKey == "" || existing.window.Before(oldestWindow) {
-			oldestKey, oldestWindow = key, existing.window
-		}
-	}
-	if len(c.replayRecoveryPeers) >= replayRecoveryPeerLimit {
-		delete(c.replayRecoveryPeers, oldestKey)
-	}
-	state := &replayRecoveryPeerState{}
+	state = &replayRecoveryPeerState{window: now}
 	c.replayRecoveryPeers[peer] = state
 	return state
 }
