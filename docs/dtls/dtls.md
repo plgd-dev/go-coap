@@ -211,6 +211,13 @@ canceled and its connection starts closing. A new handshake is admitted when
 any pending handshake releases a slot; the evicted handshake remains counted
 until its cleanup finishes.
 
+A handshake that verifies the certificate of a client ends only after that, also
+when it is canceled. When no slot is released for 10 ms, the next oldest
+handshake is canceled too, and so on, each time after twice the wait. This does
+not help while most slots verify certificates: where unknown hosts can reach a
+server that requires client certificates, limit the connections per address in
+front of it, for example in a firewall.
+
 `options.WithMaxPendingHandshakes` and `options.WithHandshakeTimeout` configure
 these settings; a zero limit removes the bound and a nonpositive timeout
 disables the timeout. Unlimited handshakes can exhaust server resources.
