@@ -28,9 +28,10 @@ func HostOf(address string, ipv6Prefix uint8) string {
 		return host
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || addr.IsLinkLocalUnicast() {
+	if err != nil || !addr.Is6() || addr.Is4In6() || addr.IsLinkLocalUnicast() {
 		return host
 	}
+	// Without the zone, which the system reports for link-local peers only.
 	prefix, err := addr.Prefix(int(ipv6Prefix))
 	if err != nil {
 		return host
@@ -52,8 +53,8 @@ type Hosts struct {
 }
 
 // NewHosts creates a limiter for at most limit connections of one remote host;
-// zero means no limit. See HostOf for ipv6Prefix. Refusals are reported through errors, at most once per
-// minute for all hosts together.
+// zero means no limit. See HostOf for ipv6Prefix. Refusals are reported through
+// errors, at most once per minute for all hosts together.
 func NewHosts(limit uint32, ipv6Prefix uint8, errors func(error)) *Hosts {
 	return &Hosts{limit: limit, ipv6Prefix: ipv6Prefix, errors: errors, active: make(map[string]uint32)}
 }

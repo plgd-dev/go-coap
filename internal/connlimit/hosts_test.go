@@ -49,6 +49,8 @@ func TestHostOfIPv6Prefix(t *testing.T) {
 		// All hosts of a link have the same prefix.
 		{name: "link-local", address: "[fe80::1%eth0]:1", prefix: 64, want: "fe80::1%eth0"},
 		{name: "link-local without zone", address: "[fe80::1]:1", prefix: 64, want: "fe80::1"},
+		// An application may give Server.NewConn a zone that the address does not need.
+		{name: "zone, not link-local", address: "[2001:db8:0:1::1%eth0]:1", prefix: 64, want: "2001:db8:0:1::/64"},
 		{name: "no port", address: "/run/app.sock", prefix: 64, want: "/run/app.sock"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

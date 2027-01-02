@@ -108,7 +108,9 @@ func (o HostIPv6PrefixLengthOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 // the limit then. Zero, the default, and 128 or more mean the whole address.
 //
 // IPv4 addresses are not affected. Neither are link-local addresses, because all
-// hosts of a link have the same prefix.
+// hosts of a link have the same prefix. IPv4 clients behind a stateless translator
+// (NAT64) arrive with IPv6 addresses of one network, such as 64:ff9b::/96, and share
+// one limit then.
 func WithHostIPv6PrefixLength(bits uint8) HostIPv6PrefixLengthOpt {
 	return HostIPv6PrefixLengthOpt{hostIPv6PrefixLength: bits}
 }
